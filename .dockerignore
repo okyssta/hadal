@@ -1,0 +1,13 @@
+target/
+**/target/
+dist/
+testhome/
+benchhome/
+research/repos/
+.git/
+.gitignore
+apps/android/build/
+*.log
+*.db
+*.db-wal
+*.db-shm

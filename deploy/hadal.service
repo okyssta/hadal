@@ -1,0 +1,35 @@
+[Unit]
+Description=Hadal agent gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hadal
+Group=hadal
+Environment=HADAL_HOME=/var/lib/hadal
+Environment=HOME=/var/lib/hadal
+Environment=RUST_LOG=hadal=info
+EnvironmentFile=-/etc/hadal/env
+ExecStart=/usr/local/bin/hadal serve
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+
+# Hardening: the gateway needs its data dir and outbound network only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hadal
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=false
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

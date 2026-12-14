@@ -1,0 +1,7 @@
+name: hermes_echo
+version: 0.1.0
+description: "Fixture Hermes plugin used by Hadal's compatibility tests."
+kind: standalone
+provides_tools:
+  - echo
+  - add

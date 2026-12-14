@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cli:
+    name: CLI ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: ${{ matrix.target }}
+      - name: Build hadal CLI
+        run: cargo build --release --locked -p hadal-cli --target ${{ matrix.target }}
+      - name: Stage (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME:-v0.1.0}"
+          dir="hadal-${version}-${{ matrix.target }}"
+          mkdir -p "$dir"
+          install -m 755 "target/${{ matrix.target }}/release/hadal" "$dir/hadal"
+          install -m 644 README.md LICENSE "$dir/" 2>/dev/null || true
+          tar -czf "$dir.tar.gz" "$dir"
+          (cd . && sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256")
+          echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+      - name: Stage (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'v0.1.0' }
+          $dir = "hadal-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/hadal.exe" "$dir/hadal.exe"
+          if (Test-Path README.md) { Copy-Item README.md $dir/ }
+          if (Test-Path LICENSE) { Copy-Item LICENSE $dir/ }
+          Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLower()
+          "$hash  $dir.zip" | Set-Content -Encoding ascii "$dir.zip.sha256"
+          echo "ASSET=$dir.zip" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            hadal-*.tar.gz
+            hadal-*.tar.gz.sha256
+            hadal-*.zip
+            hadal-*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Hadal ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            dist/hadal-*

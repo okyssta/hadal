@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to Hadal are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - 2026-12-12
+
+First public release. 🐡
+
+### Added
+- Ratatui TUI (`hadal` / `hadal tui`) with pufferfish splash, streaming,
+  collapsible thinking/tool blocks, slash autocomplete, `/models` +
+  `/connect` dialogs, Ctrl+P palette, live tokens/cache/TPS/context ring,
+  and clickable approval modes (Smart / Full Access / Always Ask).
+- Generated provider catalog: 313 providers / 3,544 models (models.dev),
+  activated on demand by credentials in env vars or `~/.hadal/auth.json`.
+- `hadal providers` listing, `hadal auth <provider>` (0600 store),
+  live provider reload after `/connect`.
+- One-line installers: `scripts/install.sh` (Linux/macOS) and
+  `scripts/install.ps1` (Windows PowerShell); tag-driven
+  `.github/workflows/release.yml` builds CLI binaries for
+  Linux x86_64/ARM64, macOS Intel/Apple Silicon, Windows x86_64.
+- Gateway (`hadal serve`): HTTP/WebSocket, web/PWA client, MCP host,
+  skills, memory, orchestration, audit trail, session search/export/fork.
+
+# Changelog
+
+All notable changes are recorded here. Releases are built by GitHub Actions;
+the `v0.1.0` tag is the first packaged release.
+
+## v0.1.0 — first packaged release
+
+### Added
+
+- Rust agent daemon with provider streaming, tool calls, approval gates,
+  per-session cancellation and automatic context compaction.
+- SQLite WAL persistence: sessions, messages, usage, memory FTS5, device tokens,
+  turn ledger and tool audit.
+- REST + WebSocket gateway with pairing, hashed device tokens, origin checks,
+  security headers and a one-time pairing-code rotation.
+- Web app/PWA with streaming chat, approval cards, artifacts, knowledge,
+  audit/profile panels, session search/export, attachments, automations and
+  bot management.
+- Pure-Rust egui desktop client with pairing, streaming, approvals, Stop,
+  provider/model route picker, title filter, delete and reconnect.
+- Android WebView shell, built as a signed sideload APK.
+- MCP stdio/HTTP tools, resources, prompts and OAuth refresh; Hermes and
+  OpenClaw plugin sidecars with tool hooks.
+- Telegram, Slack, Discord, WhatsApp and generic webhook channels.
+- Docker (prebuilt and multi-stage), systemd installer, Caddyfile and a
+  fresh-release smoke test.
+
+### Verification at release
+
+- 113 workspace Rust tests, 1 desktop test, 18 web E2E tests (20 with pairing),
+  13 messaging tests.
+- Both Docker images built and health-checked.
+- systemd install and Caddy HTTPS/WSS proxy exercised locally.
+
+### Known limits
+
+- Real provider credentials and public TLS are not part of CI.
+- Android APK has not been run on a device or emulator.
+- iOS is source-only; macOS/Windows desktop binaries are not built yet.

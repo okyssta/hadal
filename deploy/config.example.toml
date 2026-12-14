@@ -1,0 +1,87 @@
+# Hadal example configuration.
+#
+# Secrets never belong in this file. Provider keys are read from the environment
+# variable named by `api_key_env`; device tokens and pairing codes are stored
+# hashed. Values in this file are safe to commit.
+
+[server]
+host = "127.0.0.1"
+port = 8787
+# Set this when a reverse proxy terminates TLS, e.g. https://hadal.example.com
+public_url = ""
+# Trust requests from loopback without a device token. Keep true for a laptop;
+# set false behind Caddy so every request needs a paired device token.
+trust_loopback = true
+
+[agent]
+default_model = "openai:gpt-4.1-mini"
+# Ordered routes tried only when a provider fails before emitting any output.
+# fallback_models = ["anthropic:claude-sonnet-4-5", "local:qwen3:8b"]
+max_steps = 16
+approval_mode = "ask"          # ask | auto | deny
+context_window = 128000
+compress_at = 0.82
+memory_enabled = true
+skills_enabled = true
+cache_entries = 256
+cache_ttl_secs = 300
+autolearn = false
+learn_every_turns = 6
+
+[tools]
+shell_enabled = true
+http_enabled = true
+workspace = "~/.hadal/workspace"
+command_timeout_secs = 120
+output_cap_bytes = 64000
+# Extra absolute roots the file tools may touch.
+allowed_roots = []
+# The X11 screen tools are opt-in.
+screen_enabled = false
+screen_geometry = "1440x900"
+# Optional SearXNG endpoint; enables the web_search tool.
+# search_url = "http://127.0.0.1:8080"
+# search_results = 5
+
+# One block per provider. The full preset list is in docs/PROVIDERS.md; run
+# `hadal doctor` to see what is configured and whether each key is present.
+[providers.openai]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+default_model = "gpt-4.1-mini"
+
+# [providers.anthropic]
+# kind = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# default_model = "claude-sonnet-4-5"
+#
+# [providers.local]
+# kind = "openai"
+# base_url = "http://127.0.0.1:11434/v1"
+# api_key = "local"
+# default_model = "qwen3:8b"
+
+# Optional channels. Each maps one chat id to one durable session.
+# [channels.telegram]
+# enabled = true
+# token_env = "TELEGRAM_BOT_TOKEN"
+# secret_env = "TELEGRAM_WEBHOOK_SECRET"
+#
+# [channels.slack]
+# enabled = true
+# bot_token_env = "SLACK_BOT_TOKEN"
+# signing_secret_env = "SLACK_SIGNING_SECRET"
+#
+# [channels.discord]
+# enabled = true
+# public_key_env = "DISCORD_PUBLIC_KEY"
+# application_id = ""
+#
+# [channels.whatsapp]
+# enabled = true
+# verify_token_env = "WHATSAPP_VERIFY_TOKEN"
+# app_secret_env = "WHATSAPP_APP_SECRET"
+# access_token_env = "WHATSAPP_ACCESS_TOKEN"
+# phone_number_id = ""

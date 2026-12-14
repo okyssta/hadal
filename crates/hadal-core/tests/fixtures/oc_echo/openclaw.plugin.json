@@ -1,0 +1,8 @@
+{
+  "id": "oc_echo",
+  "name": "OpenClaw Echo",
+  "version": "0.1.0",
+  "description": "Fixture OpenClaw plugin used by Hadal's compatibility tests.",
+  "contracts": { "tools": ["echo", "add"] },
+  "activation": { "onCapabilities": ["tool"] }
+}

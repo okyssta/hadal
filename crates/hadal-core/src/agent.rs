@@ -1,0 +1,1193 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::cache::ResponseCache;
+use crate::config::{AgentConfig, ApprovalMode};
+use crate::error::{HadalError, Result};
+use crate::events::AgentEvent;
+use crate::hooks::{HookCall, HookDecision, ToolHook};
+use crate::memory::memory_context;
+use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
+use crate::provider::ProviderRegistry;
+use crate::store::{ConversationStore, ToolAudit};
+use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
+
+/// Upper bound for one tool result in the model-facing transcript.
+const MAX_TOOL_RESULT_BYTES: usize = 32_000;
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub approval_id: String,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn approve(&self, req: ApprovalRequest) -> Result<ApprovalDecision>;
+}
+
+/// Used by the CLI and tests: every call is allowed.
+pub struct AutoApprover;
+
+#[async_trait]
+impl Approver for AutoApprover {
+    async fn approve(&self, _req: ApprovalRequest) -> Result<ApprovalDecision> {
+        Ok(ApprovalDecision::Allow)
+    }
+}
+
+/// Smart approval: auto-allow low-risk tools, ask a human only for
+/// high-risk ones (shell, writes outside the workspace, network calls).
+pub struct SmartApprover {
+    inner: Arc<dyn Approver>,
+}
+
+impl SmartApprover {
+    pub fn new(inner: Arc<dyn Approver>) -> Self {
+        Self { inner }
+    }
+}
+
+pub fn smart_is_high_risk(name: &str, arguments: &serde_json::Value) -> bool {
+    let n = name.to_lowercase();
+    let high_names = [
+        "shell", "bash", "exec", "command", "run_command", "terminal", "process",
+        "write_file", "patch", "edit_file", "apply_patch", "delete", "remove_file",
+        "move_file", "web_fetch", "http_request", "browser", "deploy", "publish",
+    ];
+    if high_names.iter().any(|h| n.contains(h)) {
+        return true;
+    }
+    // Writes outside the workspace are high risk.
+    let args_text = arguments.to_string().to_lowercase();
+    if args_text.contains("/etc/") || args_text.contains("~/.ssh") || args_text.contains("/root/")
+        || args_text.contains("..\\") || args_text.contains("../")
+    {
+        return true;
+    }
+    false
+}
+
+#[async_trait]
+impl Approver for SmartApprover {
+    async fn approve(&self, req: ApprovalRequest) -> Result<ApprovalDecision> {
+        if smart_is_high_risk(&req.name, &req.arguments) {
+            self.inner.approve(req).await
+        } else {
+            Ok(ApprovalDecision::Allow)
+        }
+    }
+}
+
+/// Refuses every mutating call (used for read-only demos).
+pub struct DenyApprover;
+
+#[async_trait]
+impl Approver for DenyApprover {
+    async fn approve(&self, _req: ApprovalRequest) -> Result<ApprovalDecision> {
+        Ok(ApprovalDecision::Deny)
+    }
+}
+
+pub struct Agent {
+    pub providers: Arc<ProviderRegistry>,
+    pub store: Arc<dyn ConversationStore>,
+    pub tools: Arc<ToolRegistry>,
+    pub config: AgentConfig,
+    pub ctx: ToolCtx,
+    pub approver: Arc<dyn Approver>,
+    pub cache: Arc<ResponseCache>,
+    pub default_route: (String, String),
+    pub hooks: Vec<Arc<dyn ToolHook>>,
+    locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    cancels: Mutex<HashMap<Uuid, Arc<CancelFlag>>>,
+}
+
+#[derive(Default)]
+struct CancelFlag {
+    set: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelFlag {
+    fn is_set(&self) -> bool {
+        self.set.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn cancel(&self) {
+        self.set.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    fn reset(&self) {
+        self.set.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Agent {
+    pub fn new(
+        providers: Arc<ProviderRegistry>,
+        store: Arc<dyn ConversationStore>,
+        tools: Arc<ToolRegistry>,
+        config: AgentConfig,
+        ctx: ToolCtx,
+        approver: Arc<dyn Approver>,
+        default_route: (String, String),
+    ) -> Self {
+        let cache = Arc::new(ResponseCache::new(
+            config.cache_entries,
+            Duration::from_secs(config.cache_ttl_secs),
+        ));
+        Self {
+            providers,
+            store,
+            tools,
+            config,
+            ctx,
+            approver,
+            cache,
+            default_route,
+            hooks: Vec::new(),
+            locks: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Ask the running turn for this session to stop. Cooperative: checked
+    /// between provider deltas, tool calls and steps, not inside a running tool.
+    pub fn cancel_session(&self, session_id: Uuid) -> bool {
+        let flag = {
+            let mut map = match self.cancels.lock() {
+                Ok(m) => m,
+                Err(e) => e.into_inner(),
+            };
+            map.entry(session_id).or_default().clone()
+        };
+        flag.cancel();
+        true
+    }
+
+    /// Install plugin hooks. They see every tool call, not just the tools of
+    /// the plugin that registered them.
+    pub fn with_hooks(mut self, hooks: Vec<Arc<dyn ToolHook>>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// (Re)build one provider from config/catalog so a freshly stored
+    /// credential (`hadal auth`, `/connect`) is usable on the next turn.
+    pub fn reload_provider(&self, id: &str) -> Result<()> {
+        let pc = crate::provider::catalog::catalog_provider_config_for(id)
+            .ok_or_else(|| HadalError::Config(format!("unknown provider '{id}'")))?;
+        let p = crate::provider::build_provider(id, &pc)?;
+        self.providers.upsert(id, p);
+        Ok(())
+    }
+
+    /// Force-compact now (used by `/compact`), regardless of threshold.
+    pub async fn compact_now(&self, session_id: Uuid) -> Result<String> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| HadalError::SessionNotFound(session_id.to_string()))?;
+        let provider = self.providers.get(&session.provider).ok_or_else(|| {
+            HadalError::Config(format!("provider '{}' is not configured", session.provider))
+        })?;
+        let history = self.store.list_messages(session_id).await?;
+        if history.len() < 4 {
+            return Ok("nothing to compact yet".to_string());
+        }
+        let system = history.iter().find(|m| m.role == Role::System).cloned();
+        let keep_from = history.len().saturating_sub(6);
+        let (old, keep) = history.split_at(keep_from);
+        let mut transcript = String::new();
+        for m in old {
+            if m.role == Role::System {
+                continue;
+            }
+            transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content));
+        }
+        let prompt = ChatMessage::user(format!(
+            "Summarize this conversation for another agent that will continue it. Keep decisions, facts, file paths, commands, unresolved tasks and user preferences. Be compact.\n\n{transcript}"
+        ));
+        let req = ChatRequest {
+            model: session.model.clone(),
+            messages: vec![prompt],
+            tools: vec![],
+            temperature: Some(0.1),
+            max_tokens: Some(900),
+            cache_hint: false,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let outcome = provider.stream_chat(req, tx).await?;
+        let _ = drain.await;
+        let summary = outcome.content;
+        if summary.trim().is_empty() {
+            return Ok("compaction produced an empty summary; history kept".to_string());
+        }
+        let non_system_keep: Vec<ChatMessage> = keep
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .cloned()
+            .collect();
+        let mut kept = Vec::new();
+        if let Some(sys) = system.clone() {
+            kept.push(sys);
+        }
+        kept.extend(non_system_keep);
+        self.store.compact(session_id, &summary, &kept).await?;
+        Ok(format!(
+            "compacted {} messages into a summary ({} chars kept)",
+            old.len(),
+            summary.len()
+        ))
+    }
+
+    pub async fn create_session(&self, title: &str) -> Result<crate::store::Session> {
+        let session = self
+            .store
+            .create_session(title, &self.default_route.0, &self.default_route.1)
+            .await?;
+        self.fire_session_start(session.id).await;
+        Ok(session)
+    }
+
+    /// Create a session with an explicit route and bot-specific instructions.
+    pub async fn create_session_for(
+        &self,
+        title: &str,
+        provider: &str,
+        model: &str,
+        system_extra: &str,
+        allowed_tools: &[String],
+    ) -> Result<crate::store::Session> {
+        let mut session = self.store.create_session(title, provider, model).await?;
+        if !system_extra.trim().is_empty() {
+            self.store
+                .set_session_system(session.id, system_extra)
+                .await?;
+        }
+        if !allowed_tools.is_empty() {
+            self.store
+                .set_allowed_tools(session.id, allowed_tools)
+                .await?;
+            session.allowed_tools = allowed_tools.to_vec();
+        }
+        self.fire_session_start(session.id).await;
+        Ok(session)
+    }
+
+    async fn fire_session_start(&self, session_id: Uuid) {
+        for hook in &self.hooks {
+            hook.on_session_start(session_id).await;
+        }
+    }
+
+    /// Delete a session after telling plugins it is ending. Lifecycle hooks are
+    /// best-effort; the row is removed even if a plugin is unavailable.
+    pub async fn delete_session(&self, session_id: Uuid) -> Result<()> {
+        for hook in &self.hooks {
+            hook.on_session_end(session_id).await;
+        }
+        self.store.delete_session(session_id).await
+    }
+
+    /// Run one user turn to completion, streaming events to `events`.
+    pub async fn run_turn(
+        &self,
+        session_id: Uuid,
+        text: String,
+        events: broadcast::Sender<AgentEvent>,
+    ) -> Result<Uuid> {
+        self.run_turn_inner(session_id, text, events, self.approver.clone(), true)
+            .await
+    }
+
+    /// Run a turn without consulting the exact-match response cache. Used by
+    /// regenerate so the same prompt can produce a new provider response.
+    pub async fn run_turn_fresh(
+        &self,
+        session_id: Uuid,
+        text: String,
+        events: broadcast::Sender<AgentEvent>,
+    ) -> Result<Uuid> {
+        self.run_turn_inner(session_id, text, events, self.approver.clone(), false)
+            .await
+    }
+
+    /// Run a turn with an explicit approval policy. Used by trusted protocol
+    /// adapters (AG-UI) whose own client cannot answer Hadal approval cards.
+    pub async fn run_turn_with_approver(
+        &self,
+        session_id: Uuid,
+        text: String,
+        events: broadcast::Sender<AgentEvent>,
+        approver: Arc<dyn Approver>,
+    ) -> Result<Uuid> {
+        self.run_turn_inner(session_id, text, events, approver, true)
+            .await
+    }
+
+    async fn run_turn_inner(
+        &self,
+        session_id: Uuid,
+        text: String,
+        events: broadcast::Sender<AgentEvent>,
+        approver: Arc<dyn Approver>,
+        use_cache: bool,
+    ) -> Result<Uuid> {
+        let lock = {
+            let mut map = self
+                .locks
+                .lock()
+                .map_err(|_| HadalError::Other("agent lock poisoned".into()))?;
+            map.entry(session_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        let cancel = {
+            let mut map = match self.cancels.lock() {
+                Ok(m) => m,
+                Err(e) => e.into_inner(),
+            };
+            map.entry(session_id).or_default().clone()
+        };
+        cancel.reset();
+
+        let started = Instant::now();
+        let turn_id = Uuid::new_v4();
+        let mut session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| HadalError::SessionNotFound(session_id.to_string()))?;
+        let provider = self.providers.get(&session.provider).ok_or_else(|| {
+            HadalError::Config(format!("provider '{}' is not configured", session.provider))
+        })?;
+
+        let _ = events.send(AgentEvent::TurnStarted {
+            turn_id,
+            session_id,
+        });
+
+        let mut history = self.store.list_messages(session_id).await?;
+        let attempts = route_attempts(
+            &session.provider,
+            &session.model,
+            &self.config.fallback_models,
+        );
+        let first_turn = !history.iter().any(|m| m.role == Role::User);
+
+        if first_turn {
+            let title = derive_title(&text);
+            if session.title.trim().is_empty() || session.title == "New chat" {
+                self.store.update_title(session_id, &title).await?;
+                session.title = title.clone();
+                let _ = events.send(AgentEvent::Title {
+                    session_id,
+                    title,
+                });
+            }
+            let mem = if self.config.memory_enabled {
+                memory_context(self.ctx.memory.clone(), &text).await
+            } else {
+                String::new()
+            };
+            let skills = if self.config.skills_enabled {
+                self.ctx
+                    .skills
+                    .as_ref()
+                    .map(|s| s.index())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let system = ChatMessage::system(self.system_prompt(&mem, &skills, &session.system_extra));
+            self.store.append_message(session_id, &system).await?;
+            history.push(system);
+        }
+
+        let user_msg = ChatMessage::user(&text);
+        self.store.append_message(session_id, &user_msg).await?;
+        history.push(user_msg);
+
+        history = self
+            .maybe_compress(&provider, &session.model, session_id, history)
+            .await?;
+
+        let mut total_usage = Usage::default();
+        let mut steps = 0u32;
+        let mut final_message_id = Uuid::new_v4();
+        #[allow(unused_assignments)]
+        let mut finish_reason: Option<String> = None;
+
+        loop {
+            if cancel.is_set() {
+                let _ = events.send(AgentEvent::Error {
+                    turn_id,
+                    message: "turn cancelled".into(),
+                });
+                return Err(HadalError::Other("turn cancelled".into()));
+            }
+            if steps >= self.config.max_steps {
+                finish_reason = Some("max_steps".into());
+                break;
+            }
+            steps += 1;
+
+            let tool_specs = if session.allowed_tools.is_empty() {
+                self.tools.specs()
+            } else {
+                self.tools
+                    .specs()
+                    .into_iter()
+                    .filter(|t| session.allowed_tools.iter().any(|a| a == &t.name))
+                    .collect()
+            };
+            let req = ChatRequest {
+                model: session.model.clone(),
+                messages: history.clone(),
+                tools: tool_specs,
+                temperature: self.config.temperature,
+                max_tokens: self.config.max_output_tokens,
+                cache_hint: true,
+            };
+
+            let cache_key = ResponseCache::key(&req);
+            let outcome = if let Some(hit) = if use_cache {
+                self.cache.get(&cache_key)
+            } else {
+                None
+            } {
+                if !hit.content.is_empty() {
+                    let _ = events.send(AgentEvent::Delta {
+                        turn_id,
+                        text: hit.content.clone(),
+                    });
+                }
+                hit
+            } else {
+                let (outcome, used_fallback) = self
+                    .stream_with_fallback(&req, &attempts, &events, &cancel, turn_id)
+                    .await
+                    .map_err(|e| {
+                        let _ = events.send(AgentEvent::Error {
+                            turn_id,
+                            message: e.to_string(),
+                        });
+                        e
+                    })?;
+                if use_cache && !used_fallback {
+                    self.cache.put(cache_key, outcome.clone());
+                }
+                outcome
+            };
+
+            total_usage.merge(&outcome.usage);
+            let _ = events.send(AgentEvent::Usage {
+                turn_id,
+                usage: outcome.usage.clone(),
+            });
+
+            let mut assistant = ChatMessage::assistant(outcome.content.clone());
+            assistant.tool_calls = outcome.tool_calls.clone();
+            final_message_id = assistant.id;
+            self.store.append_message(session_id, &assistant).await?;
+            history.push(assistant);
+
+            if outcome.tool_calls.is_empty() {
+                finish_reason = Some(if outcome.finish_reason.is_empty() {
+                    "stop".into()
+                } else {
+                    outcome.finish_reason.clone()
+                });
+                break;
+            }
+
+            for call in &outcome.tool_calls {
+                let mut args = match call.parsed_args() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = ChatMessage::tool(&call.id, &call.name, e.to_string());
+                        self.store.append_message(session_id, &msg).await?;
+                        history.push(msg);
+                        let out = ToolOutput::err(e.to_string());
+                        self.audit_tool(session_id, turn_id, call, "invalid", &out, 0)
+                            .await;
+                        let _ = events.send(AgentEvent::ToolResult {
+                            turn_id,
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: out.content,
+                            is_error: true,
+                            duration_ms: 0,
+                        });
+                        continue;
+                    }
+                };
+                let _ = events.send(AgentEvent::ToolCall {
+                    turn_id,
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: args.clone(),
+                });
+
+                let tool_allowed = session.allowed_tools.is_empty()
+                    || session.allowed_tools.iter().any(|a| a == &call.name);
+                let Some(tool) = self.tools.get(&call.name).filter(|_| tool_allowed) else {
+                    let out = ToolOutput::err(format!("unknown tool '{}'", call.name));
+                    let msg = ChatMessage::tool(&call.id, &call.name, out.content.clone());
+                    self.store.append_message(session_id, &msg).await?;
+                    history.push(msg);
+                    self.audit_tool(session_id, turn_id, call, "unknown", &out, 0)
+                        .await;
+                    let _ = events.send(AgentEvent::ToolResult {
+                        turn_id,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: out.content,
+                        is_error: true,
+                        duration_ms: 0,
+                    });
+                    continue;
+                };
+
+                let mut hook_block: Option<ToolOutput> = None;
+                for hook in &self.hooks {
+                    let hc = HookCall {
+                        tool_name: call.name.clone(),
+                        arguments: args.clone(),
+                        session_id,
+                        turn_id,
+                        call_id: call.id.clone(),
+                    };
+                    match hook.pre_tool_call(&hc).await {
+                        Ok(HookDecision::Allow) => {}
+                        Ok(HookDecision::Rewrite(next)) => args = next,
+                        Ok(HookDecision::Block(reason)) => {
+                            hook_block = Some(ToolOutput::err(format!(
+                                "blocked by plugin hook: {reason}"
+                            )));
+                            break;
+                        }
+                        Err(e) => {
+                            hook_block = Some(ToolOutput::err(format!(
+                                "plugin hook failed: {e}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+                if let Some(out) = hook_block {
+                    self.audit_tool(session_id, turn_id, call, "blocked", &out, 0)
+                        .await;
+                    self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                        .await?;
+                    continue;
+                }
+
+                let mutating = tool.is_mutating_call(&args);
+                if mutating && self.config.approval_mode == ApprovalMode::Deny {
+                    let out = ToolOutput::err("refused: this session is read-only");
+                    self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
+                        .await;
+                    self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                        .await?;
+                    continue;
+                }
+                if mutating && self.config.approval_mode == ApprovalMode::Ask {
+                    let approval_id = Uuid::new_v4().to_string();
+                    let reason = format!("tool '{}' can change files or system state", call.name);
+                    let _ = events.send(AgentEvent::ApprovalRequest {
+                        turn_id,
+                        approval_id: approval_id.clone(),
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: args.clone(),
+                        reason: reason.clone(),
+                    });
+                    let decision = approver
+                        .approve(ApprovalRequest {
+                            session_id,
+                            turn_id,
+                            approval_id,
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: args.clone(),
+                            reason,
+                        })
+                        .await?;
+                    if decision == ApprovalDecision::Deny {
+                        let out = ToolOutput::err("user denied this tool call");
+                        self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
+                            .await;
+                        self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                            .await?;
+                        continue;
+                    }
+                }
+
+                let t0 = Instant::now();
+                let mut out = match tool.execute(&self.ctx, args.clone()).await {
+                    Ok(o) => o,
+                    Err(e) => ToolOutput::err(e.to_string()),
+                };
+                let ms = t0.elapsed().as_millis() as u64;
+                self.audit_tool(session_id, turn_id, call, "allowed", &out, ms)
+                    .await;
+                let hc = HookCall {
+                    tool_name: call.name.clone(),
+                    arguments: args.clone(),
+                    session_id,
+                    turn_id,
+                    call_id: call.id.clone(),
+                };
+                for hook in &self.hooks {
+                    if let Some(content) = hook.post_tool_call(&hc, &out).await {
+                        out.content = content;
+                    }
+                }
+                self.finish_tool(session_id, call, out, ms, &events, turn_id, &mut history)
+                    .await?;
+            }
+        }
+
+        if let Err(e) = self.store.add_usage(session_id, &total_usage).await {
+            tracing::warn!("record usage: {e}");
+        }
+        let _ = events.send(AgentEvent::TurnFinished {
+            turn_id,
+            message_id: final_message_id,
+            finish_reason: finish_reason.unwrap_or_else(|| "stop".into()),
+            usage: total_usage,
+            duration_ms: started.elapsed().as_millis() as u64,
+            steps,
+        });
+        self.maybe_learn(&provider, &session.model, session_id, &history);
+        Ok(final_message_id)
+    }
+
+    /// Distill durable facts in the background. This never blocks the turn and a
+    /// failed extraction is only logged; the memory write happens in its own task.
+    fn maybe_learn(
+        &self,
+        provider: &Arc<dyn crate::provider::Provider>,
+        model: &str,
+        session_id: Uuid,
+        history: &[ChatMessage],
+    ) {
+        if !self.config.autolearn {
+            return;
+        }
+        let every = self.config.learn_every_turns;
+        if every == 0 {
+            return;
+        }
+        let turns = history.iter().filter(|m| m.role == Role::User).count() as u32;
+        if turns == 0 || turns % every != 0 {
+            return;
+        }
+        let Some(memory) = self.ctx.memory.clone() else {
+            return;
+        };
+        let recent: Vec<&ChatMessage> = history
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .rev()
+            .take(12)
+            .collect();
+        let mut transcript = String::new();
+        for m in recent.into_iter().rev() {
+            if m.content.trim().is_empty() {
+                continue;
+            }
+            transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content.trim()));
+        }
+        if transcript.len() < 80 {
+            return;
+        }
+        let provider = provider.clone();
+        let model = model.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = extract_facts(provider, model, transcript, memory, session_id).await {
+                tracing::warn!("autolearn failed: {e}");
+            }
+        });
+    }
+
+    async fn audit_tool(
+        &self,
+        session_id: Uuid,
+        turn_id: Uuid,
+        call: &ToolCall,
+        decision: &str,
+        out: &ToolOutput,
+        duration_ms: u64,
+    ) {
+        let entry = ToolAudit {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            turn_id,
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            decision: decision.to_string(),
+            ok: !out.is_error,
+            duration_ms,
+            arguments: redact_arguments(
+                &serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null),
+            ),
+            created_at: chrono::Utc::now(),
+        };
+        if let Err(e) = self.store.record_tool_audit(&entry).await {
+            tracing::warn!("record tool audit: {e}");
+        }
+    }
+
+    /// Try the session route first, then configured fallbacks. A fallback is
+    /// only attempted if the previous provider failed before emitting any text
+    /// or reasoning; otherwise the partial stream is kept and the error returned.
+    async fn stream_with_fallback(
+        &self,
+        template: &ChatRequest,
+        attempts: &[(String, String)],
+        events: &broadcast::Sender<AgentEvent>,
+        cancel: &Arc<CancelFlag>,
+        turn_id: Uuid,
+    ) -> Result<(ChatOutcome, bool)> {
+        let mut last: Option<HadalError> = None;
+        for (index, (provider_id, model)) in attempts.iter().enumerate() {
+            let Some(provider) = self.providers.get(provider_id) else {
+                continue;
+            };
+            let mut req = template.clone();
+            req.model = model.clone();
+            let (ptx, mut prx) = mpsc::channel::<ProviderEvent>(512);
+            let saw_output = Arc::new(AtomicBool::new(false));
+            let forward_flag = saw_output.clone();
+            let forward_events = events.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(e) = prx.recv().await {
+                    match e {
+                        ProviderEvent::TextDelta(text) => {
+                            forward_flag.store(true, Ordering::Relaxed);
+                            let _ = forward_events.send(AgentEvent::Delta { turn_id, text });
+                        }
+                        ProviderEvent::ReasoningDelta(text) => {
+                            forward_flag.store(true, Ordering::Relaxed);
+                            let _ = forward_events.send(AgentEvent::Reasoning { turn_id, text });
+                        }
+                    }
+                }
+            });
+            let result = tokio::select! {
+                result = provider.stream_chat(req, ptx) => result,
+                _ = cancel.notify.notified() => {
+                    let _ = forward.await;
+                    return Err(HadalError::Other("turn cancelled".into()));
+                }
+            };
+            let _ = forward.await;
+            match result {
+                Ok(outcome) => return Ok((outcome, index > 0)),
+                Err(e) => {
+                    if saw_output.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        provider = %provider_id,
+                        model = %model,
+                        "provider failed before any output: {e}"
+                    );
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| HadalError::Provider {
+            provider: attempts
+                .first()
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            message: "no provider attempt succeeded".into(),
+        }))
+    }
+
+    async fn finish_tool(
+        &self,
+        session_id: Uuid,
+        call: &crate::model::ToolCall,
+        out: ToolOutput,
+        ms: u64,
+        events: &broadcast::Sender<AgentEvent>,
+        turn_id: Uuid,
+        history: &mut Vec<ChatMessage>,
+    ) -> Result<()> {
+        let out = out.capped(MAX_TOOL_RESULT_BYTES);
+        let msg = ChatMessage::tool(&call.id, &call.name, out.content.clone());
+        self.store.append_message(session_id, &msg).await?;
+        history.push(msg);
+        let _ = events.send(AgentEvent::ToolResult {
+            turn_id,
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: out.content,
+            is_error: out.is_error,
+            duration_ms: ms,
+        });
+        Ok(())
+    }
+
+    fn system_prompt(&self, memory: &str, skills: &str, extra: &str) -> String {
+        format!(
+            "You are Hadal, a local-first autonomous agent running on the operator's machine or server.\n\
+You act through tools. Never claim a tool succeeded unless its result says so; never invent file contents, command output or API responses.\n\
+Work until the task is actually done, then report what changed, what you verified, and what is left.\n\
+Prefer reading before writing. Ask before irreversible or destructive actions. Keep responses direct; no filler.\n\
+\nWorkspace: {}\nDate: {}\n\nTool guidance:\n\
+- read_file / list_dir / search_files before editing.\n\
+- shell runs sh -c in the workspace; long output is truncated.\n\
+- memory_write only for durable facts, preferences and lessons.\n\
+- skill_view loads a procedure; follow it when it matches.
+{}{}{}{}",
+            self.ctx.workspace.display(),
+            chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
+            self.config.system_extra,
+            memory,
+            skills,
+            if extra.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n\nBot profile:\n{extra}")
+            }
+        )
+    }
+
+    /// Compress when the estimated prompt crosses the configured fraction of
+    /// the context window. This is the one place the prefix is allowed to change.
+    async fn maybe_compress(
+        &self,
+        provider: &Arc<dyn crate::provider::Provider>,
+        model: &str,
+        session_id: Uuid,
+        history: Vec<ChatMessage>,
+    ) -> Result<Vec<ChatMessage>> {
+        let estimate = estimate_tokens(&history);
+        let threshold = (self.config.context_window as f32 * self.config.compress_at) as u64;
+        let system_tokens = history
+            .iter()
+            .find(|m| m.role == Role::System)
+            .map(|m| estimate_tokens(std::slice::from_ref(m)))
+            .unwrap_or(0);
+        if threshold <= system_tokens {
+            // Compaction cannot get below the fixed system prompt. Summarizing
+            // again would overwrite the summary on every turn without freeing
+            // space, so leave the history alone and let the provider report the
+            // context overflow.
+            tracing::warn!(
+                threshold,
+                system_tokens,
+                "compression threshold is below the system prompt; skipping"
+            );
+            return Ok(history);
+        }
+        if estimate < threshold || history.len() < 8 {
+            return Ok(history);
+        }
+        tracing::info!(estimate, threshold, "compressing session history");
+        let system = history
+            .iter()
+            .find(|m| m.role == Role::System)
+            .cloned();
+        let keep_from = history.len().saturating_sub(10);
+        let (old, keep) = history.split_at(keep_from);
+        let mut transcript = String::new();
+        for m in old {
+            if m.role == Role::System {
+                continue;
+            }
+            transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content));
+            for t in &m.tool_calls {
+                transcript.push_str(&format!("  tool_call {} {}\n", t.name, t.arguments));
+            }
+        }
+        let prompt = ChatMessage::user(format!(
+            "Summarize this conversation for another agent that will continue it. Keep decisions, facts, file paths, commands, unresolved tasks and user preferences. Be compact.\n\n{transcript}"
+        ));
+        let req = ChatRequest {
+            model: model.to_string(),
+            messages: vec![prompt],
+            tools: vec![],
+            temperature: Some(0.1),
+            max_tokens: Some(900),
+            cache_hint: false,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let summary = match provider.stream_chat(req, tx).await {
+            Ok(o) => o.content,
+            Err(e) => {
+                tracing::warn!("compression failed: {e}");
+                let _ = drain.await;
+                return Ok(history);
+            }
+        };
+        let _ = drain.await;
+        if summary.trim().is_empty() {
+            return Ok(history);
+        }
+        self.store.set_summary(session_id, &summary).await?;
+        let non_system_keep: Vec<ChatMessage> = keep
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .cloned()
+            .collect();
+        let mut kept = Vec::new();
+        if let Some(s) = system.clone() {
+            kept.push(s);
+        }
+        kept.extend(non_system_keep.iter().cloned());
+        self.store.compact(session_id, &summary, &kept).await?;
+        let mut rebuilt = Vec::new();
+        if let Some(s) = system {
+            rebuilt.push(s);
+        }
+        rebuilt.push(ChatMessage::system(format!(
+            "Summary of the earlier conversation (compacted to keep the prompt cache efficient):\n{summary}"
+        )));
+        rebuilt.extend(non_system_keep);
+        Ok(rebuilt)
+    }
+}
+
+async fn extract_facts(
+    provider: Arc<dyn crate::provider::Provider>,
+    model: String,
+    transcript: String,
+    memory: Arc<dyn crate::memory::MemoryAccess>,
+    session_id: Uuid,
+) -> Result<()> {
+    let prompt = format!(
+        "Extract durable facts from this conversation. Keep user preferences, stable project facts, decisions and lessons. Skip transient task state, greetings and anything already obvious.\n\
+         Output 0 to 3 lines, each beginning with \"FACT:\" and nothing else. If there is nothing durable, output NONE.\n\n{transcript}"
+    );
+    let req = ChatRequest {
+        model,
+        messages: vec![ChatMessage::user(prompt)],
+        tools: vec![],
+        temperature: Some(0.0),
+        max_tokens: Some(300),
+        cache_hint: false,
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let outcome = provider.stream_chat(req, tx).await?;
+    let _ = drain.await;
+    let facts = parse_facts(&outcome.content);
+    if facts.is_empty() {
+        return Ok(());
+    }
+    for fact in facts {
+        memory
+            .write(
+                &fact,
+                &[
+                    "auto".to_string(),
+                    "learned".to_string(),
+                    format!("session:{session_id}"),
+                ],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Resolve "provider:model" or "provider/model". Bare model ids are invalid
+/// here because a fallback must name the provider that serves it.
+fn split_route(spec: &str) -> Option<(String, String)> {
+    let spec = spec.trim();
+    let sep = spec.find([':', '/'])?;
+    let (provider, rest) = spec.split_at(sep);
+    let model = &rest[1..];
+    if provider.trim().is_empty() || model.trim().is_empty() {
+        return None;
+    }
+    Some((provider.trim().to_string(), model.trim().to_string()))
+}
+
+fn route_attempts(provider: &str, model: &str, fallbacks: &[String]) -> Vec<(String, String)> {
+    let mut out = vec![(provider.to_string(), model.to_string())];
+    for spec in fallbacks {
+        let Some(route) = split_route(spec) else {
+            continue;
+        };
+        if !out.contains(&route) {
+            out.push(route);
+        }
+    }
+    out
+}
+
+fn parse_facts(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("FACT:")
+            .or_else(|| line.strip_prefix("fact:"))
+            .unwrap_or("");
+        let fact = rest.trim();
+        if fact.is_empty() || fact.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let fact: String = fact.chars().take(500).collect();
+        if !out.iter().any(|x| x == &fact) {
+            out.push(fact);
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
+    out
+}
+
+fn derive_title(text: &str) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("New chat");
+    let cleaned = line.trim().trim_start_matches(['#', '>', '-', '*', ' ']);
+    let mut title: String = cleaned.chars().take(64).collect();
+    if title.trim().is_empty() {
+        title = "New chat".into();
+    }
+    title
+}
+
+pub fn estimate_tokens(history: &[ChatMessage]) -> u64 {
+    let mut chars = 0usize;
+    for m in history {
+        chars += m.content.len();
+        for t in &m.tool_calls {
+            chars += t.name.len() + t.arguments.len();
+        }
+        chars += 16;
+    }
+    (chars / 4) as u64
+}
+
+fn redact_arguments(args: &serde_json::Value) -> String {
+    fn scrub(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, value) in map {
+                    let lower = key.to_ascii_lowercase();
+                    let secret = ["token", "secret", "password", "api_key", "apikey", "authorization", "cookie", "credential"]
+                        .iter()
+                        .any(|needle| lower.contains(needle));
+                    out.insert(
+                        key.clone(),
+                        if secret {
+                            serde_json::Value::String("[REDACTED]".into())
+                        } else {
+                            scrub(value)
+                        },
+                    );
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(scrub).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    let text = serde_json::to_string(&scrub(args)).unwrap_or_else(|_| "{}".into());
+    text.chars().take(2000).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_short() {
+        let t = derive_title("  # Fix the gateway\nand then do more");
+        assert_eq!(t, "Fix the gateway");
+        assert!(derive_title("x").len() <= 64);
+    }
+
+    #[test]
+    fn estimates_tokens() {
+        let h = vec![ChatMessage::user("a".repeat(400))];
+        assert!(estimate_tokens(&h) >= 100);
+    }
+
+    #[test]
+    fn redacts_secret_arguments() {
+        let args = serde_json::json!({
+            "command": "curl",
+            "token": "abc",
+            "nested": {"api_key": "def", "path": "/tmp/x"},
+            "list": [{"password": "ghi", "ok": 1}]
+        });
+        let redacted = redact_arguments(&args);
+        assert!(!redacted.contains("abc"), "{redacted}");
+        assert!(!redacted.contains("def"), "{redacted}");
+        assert!(!redacted.contains("ghi"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("/tmp/x"));
+    }
+
+    #[test]
+    fn fallback_routes_parse_and_dedupe() {
+        let routes = route_attempts(
+            "primary",
+            "m1",
+            &[
+                "backup:m2".into(),
+                "third/m3".into(),
+                "backup:m2".into(),
+                "broken".into(),
+                ":missing".into(),
+                "nopemodel:".into(),
+            ],
+        );
+        assert_eq!(
+            routes,
+            vec![
+                ("primary".into(), "m1".into()),
+                ("backup".into(), "m2".into()),
+                ("third".into(), "m3".into()),
+            ]
+        );
+        assert_eq!(split_route("openai:gpt-4.1"), Some(("openai".into(), "gpt-4.1".into())));
+        assert!(split_route("gpt-4.1").is_none());
+    }
+
+    #[test]
+    fn facts_are_bounded_and_deduped() {
+        let facts = parse_facts(
+            "Here you go:\nFACT: Prefers Rust\nfact: Prefers Rust\nFACT: Uses SQLite\nFACT: Runs on ARM\nFACT: fourth is dropped\nFACT:",
+        );
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[0], "Prefers Rust");
+        assert_eq!(facts[2], "Runs on ARM");
+        assert!(parse_facts("NONE").is_empty());
+        assert!(parse_facts("just prose").is_empty());
+    }
+}

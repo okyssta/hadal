@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+node_modules/
+dist/
+research/repos/
+research/*.clone.log
+testhome/
+benchhome/
+*.log
+
+# Native desktop build tree
+apps/desktop-native/target/
+
+# Android build intermediates (the APK lands in dist/)
+apps/android/build/
+
+# credentials & local state (never commit)
+auth.json
+.hadal/
+secrets/
+*.token
