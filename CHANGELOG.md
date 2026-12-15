@@ -3,7 +3,7 @@
 All notable changes to Hadal are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-15
 
 ### Added
 - Self-update: `hadal update` checks the latest GitHub release, verifies its
