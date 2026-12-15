@@ -22,12 +22,12 @@ One line per platform. Binaries are built by CI for every release — Linux (x86
 
 **Linux / macOS**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+curl -fsSL https://www.hadal.run/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.ps1 | iex
+irm https://www.hadal.run/install.ps1 | iex
 ```
 
 The installer downloads the latest GitHub release for your OS/architecture, verifies its SHA-256, and puts `hadal` on your `PATH`. Prefer building from source?

@@ -15,7 +15,7 @@
 The public repository needs no token and no `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+curl -fsSL https://www.hadal.run/install.sh | sh
 ```
 
 It selects the latest release asset for your OS/architecture, verifies the

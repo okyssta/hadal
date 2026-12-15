@@ -40,7 +40,7 @@ for Windows) download the matching asset, verify its SHA-256 and install
 `hadal` for the current user. No root or background service is required.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+curl -fsSL https://www.hadal.run/install.sh | sh
 ```
 
 To run a local tarball directly:
