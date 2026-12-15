@@ -3,40 +3,33 @@
 ## Workflows
 
 - `.github/workflows/ci.yml` runs on pushes to `main`, pull requests and manual
-  dispatch. It installs the Linux windowing libraries needed by eframe and runs
-  `cargo test --workspace` plus the native desktop test.
-- `.github/workflows/build.yml` runs on pushes to `main`, tags matching `v*`,
-  and manual dispatch. It builds the signed Android APK and the Linux x86_64 and
-  aarch64 server/desktop tarballs, and uploads all as workflow artifacts. On a `v*` tag
-  it publishes a GitHub release with the tarball, APK, desktop binary and
-  SHA-256 files.
+  dispatch. It runs `cargo test --workspace`, builds the release binary, stages
+  the tarball and runs `scripts/smoke-release.sh`.
+- `.github/workflows/release.yml` runs on `v*` tags and manual dispatch. It
+  builds the `hadal` CLI for Linux x86_64/ARM64, macOS Intel/Apple Silicon and
+  Windows x86_64, writes a SHA-256 file per archive, and publishes them to the
+  GitHub release.
 
-## One-line install from a private release
+## One-line install
 
-The repository is private, so the installer needs a token with repository read
-access. Export one locally, then pipe the installer through `sudo`:
+The public repository needs no token and no `sudo`:
 
 ```bash
-export GH_TOKEN="$(gh auth token)"
-curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-  https://raw.githubusercontent.com/okyssta/hadal-agent/main/scripts/install-remote.sh \
-  | sudo -E bash
+curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
 ```
 
-The script selects `hadal-*-<uname -m>-unknown-linux-gnu.tar.gz` from the latest
-release, verifies its published SHA-256, and runs the packaged `install.sh`.
+It selects the latest release asset for your OS/architecture, verifies the
+published SHA-256, and installs `hadal` into `~/.local/bin` (override with
+`HADAL_INSTALL_DIR`). Pin a release with `HADAL_VERSION=v0.1.0`. On Windows,
+use `scripts/install.ps1` instead.
 
 ## Manual build
 
 ```bash
-# Android (requires JDK 17, Android SDK 35, build-tools 35.0.0)
-ANDROID_SDK_ROOT="$ANDROID_HOME" ./apps/android/build.sh
+# Release binary (what the release workflow ships)
+cargo build --release --locked -p hadal-cli
 
-# Linux server + desktop + tarball
+# Versioned tarball with docs, then a fresh-extraction smoke test
 ./scripts/package.sh
 ./scripts/smoke-release.sh
 ```
-
-The Android build script uses a local debug keystore for a sideload APK; it is
-not a Play Store signing setup. Desktop binaries are built for Linux x86_64 and aarch64; macOS/Windows
-packaging is not configured yet.

@@ -68,17 +68,36 @@ impl SmartApprover {
 pub fn smart_is_high_risk(name: &str, arguments: &serde_json::Value) -> bool {
     let n = name.to_lowercase();
     let high_names = [
-        "shell", "bash", "exec", "command", "run_command", "terminal", "process",
-        "write_file", "patch", "edit_file", "apply_patch", "delete", "remove_file",
-        "move_file", "web_fetch", "http_request", "browser", "deploy", "publish",
+        "shell",
+        "bash",
+        "exec",
+        "command",
+        "run_command",
+        "terminal",
+        "process",
+        "write_file",
+        "patch",
+        "edit_file",
+        "apply_patch",
+        "delete",
+        "remove_file",
+        "move_file",
+        "web_fetch",
+        "http_request",
+        "browser",
+        "deploy",
+        "publish",
     ];
     if high_names.iter().any(|h| n.contains(h)) {
         return true;
     }
     // Writes outside the workspace are high risk.
     let args_text = arguments.to_string().to_lowercase();
-    if args_text.contains("/etc/") || args_text.contains("~/.ssh") || args_text.contains("/root/")
-        || args_text.contains("..\\") || args_text.contains("../")
+    if args_text.contains("/etc/")
+        || args_text.contains("~/.ssh")
+        || args_text.contains("/root/")
+        || args_text.contains("..\\")
+        || args_text.contains("../")
     {
         return true;
     }
@@ -195,7 +214,8 @@ impl Agent {
         let pc = crate::provider::catalog::catalog_provider_config_for(id)
             .ok_or_else(|| HadalError::Config(format!("unknown provider '{id}'")))?;
         let p = crate::provider::build_provider(id, &pc)?;
-        self.providers.upsert(id, p);
+        let ready = crate::provider::provider_ready(id, &pc);
+        self.providers.upsert(id, p, ready);
         Ok(())
     }
 
@@ -379,9 +399,20 @@ impl Agent {
             .get_session(session_id)
             .await?
             .ok_or_else(|| HadalError::SessionNotFound(session_id.to_string()))?;
-        let provider = self.providers.get(&session.provider).ok_or_else(|| {
-            HadalError::Config(format!("provider '{}' is not configured", session.provider))
-        })?;
+        let provider = match self.providers.get(&session.provider) {
+            Some(p) => p,
+            None => {
+                // Emit an error event as well as returning: callers such as the
+                // one-shot CLI wait on the event bus, so a silent early return
+                // would leave them hanging.
+                let message = format!("provider '{}' is not configured", session.provider);
+                let _ = events.send(AgentEvent::Error {
+                    turn_id,
+                    message: message.clone(),
+                });
+                return Err(HadalError::Config(message));
+            }
+        };
 
         let _ = events.send(AgentEvent::TurnStarted {
             turn_id,
@@ -401,10 +432,7 @@ impl Agent {
             if session.title.trim().is_empty() || session.title == "New chat" {
                 self.store.update_title(session_id, &title).await?;
                 session.title = title.clone();
-                let _ = events.send(AgentEvent::Title {
-                    session_id,
-                    title,
-                });
+                let _ = events.send(AgentEvent::Title { session_id, title });
             }
             let mem = if self.config.memory_enabled {
                 memory_context(self.ctx.memory.clone(), &text).await
@@ -420,7 +448,8 @@ impl Agent {
             } else {
                 String::new()
             };
-            let system = ChatMessage::system(self.system_prompt(&mem, &skills, &session.system_extra));
+            let system =
+                ChatMessage::system(self.system_prompt(&mem, &skills, &session.system_extra));
             self.store.append_message(session_id, &system).await?;
             history.push(system);
         }
@@ -583,15 +612,12 @@ impl Agent {
                         Ok(HookDecision::Allow) => {}
                         Ok(HookDecision::Rewrite(next)) => args = next,
                         Ok(HookDecision::Block(reason)) => {
-                            hook_block = Some(ToolOutput::err(format!(
-                                "blocked by plugin hook: {reason}"
-                            )));
+                            hook_block =
+                                Some(ToolOutput::err(format!("blocked by plugin hook: {reason}")));
                             break;
                         }
                         Err(e) => {
-                            hook_block = Some(ToolOutput::err(format!(
-                                "plugin hook failed: {e}"
-                            )));
+                            hook_block = Some(ToolOutput::err(format!("plugin hook failed: {e}")));
                             break;
                         }
                     }
@@ -911,10 +937,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             return Ok(history);
         }
         tracing::info!(estimate, threshold, "compressing session history");
-        let system = history
-            .iter()
-            .find(|m| m.role == Role::System)
-            .cloned();
+        let system = history.iter().find(|m| m.role == Role::System).cloned();
         let keep_from = history.len().saturating_sub(10);
         let (old, keep) = history.split_at(keep_from);
         let mut transcript = String::new();
@@ -1068,7 +1091,10 @@ fn parse_facts(text: &str) -> Vec<String> {
 }
 
 fn derive_title(text: &str) -> String {
-    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("New chat");
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("New chat");
     let cleaned = line.trim().trim_start_matches(['#', '>', '-', '*', ' ']);
     let mut title: String = cleaned.chars().take(64).collect();
     if title.trim().is_empty() {
@@ -1096,9 +1122,18 @@ fn redact_arguments(args: &serde_json::Value) -> String {
                 let mut out = serde_json::Map::new();
                 for (key, value) in map {
                     let lower = key.to_ascii_lowercase();
-                    let secret = ["token", "secret", "password", "api_key", "apikey", "authorization", "cookie", "credential"]
-                        .iter()
-                        .any(|needle| lower.contains(needle));
+                    let secret = [
+                        "token",
+                        "secret",
+                        "password",
+                        "api_key",
+                        "apikey",
+                        "authorization",
+                        "cookie",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
                     out.insert(
                         key.clone(),
                         if secret {
@@ -1175,7 +1210,10 @@ mod tests {
                 ("third".into(), "m3".into()),
             ]
         );
-        assert_eq!(split_route("openai:gpt-4.1"), Some(("openai".into(), "gpt-4.1".into())));
+        assert_eq!(
+            split_route("openai:gpt-4.1"),
+            Some(("openai".into(), "gpt-4.1".into()))
+        );
         assert!(split_route("gpt-4.1").is_none());
     }
 

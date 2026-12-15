@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -179,11 +179,10 @@ impl super::Provider for AnthropicProvider {
                 body: truncate(&body, 2000),
             });
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| HadalError::Provider {
-                provider: self.id.clone(),
-                message: format!("models response: {e}"),
-            })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| HadalError::Provider {
+            provider: self.id.clone(),
+            message: format!("models response: {e}"),
+        })?;
         let mut models: Vec<String> = value["data"]
             .as_array()
             .map(|rows| {
@@ -256,10 +255,8 @@ impl super::Provider for AnthropicProvider {
                                 .unwrap_or("")
                                 .to_string();
                             if let Some(u) = m.get("usage") {
-                                out.usage.input_tokens = u
-                                    .get("input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
+                                out.usage.input_tokens =
+                                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                                 out.usage.cached_tokens = u
                                     .get("cache_read_input_tokens")
                                     .and_then(Value::as_u64)
@@ -290,9 +287,7 @@ impl super::Provider for AnthropicProvider {
                         if let Some(delta) = v.get("delta") {
                             match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "text_delta" => {
-                                    if let Some(text) =
-                                        delta.get("text").and_then(Value::as_str)
-                                    {
+                                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                         out.content.push_str(text);
                                         let _ = tx
                                             .send(ProviderEvent::TextDelta(text.to_string()))
@@ -305,9 +300,7 @@ impl super::Provider for AnthropicProvider {
                                     {
                                         out.reasoning.push_str(text);
                                         let _ = tx
-                                            .send(ProviderEvent::ReasoningDelta(
-                                                text.to_string(),
-                                            ))
+                                            .send(ProviderEvent::ReasoningDelta(text.to_string()))
                                             .await;
                                     }
                                 }
@@ -493,8 +486,8 @@ mod tests {
         pc.api_key = Some("oauth-token".into());
         pc.api_key_header = "authorization".into();
         pc.default_model = "claude-sonnet-4-5".into();
-        let p =
-            AnthropicProvider::new("claude-oauth", &pc, "https://api.anthropic.com".into()).unwrap();
+        let p = AnthropicProvider::new("claude-oauth", &pc, "https://api.anthropic.com".into())
+            .unwrap();
         let built = p.build_request(&request()).unwrap().build().unwrap();
         assert_eq!(
             built.headers().get("authorization").unwrap(),

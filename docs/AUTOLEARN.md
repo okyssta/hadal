@@ -34,12 +34,8 @@ extra provider call per learning interval.
 ## Where the facts appear
 
 Memory is injected at **session start**, so a fact learned in one session is
-available to later sessions, not to the turn that produced it. Search it in the
-web Knowledge panel, with `memory_search`, or:
-
-```bash
-curl 'http://127.0.0.1:8787/api/memory?q=concise'
-```
+available to later sessions, not to the turn that produced it. Search it with
+the `memory_search` tool, in the TUI, or directly in SQLite.
 
 ## Limits
 
@@ -50,5 +46,6 @@ curl 'http://127.0.0.1:8787/api/memory?q=concise'
 - The transcript is sent to the configured provider, and memory is stored as
   plaintext in the SQLite database. Treat both with the same care as chat
   history.
-- A process that exits immediately after a CLI turn may drop the background
-  extraction task; the gateway is long-lived, so it does not have this problem.
+- A short-lived `hadal chat --query` or `hadal orchestrate` process can exit
+  before the background extraction task finishes; interactive TUI sessions are
+  long-lived and do not have this problem.

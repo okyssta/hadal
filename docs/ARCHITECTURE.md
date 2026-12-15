@@ -1,17 +1,18 @@
 # Hadal Architecture
 
-This document describes the code that exists today. Planned work is marked **planned** and lives in `PLAN.md`.
+Hadal is a single Rust binary with a terminal UI and CLI. This document
+describes the code that exists today.
 
 ## Crate boundaries
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
 | `hadal-core` | Config, canonical messages, provider trait + wire formats, agent loop, tools, skills, memory trait, MCP client, events, response cache | nothing in the workspace |
-| `hadal-store` | SQLite schema, `ConversationStore` + `MemoryAccess` implementations, device tokens, KV | `hadal-core` |
-| `hadal-gateway` | axum router, auth/pairing extractor, approval broker, event bus, WS handler, static PWA | core, store |
-| `hadal-cli` | `hadal` binary: config wiring, commands, terminal rendering, CLI approver | core, store, gateway |
+| `hadal-store` | SQLite schema, `ConversationStore` + `MemoryAccess` implementations, KV | `hadal-core` |
+| `hadal-cli` | `hadal` binary: config wiring, commands, TUI, terminal rendering, CLI approver | core, store |
 
-The dependency direction is one-way. Core defines traits; store and gateway implement them. Core never imports axum or rusqlite.
+The dependency direction is one-way. Core defines traits; store implements
+them. Core never imports rusqlite.
 
 ## Turn loop (`crates/hadal-core/src/agent.rs`)
 
@@ -52,13 +53,14 @@ async fn stream_chat(&self, req: ChatRequest, tx: Sender<ProviderEvent>) -> Resu
 - **OpenAI-compatible** (`openai.rs`): `/chat/completions`, `stream: true`, optional `stream_options.include_usage`, tool-call deltas accumulated by index, reasoning fields (`reasoning_content`, `reasoning`), non-SSE JSON fallback.
 - **Anthropic** (`anthropic.rs`): `/v1/messages`, system block, tool_use/tool_result conversion, `input_json_delta` assembly, cache breakpoints on system + last tool when `cache_hint`.
 - **Gemini** (`gemini.rs`): `streamGenerateContent?alt=sse`, `systemInstruction`, `functionCall`/`functionResponse`, usage metadata.
+- **OpenAI Responses** (`responses.rs`): `/responses` streaming for ChatGPT/Codex subscription endpoints.
 
 Shared:
 
 - `sse.rs` decodes bytes, handles CRLF, comments, multi-line data and arbitrary chunk splits (unit-tested).
 - `send_with_retry` retries only before a stream is consumed: 429/5xx and transport errors, three attempts, exponential backoff.
-- `catalog.rs` holds 51 presets, including ChatGPT/Codex (`responses`) and Claude OAuth (`anthropic` bearer); any custom compatible endpoint is a config entry. Native Bedrock/Vertex and automatic OAuth refresh are **planned** (M7).
-- Keys are read from `api_key_env` (or a literal `api_key` for local servers). Config stores env names.
+- `catalog.rs` and `catalog_data.rs` hold the generated provider catalog plus curated presets; any custom compatible endpoint is a config entry.
+- Keys are read from `api_key_env`, `~/.hadal/auth.json`, a token file, or a literal `api_key` for local servers.
 
 ## Tools (`crates/hadal-core/src/tools/`)
 
@@ -71,7 +73,10 @@ trait Tool {
 }
 ```
 
-Built-ins: `shell`, `read_file`, `write_file`, `list_dir`, `search_files`, `http_fetch`, `memory_search`, `memory_write`, `skill_list`, `skill_view`.
+Built-ins: `shell`, `read_file`, `write_file`, `edit_file`, `apply_patch`,
+`list_dir`, `search_files`, `http_fetch`, `web_search`, `memory_search`,
+`memory_write`, `skill_list`, `skill_view`, screen tools, plus MCP, Hermes,
+OpenClaw and AG-UI client tools when configured.
 
 Path safety: lexical normalization then canonicalization of the longest existing prefix; the result must start with the workspace or an allowed root. This rejects `..` and symlink escapes.
 
@@ -101,35 +106,17 @@ Tables:
 - `memories(id, content, tags JSON, created_at, updated_at)`
 - `memories_fts(id UNINDEXED, content, tags)` — FTS5, porter/unicode61; LIKE fallback if FTS5 is unavailable
 - `messages_fts(id, session_id, content)` — searchable transcript
-- `devices(id, name, token_hash UNIQUE, created_at, last_seen_at)`
-- `kv(key, value)` — environment id, future settings
+- `kv(key, value)` — settings and future reservations
 - `plugins(id, kind, command, enabled, created_at)` — reserved for sidecar hosts
 
 `ConversationStore` is the core trait: create/get/list sessions, list/append messages, title, summary, usage, delete, compact. `MemoryAccess` is search/write/recent.
 
-**Known debt (M1):** compaction deletes and reinserts messages (it now preserves the system prompt and summary). The target model is session → window → immutable events with a compaction fork, so history is never destroyed and a bad summary can be re-derived.
+**Known debt:** compaction deletes and reinserts messages (it preserves the system prompt and summary). The target model is session → window → immutable events with a compaction fork, so history is never destroyed and a bad summary can be re-derived.
 
-## Gateway (`crates/hadal-gateway/src/`)
+## CLI and TUI (`crates/hadal-cli/src/`)
 
-- `lib.rs`: `AppState`, `EventBus` (per-session broadcast), auth extractor, pairing code/token helpers, router, static assets, `.well-known`.
-- `api.rs`: REST handlers.
-- `ws.rs`: WebSocket command loop, per-subscription forwarder task, 30 s ping, origin check.
-- `broker.rs`: approval waiters + early decisions, 300 s timeout → deny.
-
-Auth:
-
-- Loopback is trusted only when `trust_loopback` is true and `ConnectInfo` is a loopback address.
-- Otherwise `Authorization: Bearer <token>` or `?token=` for WS. Tokens are 32 random bytes hex; only SHA-256 hashes are stored.
-- Pairing code is normalized (dashes/case ignored), compared directly (constant-time is **planned**), and exchanged for a token.
-- WS `Origin`, when present, must match `Host`.
-
-## Web app (`apps/web/`)
-
-One HTML file with embedded CSS/JS; no build step, no framework. It stores the token in `localStorage`, probes `/api/sessions` so loopback works without pairing, renders streamed text via `textContent`, and renders tool calls as collapsed `<details>` blocks plus approval cards. PWA manifest + service worker make it installable; the service worker never caches `/api/` or `/ws`.
-
-## CLI (`crates/hadal-cli/src/main.rs`)
-
-`init`, `serve`, `chat`, `doctor`, `version`. `serve` wires config → provider registry → store → skills → tool registry (+ MCP) → agent → gateway. `chat` uses the same core with a terminal approver; `--yes` swaps in auto-approval.
+- `main.rs`: `init`, `chat`, `tui`, `orchestrate`, `auth`, `backup`, `providers`, `doctor`, `version`. It wires config → provider registry → store → skills → tool registry (+ MCP, plugins) → agent. `chat` and `orchestrate` use a terminal approver; `--yes` swaps in auto-approval. Bare `hadal` opens the TUI.
+- `tui.rs`: Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, `/models`, `/connect`, `/goal`, `/thinking`, `/settings`, command palette, live tokens/cache/TPS/context ring and clickable approval modes.
 
 ## Performance choices
 
@@ -141,12 +128,10 @@ One HTML file with embedded CSS/JS; no build step, no framework. It stores the t
 - Per-session locks instead of a global lock.
 - Lazy MCP: child processes start at boot but tools are only called on demand.
 
-## Known limitations (tracked)
+## Known limitations
 
-- No durable admission queue; a prompt accepted during a crash is lost (M1).
-- Compaction rewrites rows (M1).
-- No credential pools/OAuth (M7).
-- No channels (M4), AG-UI (M5), native desktop/mobile (M2/M6).
-- `http_fetch` has no SSRF policy yet (M3).
-- Approval code comparison is not constant-time (M3).
-- Shell children inherit the gateway environment (M3).
+- No durable admission queue; a prompt accepted during a crash is lost.
+- Compaction rewrites rows.
+- No credential pools or proactive OAuth refresh beyond one retry on 401.
+- `http_fetch` has no SSRF policy yet.
+- Shell children inherit the CLI environment.

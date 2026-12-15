@@ -20,7 +20,7 @@ hadal orchestrate -p "Review the plan" --bot writer --bot reviewer --synthesize 
   not to invent consensus. The coordinator is tool-free: no tools are advertised
   and any tool call is rejected, so text in a bot answer cannot trigger a write.
 - Each bot gets its own session titled `orchestrate · <bot name>`, so the runs
-  appear in the web sidebar and keep their history like any other session.
+  keep their history like any other session.
 
 ## Route resolution
 
@@ -33,8 +33,7 @@ A bot may inherit the global route or override part of it.
 | set | empty | that provider's `default_model` |
 | set | set | exactly that pair |
 
-`system_extra` is persisted on the session and appended to the system prompt, the
-same way sidebar bot sessions work.
+`system_extra` is persisted on the session and appended to the system prompt.
 
 ## What this is not
 

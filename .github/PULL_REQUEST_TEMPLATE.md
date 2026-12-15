@@ -9,16 +9,15 @@
 <!-- Commands run, and their real result. Do not paste a plan. -->
 
 - [ ] `cargo test --workspace`
-- [ ] `cargo test --manifest-path apps/desktop-native/Cargo.toml`
-- [ ] Browser/messaging suites if UI or channels changed
 - [ ] `./scripts/smoke-release.sh` if packaging changed
+- [ ] TUI checked in a real terminal if the interface changed
 
 ## Limits
 
-<!-- What remains unverified? Real providers, devices, macOS/iOS, public TLS? -->
+<!-- What remains unverified? Real providers, other OSes? -->
 
 ## Checklist
 
-- [ ] No credentials, device tokens or pairing codes are included
+- [ ] No credentials or auth tokens are included
 - [ ] Documentation updated if behavior or limits changed
 - [ ] The PR states what was demonstrated, not only what was intended

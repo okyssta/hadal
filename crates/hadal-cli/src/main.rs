@@ -6,13 +6,12 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use hadal_core::agent::{Agent, ApprovalDecision, ApprovalRequest, Approver, AutoApprover};
-use hadal_core::config::{expand_tilde, BotConfig, Config, Paths};
+use hadal_core::config::{BotConfig, Config, Paths, expand_tilde};
 use hadal_core::events::AgentEvent;
 use hadal_core::model::Role;
 use hadal_core::provider::ProviderRegistry;
 use hadal_core::skills::SkillRegistry;
-use hadal_core::tools::{default_registry, ToolCtx};
-use hadal_gateway::{generate_pairing_code, new_state, serve};
+use hadal_core::tools::{ToolCtx, default_registry};
 use hadal_store::SqliteStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
@@ -20,10 +19,34 @@ use uuid::Uuid;
 
 mod tui;
 
-static TUI_APPROVAL_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<tui::ApprovalItem>> = std::sync::OnceLock::new();
+static TUI_APPROVAL_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<tui::ApprovalItem>> =
+    std::sync::OnceLock::new();
+
+#[derive(Default)]
+struct EventBus {
+    map: std::sync::Mutex<std::collections::HashMap<Uuid, broadcast::Sender<AgentEvent>>>,
+}
+
+impl EventBus {
+    fn sender(&self, session: Uuid) -> broadcast::Sender<AgentEvent> {
+        let mut map = self.map.lock().expect("event bus lock");
+        map.entry(session)
+            .or_insert_with(|| broadcast::channel(512).0)
+            .clone()
+    }
+}
+
+struct CliState {
+    agent: Arc<Agent>,
+    bus: Arc<EventBus>,
+}
 
 #[derive(Parser)]
-#[command(name = "hadal", version, about = "Hadal — a local-first autonomous agent")]
+#[command(
+    name = "hadal",
+    version,
+    about = "Hadal — a local-first autonomous agent"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -36,19 +59,6 @@ struct Cli {
 enum Commands {
     /// Create ~/.hadal, config.toml and the workspace.
     Init,
-    /// Run the gateway (HTTP + WebSocket + web app).
-    Serve {
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        port: Option<u16>,
-        /// Trust requests from loopback without a device token.
-        #[arg(long)]
-        trust_loopback: bool,
-        /// Fixed pairing code (defaults to a random one printed at startup).
-        #[arg(long, env = "HADAL_PAIRING_CODE")]
-        pairing_code: Option<String>,
-    },
     /// Interactive terminal chat against the local agent core.
     Chat {
         /// Run a single prompt and exit.
@@ -97,7 +107,7 @@ enum Commands {
         #[arg(long)]
         synthesize: bool,
     },
-    /// Store a provider token in a 0600 file and point config at it.
+    /// Store a provider token in the 0600 credential store (`auth.json`).
     Auth {
         /// Provider id from config.toml.
         provider: String,
@@ -122,6 +132,26 @@ enum Commands {
     Doctor,
     /// Print version and resolved paths.
     Version,
+}
+
+/// Apply `--provider` / `--model` before the state is built. A catalog-only
+/// provider resolves its default model from the generated catalog; otherwise
+/// `resolve_model` would fall back to an unrelated configured preset.
+fn apply_route_override(config: &mut Config, provider: Option<String>, model: Option<String>) {
+    if let Some(p) = provider {
+        let default_model = config
+            .providers
+            .get(&p)
+            .map(|pc| pc.default_model.clone())
+            .or_else(|| {
+                hadal_core::provider::catalog::catalog_provider_config_for(&p)
+                    .map(|pc| pc.default_model)
+            })
+            .unwrap_or_else(|| "default".into());
+        config.agent.default_model = format!("{p}/{}", model.unwrap_or(default_model));
+    } else if let Some(m) = model {
+        config.agent.default_model = m;
+    }
 }
 
 #[tokio::main]
@@ -149,7 +179,10 @@ async fn main() -> Result<()> {
         provider: None,
         model: None,
     }) {
-        Commands::Auth { provider, token_env } => {
+        Commands::Auth {
+            provider,
+            token_env,
+        } => {
             let mut token = token_env
                 .as_deref()
                 .and_then(|name| std::env::var(name).ok())
@@ -190,9 +223,15 @@ async fn main() -> Result<()> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600));
+                    let _ = std::fs::set_permissions(
+                        &auth_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
                 }
-                println!("stored credential for '{provider}' in {}", auth_path.display());
+                println!(
+                    "stored credential for '{provider}' in {}",
+                    auth_path.display()
+                );
                 return Ok(());
             }
         }
@@ -202,8 +241,9 @@ async fn main() -> Result<()> {
             println!("Config:     {}", paths.config_file.display());
             println!("Skills:     {}", paths.skills_dir.display());
             println!("Workspace:  {}", paths.workspace.display());
-            println!("\nNext: add an API key to {} and run `hadal serve`.",
-                paths.env_file.display());
+            println!(
+                "\nNext: add a key with `hadal auth <provider>` (or /connect in the TUI), then run `hadal`."
+            );
         }
         Commands::Backup { out } => {
             let out = out.unwrap_or_else(|| {
@@ -220,39 +260,85 @@ async fn main() -> Result<()> {
             println!("size:   {size} bytes");
         }
         Commands::Providers { filter } => {
-            let registry = ProviderRegistry::from_config(&config)?;
-            let usable: std::collections::HashSet<String> =
-                registry.ids().into_iter().collect();
+            // Readiness follows actual credentials: env var, config key,
+            // key file, auth.json, or a local server. A built provider
+            // without a key is listed but must not show as ready.
+            let usable: std::collections::HashSet<String> = config
+                .providers
+                .iter()
+                .filter(|(id, pc)| pc.enabled && hadal_core::provider::provider_ready(id, pc))
+                .map(|(id, _)| id.to_string())
+                .chain(
+                    hadal_core::provider::catalog_data::CATALOG
+                        .iter()
+                        .filter(|e| !config.providers.contains_key(e.id))
+                        .filter(|e| {
+                            hadal_core::provider::provider_ready(
+                                e.id,
+                                &hadal_core::provider::catalog::catalog_provider_config(e),
+                            )
+                        })
+                        .map(|e| e.id.to_string()),
+                )
+                .collect();
             let needle = filter.as_deref().unwrap_or("").to_lowercase();
             let mut shown = 0usize;
             let mut total_models = 0usize;
             for e in hadal_core::provider::catalog_data::CATALOG {
-                if !needle.is_empty() && !e.id.contains(&needle) && !e.default_model.contains(&needle) {
+                if !needle.is_empty()
+                    && !e.id.to_lowercase().contains(&needle)
+                    && !e.default_model.to_lowercase().contains(&needle)
+                {
                     continue;
                 }
+                // A config/preset entry wins over the generated catalog entry
+                // for the same id, so the flagship providers show the model
+                // the app actually uses.
+                let (kind, default_model, model_count) = match config.providers.get(e.id) {
+                    Some(pc) => (
+                        format!("{:?}", pc.kind).to_lowercase(),
+                        pc.default_model.clone(),
+                        if pc.models.is_empty() {
+                            e.models.len()
+                        } else {
+                            pc.models.len()
+                        },
+                    ),
+                    None => (
+                        e.kind.to_string(),
+                        e.default_model.to_string(),
+                        e.models.len(),
+                    ),
+                };
                 let has = usable.contains(e.id);
-                total_models += e.models.len();
+                total_models += model_count;
                 println!(
                     "{}{:<28} {:<10} {}  ({} models)",
                     if has { "● " } else { "  " },
                     e.id,
-                    e.kind,
-                    e.default_model,
-                    e.models.len()
+                    kind,
+                    default_model,
+                    model_count
                 );
                 shown += 1;
             }
             // Curated presets not in the catalog still count.
-            for id in config.providers.keys() {
+            for (id, pc) in &config.providers {
                 if hadal_core::provider::catalog::catalog_entry(id).is_none()
-                    && (needle.is_empty() || id.contains(&needle))
+                    && (needle.is_empty() || id.to_lowercase().contains(&needle))
                 {
-                    println!("● {:<28} preset     {}", id, config.providers[id].default_model);
+                    println!(
+                        "{} {:<28} {:<10} {}",
+                        if usable.contains(id) { "● " } else { "  " },
+                        id,
+                        format!("{:?}", pc.kind).to_lowercase(),
+                        pc.default_model
+                    );
                     shown += 1;
                 }
             }
             println!(
-                "\n{} shown · {} catalog models · ● = credentials ready (env, auth.json, or no key needed)",
+                "\n{} shown · {} models · ● = credentials ready (env, auth.json, or no key needed)",
                 shown, total_models
             );
             println!("add a key:  hadal auth <provider>   (stored in ~/.hadal/auth.json, 0600)");
@@ -264,58 +350,42 @@ async fn main() -> Result<()> {
             println!("home: {}", paths.home.display());
             println!("db:   {}", paths.db_file.display());
         }
-        Commands::Serve {
-            host,
-            port,
-            trust_loopback,
-            pairing_code,
+        Commands::Tui {
+            session,
+            yes,
+            provider,
+            model,
         } => {
-            if let Some(h) = &host {
-                config.server.host = h.clone();
-            }
-            if let Some(p) = port {
-                config.server.port = p;
-            }
-            if trust_loopback {
-                config.server.trust_loopback = true;
-            }
-            let is_loopback = matches!(config.server.host.as_str(), "127.0.0.1" | "localhost" | "::1");
-            if !is_loopback && !trust_loopback {
-                config.server.trust_loopback = false;
-            }
-            let code = pairing_code.unwrap_or_else(generate_pairing_code);
-            let broker = Arc::new(hadal_gateway::ApprovalBroker::default());
-            let state = build_state(
-                config.clone(),
-                &paths,
-                broker.clone(),
-                &code,
-                broker,
-            )
-            .await?;
-            let addr: std::net::SocketAddr = format!("{}:{}", config.server.host, config.server.port)
-                .parse()
-                .context("invalid host/port")?;
-            print_startup(&config, &paths, &code, addr);
-            serve(state, addr).await?;
-        }
-        Commands::Tui { session, yes, provider, model } => {
-            if let Some(p) = provider {
-                let default_model = config.providers.get(&p).map(|pc| pc.default_model.clone()).unwrap_or_else(|| "default".into());
-                config.agent.default_model = format!("{p}/{}", model.unwrap_or(default_model));
-            } else if let Some(m) = model {
-                config.agent.default_model = m;
-            }
+            apply_route_override(&mut config, provider, model);
             let (approval_tx, approval_rx) = tokio::sync::mpsc::channel::<tui::ApprovalItem>(16);
             let _ = TUI_APPROVAL_TX.set(approval_tx.clone());
             let (tui_approver, mode_handle) = tui::approver_with_mode(approval_tx);
-            let approver: Arc<dyn Approver> = if yes { Arc::new(AutoApprover) } else { tui_approver };
-            let state = build_state(config.clone(), &paths, approver, "", Arc::new(hadal_gateway::ApprovalBroker::default())).await?;
+            let approver: Arc<dyn Approver> = if yes {
+                Arc::new(AutoApprover)
+            } else {
+                tui_approver
+            };
+            let state = build_state(config.clone(), &paths, approver).await?;
             let agent = state.agent.clone();
-            let sid = match session { Some(s) => Uuid::parse_str(&s).context("invalid session id")?, None => agent.create_session("New chat").await?.id };
-            tui::run_tui_with_rx(agent, state.bus.sender(sid), Some(sid), approval_rx, mode_handle).await?;
+            let sid = match session {
+                Some(s) => Uuid::parse_str(&s).context("invalid session id")?,
+                None => agent.create_session("New chat").await?.id,
+            };
+            tui::run_tui_with_rx(
+                agent,
+                state.bus.sender(sid),
+                Some(sid),
+                approval_rx,
+                mode_handle,
+            )
+            .await?;
         }
-        Commands::Orchestrate { prompt, bot, yes, synthesize } => {
+        Commands::Orchestrate {
+            prompt,
+            bot,
+            yes,
+            synthesize,
+        } => {
             let selected = if bot.is_empty() {
                 config.bots.clone()
             } else {
@@ -336,40 +406,23 @@ async fn main() -> Result<()> {
             } else {
                 Arc::new(CliApprover)
             };
-            let state = build_state(
-                config.clone(),
-                &paths,
-                approver,
-                "",
-                Arc::new(hadal_gateway::ApprovalBroker::default()),
-            )
-            .await?;
+            let state = build_state(config.clone(), &paths, approver).await?;
             run_orchestrate(&state, &config, &selected, &prompt, synthesize).await?;
         }
-        Commands::Chat { query, session, yes, provider, model } => {
-            if let Some(p) = provider {
-                let default_model = config
-                    .providers
-                    .get(&p)
-                    .map(|pc| pc.default_model.clone())
-                    .unwrap_or_else(|| "default".into());
-                config.agent.default_model = format!("{p}/{}", model.unwrap_or(default_model));
-            } else if let Some(m) = model {
-                config.agent.default_model = m;
-            }
+        Commands::Chat {
+            query,
+            session,
+            yes,
+            provider,
+            model,
+        } => {
+            apply_route_override(&mut config, provider, model);
             let approver: Arc<dyn Approver> = if yes {
                 Arc::new(AutoApprover)
             } else {
                 Arc::new(CliApprover)
             };
-            let state = build_state(
-                config.clone(),
-                &paths,
-                approver,
-                "",
-                Arc::new(hadal_gateway::ApprovalBroker::default()),
-            )
-            .await?;
+            let state = build_state(config.clone(), &paths, approver).await?;
             let agent = state.agent.clone();
             let sid = match session {
                 Some(s) => Uuid::parse_str(&s).context("invalid session id")?,
@@ -388,11 +441,14 @@ async fn build_state(
     config: Config,
     paths: &Paths,
     approver: Arc<dyn Approver>,
-    pairing_code: &str,
-    approvals: Arc<hadal_gateway::ApprovalBroker>,
-) -> Result<hadal_gateway::AppState> {
+) -> Result<CliState> {
     let providers = Arc::new(ProviderRegistry::from_config(&config)?);
     let store = Arc::new(SqliteStore::open(&paths.db_file)?);
+    if let Ok(n) = store.interrupt_open_turns().await {
+        if n > 0 {
+            tracing::warn!(turns = n, "marked unfinished turns as interrupted after restart");
+        }
+    }
     let skills = Arc::new(SkillRegistry::load(&paths.skills_dir));
 
     let workspace = config.workspace_path();
@@ -427,16 +483,16 @@ async fn build_state(
             )?;
         }
         if !config.tools.search_url.trim().is_empty() {
-            registry = registry.register(Arc::new(
-                hadal_core::tools::search::WebSearchTool::new(
-                    &config.tools.search_url,
-                    config.tools.search_results,
-                ),
-            ));
+            registry = registry.register(Arc::new(hadal_core::tools::search::WebSearchTool::new(
+                &config.tools.search_url,
+                config.tools.search_results,
+            )));
         }
         let mut plugin_hooks: Vec<Arc<dyn hadal_core::hooks::ToolHook>> = Vec::new();
-        let (hermes_tools, hermes_hooks) =
-            hadal_core::hermes::connect_all_with_hooks(&hadal_core::hermes::default_dir(&paths.home)).await;
+        let (hermes_tools, hermes_hooks) = hadal_core::hermes::connect_all_with_hooks(
+            &hadal_core::hermes::default_dir(&paths.home),
+        )
+        .await;
         for tool in hermes_tools {
             registry = registry.register(tool);
         }
@@ -463,30 +519,10 @@ async fn build_state(
         default_route,
     )
     .with_hooks(plugin_hooks);
-    Ok(new_state(
-        config,
-        paths.home.clone(),
-        store,
-        agent,
-        pairing_code.to_string(),
-        approvals,
-    )
-    .await)
-}
-
-fn print_startup(config: &Config, paths: &Paths, code: &str, addr: std::net::SocketAddr) {
-    let display = if config.server.public_url.is_empty() {
-        format!("http://{addr}")
-    } else {
-        config.server.public_url.clone()
-    };
-    println!("\n  Hadal gateway");
-    println!("  ─────────────");
-    println!("  Web app : {display}");
-    println!("  Pairing : {code}   (one-time, keep it private)");
-    println!("  Config  : {}", paths.config_file.display());
-    println!("  DB      : {}", paths.db_file.display());
-    println!("  Workspace: {}\n", config.tools.workspace);
+    Ok(CliState {
+        agent: Arc::new(agent),
+        bus: Arc::new(EventBus::default()),
+    })
 }
 
 fn bot_route(
@@ -515,7 +551,7 @@ fn bot_route(
 }
 
 async fn run_orchestrate(
-    state: &hadal_gateway::AppState,
+    state: &CliState,
     config: &Config,
     bots: &[BotConfig],
     prompt: &str,
@@ -576,7 +612,11 @@ async fn run_orchestrate(
         match result {
             Ok(text) => {
                 ok += 1;
-                let text = if text.trim().is_empty() { "(no text)" } else { text.trim() };
+                let text = if text.trim().is_empty() {
+                    "(no text)"
+                } else {
+                    text.trim()
+                };
                 if text != "(no text)" {
                     answers.push((name.clone(), text.to_string()));
                 }
@@ -613,9 +653,8 @@ async fn run_orchestrate(
 }
 
 fn synthesis_prompt(task: &str, answers: &[(String, String)]) -> String {
-    let mut out = format!(
-        "Task given to the team:\n{task}\n\nEach agent answered independently:\n"
-    );
+    let mut out =
+        format!("Task given to the team:\n{task}\n\nEach agent answered independently:\n");
     for (name, text) in answers {
         let capped: String = text.chars().take(6000).collect();
         out.push_str(&format!("\n### {name}\n{capped}\n"));
@@ -633,18 +672,32 @@ async fn run_once(
     sender: broadcast::Sender<AgentEvent>,
 ) -> Result<()> {
     let mut rx = sender.subscribe();
-    let task = tokio::spawn(async move { agent.run_turn(session, text, sender).await });
+    let mut task = tokio::spawn(async move { agent.run_turn(session, text, sender).await });
     loop {
-        match rx.recv().await {
-            Ok(ev) => {
-                let done = matches!(ev, AgentEvent::TurnFinished { .. } | AgentEvent::Error { .. });
-                render_event(&ev);
-                if done {
-                    break;
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    let done = matches!(
+                        ev,
+                        AgentEvent::TurnFinished { .. } | AgentEvent::Error { .. }
+                    );
+                    render_event(&ev);
+                    if done {
+                        break;
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            // A turn can fail before it emits any event (unknown provider,
+            // missing session). Do not wait on the bus in that case.
+            res = &mut task => {
+                return match res {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e.into()),
+                    Err(e) => Err(anyhow::anyhow!("agent task failed: {e}")),
+                };
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => break,
         }
     }
     task.await??;
@@ -663,10 +716,21 @@ fn render_event(ev: &AgentEvent) {
             use std::io::Write;
             let _ = std::io::stdout().flush();
         }
-        AgentEvent::ToolCall { name, arguments, .. } => {
-            println!("\n\x1b[36m[tool]\x1b[0m {name} {}", truncate(&arguments.to_string(), 300));
+        AgentEvent::ToolCall {
+            name, arguments, ..
+        } => {
+            println!(
+                "\n\x1b[36m[tool]\x1b[0m {name} {}",
+                truncate(&arguments.to_string(), 300)
+            );
         }
-        AgentEvent::ToolResult { name, output, is_error, duration_ms, .. } => {
+        AgentEvent::ToolResult {
+            name,
+            output,
+            is_error,
+            duration_ms,
+            ..
+        } => {
             let color = if *is_error { "\x1b[31m" } else { "\x1b[32m" };
             println!(
                 "{color}[{name} {}ms]\x1b[0m {}",
@@ -674,7 +738,12 @@ fn render_event(ev: &AgentEvent) {
                 truncate(output.trim(), 600)
             );
         }
-        AgentEvent::TurnFinished { duration_ms, steps, usage, .. } => {
+        AgentEvent::TurnFinished {
+            duration_ms,
+            steps,
+            usage,
+            ..
+        } => {
             println!(
                 "\n\x1b[2m({duration_ms} ms, {steps} steps, {} in / {} out tokens)\x1b[0m",
                 usage.input_tokens, usage.output_tokens
@@ -761,22 +830,9 @@ async fn doctor(config: &Config, paths: &Paths) -> Result<()> {
     println!("db:        {}", paths.db_file.display());
     println!("workspace: {}", config.workspace_path().display());
     println!("\nproviders:");
-    let mut ready = 0;
+    let mut ready = 0usize;
     for (id, p) in &config.providers {
-        let env_key = if p.api_key_env.is_empty() {
-            false
-        } else {
-            std::env::var(&p.api_key_env)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        };
-        let key = env_key
-            || p.api_key
-                .as_ref()
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-            || (!p.api_key_file.trim().is_empty()
-                && std::path::Path::new(&p.api_key_file).exists());
+        let key = hadal_core::provider::provider_ready(id, p);
         if key {
             ready += 1;
         }
@@ -788,11 +844,28 @@ async fn doctor(config: &Config, paths: &Paths) -> Result<()> {
             p.default_model
         );
     }
+    // Catalog providers activated by a key but absent from config.toml.
+    for e in hadal_core::provider::catalog_data::CATALOG {
+        if config.providers.contains_key(e.id) {
+            continue;
+        }
+        let pc = hadal_core::provider::catalog::catalog_provider_config(e);
+        if hadal_core::provider::provider_ready(e.id, &pc) {
+            ready += 1;
+            println!(
+                "  {:<12} catalog    key:yes  default: {}",
+                e.id, e.default_model
+            );
+        }
+    }
     println!("\n{ready} provider(s) with credentials");
     let (provider, model) = config.resolve_model(&config.agent.default_model)?;
     println!("default route: {provider}/{model}");
     let store = SqliteStore::open(&paths.db_file)?;
-    println!("sqlite fts5: {}", if store.fts_enabled() { "yes" } else { "no" });
+    println!(
+        "sqlite fts5: {}",
+        if store.fts_enabled() { "yes" } else { "no" }
+    );
     let skills = SkillRegistry::load(&paths.skills_dir);
     println!("skills: {}", skills.len());
     Ok(())

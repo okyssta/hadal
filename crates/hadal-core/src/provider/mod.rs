@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,22 +41,37 @@ pub trait Provider: Send + Sync {
 
 pub struct ProviderRegistry {
     providers: std::sync::RwLock<BTreeMap<String, Arc<dyn Provider>>>,
+    /// Providers that actually hold credentials (or need none). Built
+    /// providers stay in the registry without a key so `/models` can list
+    /// them, but the UI must not call those "connected".
+    ready: std::sync::RwLock<BTreeSet<String>>,
 }
 
 impl ProviderRegistry {
-    pub fn from_providers(providers: std::collections::BTreeMap<String, Arc<dyn Provider>>) -> Self {
+    pub fn from_providers(
+        providers: std::collections::BTreeMap<String, Arc<dyn Provider>>,
+    ) -> Self {
+        let ready = providers.keys().cloned().collect();
         Self {
             providers: std::sync::RwLock::new(providers),
+            ready: std::sync::RwLock::new(ready),
         }
     }
 
     /// Insert or replace one provider (e.g. after `hadal auth` writes a new
     /// credential). Takes effect on the next turn without a restart.
-    pub fn upsert(&self, id: &str, provider: Arc<dyn Provider>) {
+    /// `ready` says whether it currently has usable credentials.
+    pub fn upsert(&self, id: &str, provider: Arc<dyn Provider>, ready: bool) {
         self.providers
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), provider);
+        let mut r = self.ready.write().unwrap_or_else(|e| e.into_inner());
+        if ready {
+            r.insert(id.to_string());
+        } else {
+            r.remove(id);
+        }
     }
 
     pub fn remove(&self, id: &str) {
@@ -64,15 +79,23 @@ impl ProviderRegistry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.ready
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     pub fn from_config(cfg: &Config) -> Result<Self> {
         let mut providers = BTreeMap::new();
+        let mut ready = BTreeSet::new();
         for (id, pc) in &cfg.providers {
             if !pc.enabled {
                 continue;
             }
             let p = build_provider(id, pc)?;
+            if provider_ready(id, pc) {
+                ready.insert(id.clone());
+            }
             providers.insert(id.clone(), p);
         }
         // Catalog providers (models.dev / OpenCode + CommandCode + Pi sets)
@@ -83,20 +106,18 @@ impl ProviderRegistry {
                 continue;
             }
             let pc = catalog::catalog_provider_config(entry);
-            if crate::provider::api_key_for(entry.id, &pc).is_none() && !catalog::is_local(entry.id) {
+            if crate::provider::api_key_for(entry.id, &pc).is_none() && !catalog::is_local(entry.id)
+            {
                 continue;
             }
             if let Ok(p) = build_provider(entry.id, &pc) {
                 providers.insert(entry.id.to_string(), p);
+                ready.insert(entry.id.to_string());
             }
-        }
-        if providers.is_empty() {
-            return Err(HadalError::Config(
-                "no enabled providers; add one to config.toml".into(),
-            ));
         }
         Ok(Self {
             providers: std::sync::RwLock::new(providers),
+            ready: std::sync::RwLock::new(ready),
         })
     }
 
@@ -113,6 +134,17 @@ impl ProviderRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Ids whose credentials resolve right now. This is what the UI shows as
+    /// "connected"; `ids()` includes keyless catalog entries for listing.
+    pub fn ready_ids(&self) -> Vec<String> {
+        self.ready
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
             .cloned()
             .collect()
     }
@@ -158,11 +190,7 @@ pub fn build_provider(id: &str, pc: &ProviderConfig) -> Result<Arc<dyn Provider>
     )?))
 }
 
-pub(crate) fn build_inner(
-    id: &str,
-    pc: &ProviderConfig,
-    base: &str,
-) -> Result<Arc<dyn Provider>> {
+pub(crate) fn build_inner(id: &str, pc: &ProviderConfig, base: &str) -> Result<Arc<dyn Provider>> {
     let base = base.to_string();
     match pc.kind {
         ProviderKind::Openai => Ok(Arc::new(openai::OpenAiProvider::new(id, pc, base)?)),
@@ -172,11 +200,11 @@ pub(crate) fn build_inner(
     }
 }
 
-/// OpenCode/Pi-style credential store: ~/.hadal/auth.json maps provider id
-/// to {"key": "..."} (or a bare string). Written by `hadal auth <provider>`.
+/// OpenCode/Pi-style credential store: `$HADAL_HOME/auth.json` (normally
+/// `~/.hadal/auth.json`) maps provider id to {"key": "..."} (or a bare
+/// string). Written by `hadal auth <provider>` and the TUI's `/connect`.
 pub(crate) fn auth_json_key(provider_id: &str) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home).join(".hadal/auth.json");
+    let path = crate::config::hadal_home().join("auth.json");
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let entry = v.get(provider_id)?;
@@ -198,6 +226,26 @@ pub(crate) fn api_key_for(provider_id: &str, pc: &ProviderConfig) -> Option<Stri
         return Some(v);
     }
     auth_json_key(provider_id)
+}
+
+/// Whether a provider can make a request now: key present (env, config,
+/// key file, auth.json), local server, or a refreshable OAuth token.
+pub fn provider_ready(id: &str, pc: &ProviderConfig) -> bool {
+    if catalog::is_local(id) || api_key_for(id, pc).is_some() {
+        return true;
+    }
+    if !pc.refresh_url.trim().is_empty() {
+        let env_ok = !pc.refresh_token_env.is_empty()
+            && std::env::var(&pc.refresh_token_env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+        let file_ok = !pc.refresh_token_file.trim().is_empty()
+            && crate::config::expand_tilde(&pc.refresh_token_file).exists();
+        if env_ok || file_ok {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn api_key(pc: &ProviderConfig) -> Option<String> {
@@ -320,6 +368,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readiness_requires_credentials() {
+        let keyless = ProviderConfig::default();
+        assert!(!provider_ready("hadal-test-keyless-provider", &keyless));
+        let keyed = ProviderConfig {
+            api_key: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(provider_ready("hadal-test-keyed-provider", &keyed));
+        assert!(
+            provider_ready("ollama", &keyless),
+            "local servers need no key"
+        );
+    }
+
+    #[test]
     fn reads_key_from_a_file() {
         let path = std::env::temp_dir().join(format!("hadal-key-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, "file-secret\n").unwrap();
@@ -355,12 +418,18 @@ mod tests {
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("2"),
         );
-        assert_eq!(retry_delay(&headers, Duration::from_millis(400)), Duration::from_secs(2));
+        assert_eq!(
+            retry_delay(&headers, Duration::from_millis(400)),
+            Duration::from_secs(2)
+        );
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("999"),
         );
-        assert_eq!(retry_delay(&headers, Duration::from_millis(400)), Duration::from_secs(30));
+        assert_eq!(
+            retry_delay(&headers, Duration::from_millis(400)),
+            Duration::from_secs(30)
+        );
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("not-a-number"),

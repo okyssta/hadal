@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -50,10 +50,9 @@ impl OpenAiProvider {
     }
 
     fn build_request(&self, req: &ChatRequest, stream: bool) -> Result<reqwest::RequestBuilder> {
-        let key = self
-            .key
-            .as_ref()
-            .ok_or_else(|| HadalError::Config(format!("provider '{}' has no API key set", self.id)))?;
+        let key = self.key.as_ref().ok_or_else(|| {
+            HadalError::Config(format!("provider '{}' has no API key set", self.id))
+        })?;
         let mut messages = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
             messages.push(oai_message(m));
@@ -70,18 +69,19 @@ impl OpenAiProvider {
             body["max_tokens"] = json!(m);
         }
         if !req.tools.is_empty() {
-            body["tools"] = json!(req
-                .tools
-                .iter()
-                .map(|t| json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                }))
-                .collect::<Vec<_>>());
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|t| json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    }))
+                    .collect::<Vec<_>>()
+            );
             body["tool_choice"] = json!("auto");
         }
         if stream && self.include_usage {
@@ -161,11 +161,10 @@ impl super::Provider for OpenAiProvider {
                 body: truncate(&body, 2000),
             });
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| HadalError::Provider {
-                provider: self.id.clone(),
-                message: format!("models response: {e}"),
-            })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| HadalError::Provider {
+            provider: self.id.clone(),
+            message: format!("models response: {e}"),
+        })?;
         let mut models: Vec<String> = value["data"]
             .as_array()
             .map(|rows| {
@@ -273,7 +272,9 @@ impl super::Provider for OpenAiProvider {
                         if let Some(text) = delta.get(key).and_then(Value::as_str) {
                             if !text.is_empty() {
                                 out.reasoning.push_str(text);
-                                let _ = tx.send(ProviderEvent::ReasoningDelta(text.to_string())).await;
+                                let _ = tx
+                                    .send(ProviderEvent::ReasoningDelta(text.to_string()))
+                                    .await;
                             }
                         }
                     }
@@ -387,7 +388,11 @@ fn parse_usage(u: &Value) -> Usage {
 async fn parse_full_response(v: Value, tx: mpsc::Sender<ProviderEvent>) -> Result<ChatOutcome> {
     let mut out = ChatOutcome::default();
     out.response_id = v.get("id").and_then(Value::as_str).map(str::to_string);
-    out.model = v.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    out.model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if let Some(usage) = v.get("usage") {
         out.usage = parse_usage(usage);
     }
@@ -409,7 +414,11 @@ async fn parse_full_response(v: Value, tx: mpsc::Sender<ProviderEvent>) -> Resul
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("call_{i}")),
-                name: f.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                name: f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 arguments: f
                     .get("arguments")
                     .and_then(Value::as_str)

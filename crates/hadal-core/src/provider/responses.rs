@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -55,10 +55,9 @@ impl ResponsesProvider {
     }
 
     fn build_request(&self, req: &ChatRequest) -> Result<reqwest::RequestBuilder> {
-        let key = self
-            .key
-            .as_ref()
-            .ok_or_else(|| HadalError::Config(format!("provider '{}' has no token set", self.id)))?;
+        let key = self.key.as_ref().ok_or_else(|| {
+            HadalError::Config(format!("provider '{}' has no token set", self.id))
+        })?;
         let (instructions, input) = to_responses_input(&req.messages);
         let mut body = json!({
             "model": req.model,
@@ -76,16 +75,17 @@ impl ResponsesProvider {
             body["max_output_tokens"] = json!(m);
         }
         if !req.tools.is_empty() {
-            body["tools"] = json!(req
-                .tools
-                .iter()
-                .map(|t| json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                }))
-                .collect::<Vec<_>>());
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|t| json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }))
+                    .collect::<Vec<_>>()
+            );
             body["tool_choice"] = json!("auto");
         }
 
@@ -179,11 +179,10 @@ impl super::Provider for ResponsesProvider {
                 body: truncate(&body, 2000),
             });
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| HadalError::Provider {
-                provider: self.id.clone(),
-                message: format!("models response: {e}"),
-            })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| HadalError::Provider {
+            provider: self.id.clone(),
+            message: format!("models response: {e}"),
+        })?;
         let mut models: Vec<String> = value["data"]
             .as_array()
             .map(|rows| {
@@ -269,11 +268,12 @@ impl super::Provider for ResponsesProvider {
                             let _ = tx.send(ProviderEvent::TextDelta(delta.to_string())).await;
                         }
                     }
-                    "response.reasoning_summary_text.delta"
-                    | "response.reasoning_text.delta" => {
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                         if let Some(delta) = v.get("delta").and_then(Value::as_str) {
                             out.reasoning.push_str(delta);
-                            let _ = tx.send(ProviderEvent::ReasoningDelta(delta.to_string())).await;
+                            let _ = tx
+                                .send(ProviderEvent::ReasoningDelta(delta.to_string()))
+                                .await;
                         }
                     }
                     "response.output_item.added" => {
@@ -342,7 +342,9 @@ impl super::Provider for ResponsesProvider {
                                     .unwrap_or("")
                                     .to_string();
                                 if let Some(idx) = by_item.get(&id).copied() {
-                                    if let Some(args) = item.get("arguments").and_then(Value::as_str) {
+                                    if let Some(args) =
+                                        item.get("arguments").and_then(Value::as_str)
+                                    {
                                         tools[idx].arguments = args.to_string();
                                     }
                                     if let Some(name) = item.get("name").and_then(Value::as_str) {
@@ -359,9 +361,7 @@ impl super::Provider for ResponsesProvider {
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
                             out.usage = usage_from(response);
-                            out.finish_reason = if response
-                                .get("status")
-                                .and_then(Value::as_str)
+                            out.finish_reason = if response.get("status").and_then(Value::as_str)
                                 == Some("incomplete")
                             {
                                 "length".into()
@@ -660,4 +660,3 @@ mod tests {
         assert!(p.endpoint().ends_with("/responses"));
     }
 }
-

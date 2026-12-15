@@ -51,7 +51,7 @@ Inside the TUI: `/models` model picker · `/connect` add a provider key · `/goa
 Headless / one-shot:
 ```bash
 hadal chat --provider commandcode --model deepseek/deepseek-v4.1-flash --query "fix the flaky test"
-hadal serve            # gateway: HTTP + WebSocket + web app on :8787
+hadal orchestrate --prompt "review the open PR" --synthesize
 ```
 
 ## Providers — any subscription, any model
@@ -82,7 +82,7 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 ## Features
 
 - **TUI** (`hadal tui` / bare `hadal`) — Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, model/provider/connect dialogs, command palette, live TPS + cache + context ring, clickable approval modes (Smart / Full Access / Always Ask)
-- **Gateway** (`hadal serve`) — HTTP API + WebSocket streaming, pairing codes, hashed device tokens, web/PWA client, native desktop client, Android/iOS shells
+- **CLI** — `hadal chat`, `hadal orchestrate`, `hadal auth`, `hadal providers`, `hadal doctor`, `hadal backup`
 - **Tools** — shell, read/write/edit files, patch, search, HTTP fetch, web search, memory, skills (`SKILL.md` compatible), screen control (opt-in)
 - **MCP host** — stdio + Streamable HTTP servers exposed as `mcp__<server>__<tool>`; Hermes and OpenClaw plugin sidecars
 - **Memory & skills** — SQLite (WAL + FTS5), durable facts, autolearn, skill registry
@@ -95,11 +95,10 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 |---|---|
 | `crates/hadal-core` | Agent loop, providers (313-provider catalog), tools, skills, MCP |
 | `crates/hadal-store` | SQLite persistence |
-| `crates/hadal-gateway` | HTTP/WebSocket gateway, web app, channels |
-| `crates/hadal-cli` | `hadal` binary: TUI, chat, serve, auth, providers, doctor |
+| `crates/hadal-cli` | `hadal` binary: TUI, chat, orchestrate, auth, providers, doctor |
 | `tools/gen_catalog.py` | Regenerates the provider catalog from models.dev |
-| `scripts/` | `install.sh` / `install.ps1` (one-line), `install-remote.sh`, `package.sh` (release tarballs) |
-| `docs/` | Providers, MCP, channels, orchestration, backups, release process |
+| `scripts/` | `install.sh` / `install.ps1` (one-line), `package.sh` (release tarballs) |
+| `docs/` | Architecture, providers, MCP, orchestration, backups, release process |
 
 ## Contributing
 

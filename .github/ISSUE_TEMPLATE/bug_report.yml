@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not include API keys, device tokens or pairing codes. For security
-        issues, use the private reporting link in SECURITY.md instead.
+        Do not include API keys or auth tokens. For security issues, use the
+        private reporting link in SECURITY.md instead.
   - type: input
     id: version
     attributes:
@@ -20,12 +20,10 @@ body:
     attributes:
       label: Surface
       options:
-        - Gateway / API
-        - Web app / PWA
-        - Native desktop
-        - Android
-        - Channel / messaging
+        - TUI
+        - CLI (chat / orchestrate / auth / providers / doctor)
         - Tools / plugins / MCP
+        - Providers / models
         - Packaging / installer
     validations:
       required: true
@@ -33,7 +31,7 @@ body:
     id: steps
     attributes:
       label: Reproduction
-      description: Exact commands or clicks, and what happened.
+      description: Exact commands or keys pressed, and what happened.
     validations:
       required: true
   - type: textarea
@@ -46,4 +44,4 @@ body:
     id: evidence
     attributes:
       label: Logs or screenshots
-      description: Redact tokens, pairing codes and provider keys.
+      description: Redact provider keys and auth tokens.
