@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Self-update: `hadal update` checks the latest GitHub release, verifies its
+  published SHA-256 checksum, extracts the platform archive, and atomically
+  replaces the executable. `hadal update --check` only reports, and `--force`
+  reinstalls the latest release.
+- The TUI checks for a newer release at startup in the background and shows a
+  notice plus a status-bar badge. `/update` installs the update and `/update
+  check` only checks. Set `HADAL_NO_UPDATE_CHECK=1` to disable startup checks.
+
 ### Changed
 - Hadal now ships as a terminal UI and CLI only. Removed the gateway server,
   embedded web/PWA app, native desktop client, Android/iOS shells, messaging

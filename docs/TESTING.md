@@ -21,8 +21,9 @@ or external network.
   idempotent turns, autolearn bounds and per-bot tool allowlists.
 - Store: SQLite CRUD, FTS5 search, compaction, schema migration and allowed-tools
   storage.
-- CLI: bot route resolution and orchestration synthesis prompts, plus the packaged
-  release smoke test.
+- CLI: bot route resolution, orchestration synthesis prompts and self-update
+  (version ordering, mock release feed, checksum mismatch rejection, in-place
+  binary replacement), plus the packaged release smoke test.
 - Plugins: MCP stdio and HTTP fixtures, Hermes sidecar tools/hooks, OpenClaw
   sidecar tools/hooks, and the AG-UI client against a local contract server.
 - Tools: path sandbox, symlink escape, shell policy, output caps, screen capture

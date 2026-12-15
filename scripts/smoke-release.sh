@@ -30,4 +30,6 @@ grep -q "shown" "$TMP/providers.txt" || {
 if grep -q "serve" "$TMP/help.txt"; then
     echo "unexpected serve command in CLI help" >&2; exit 1
 fi
-echo "smoke ok: $(basename "$TARBALL") init=ok version=ok providers=ok doctor=ok"
+grep -q "update" "$TMP/help.txt" || { echo "update command missing" >&2; exit 1; }
+"$BIN" update --help >/dev/null
+echo "smoke ok: $(basename "$TARBALL") init=ok version=ok providers=ok doctor=ok update=ok"

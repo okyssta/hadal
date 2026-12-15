@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod tui;
+mod update;
 
 static TUI_APPROVAL_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<tui::ApprovalItem>> =
     std::sync::OnceLock::new();
@@ -130,6 +131,15 @@ enum Commands {
     },
     /// Check config, provider keys, database and workspace.
     Doctor,
+    /// Check for a newer release and install it in place.
+    Update {
+        /// Only check and report; do not install.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even when already up to date.
+        #[arg(long)]
+        force: bool,
+    },
     /// Print version and resolved paths.
     Version,
 }
@@ -345,6 +355,20 @@ async fn main() -> Result<()> {
             println!("use one:    hadal tui --provider <provider> --model <model>");
         }
         Commands::Doctor => doctor(&config, &paths).await?,
+        Commands::Update { check, force } => match update::run_update(check, force).await? {
+            update::UpdateRun::UpToDate { version } => {
+                println!("hadal {version} is up to date");
+            }
+            update::UpdateRun::Available { current, latest } => {
+                println!("update available: hadal {current} -> {latest}");
+                println!("run `hadal update` to install it");
+            }
+            update::UpdateRun::Updated { from, to, path } => {
+                println!("updated hadal {from} -> {to}");
+                println!("installed: {}", path.display());
+                println!("restart hadal to use the new version");
+            }
+        },
         Commands::Version => {
             println!("hadal {}", env!("CARGO_PKG_VERSION"));
             println!("home: {}", paths.home.display());
@@ -446,7 +470,10 @@ async fn build_state(
     let store = Arc::new(SqliteStore::open(&paths.db_file)?);
     if let Ok(n) = store.interrupt_open_turns().await {
         if n > 0 {
-            tracing::warn!(turns = n, "marked unfinished turns as interrupted after restart");
+            tracing::warn!(
+                turns = n,
+                "marked unfinished turns as interrupted after restart"
+            );
         }
     }
     let skills = Arc::new(SkillRegistry::load(&paths.skills_dir));

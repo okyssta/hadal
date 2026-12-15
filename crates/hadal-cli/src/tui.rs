@@ -173,6 +173,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "session list"),
     ("/clear", "clear the view (history kept)"),
     ("/status", "tokens · cache · TPS · context"),
+    (
+        "/update",
+        "check for updates and install the latest release",
+    ),
     ("/quit", "exit"),
 ];
 const COMMAND_SUFFIX: &[&str] = &[
@@ -188,6 +192,7 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/sessions",
     "/clear",
     "/status",
+    "/update",
     "/quit",
 ];
 
@@ -242,6 +247,13 @@ impl TurnLine {
 enum Focus {
     Chat,
     Sessions,
+}
+
+enum UpdateEvent {
+    /// A background startup check found a newer release.
+    Notice(String),
+    /// A `/update` check or install finished.
+    Result(std::result::Result<crate::update::UpdateRun, String>),
 }
 
 /// Centered modal dialogs, OpenCode-style. Only one is open at a time.
@@ -307,6 +319,11 @@ struct App {
     // click targets for collapsible blocks: (row, line index)
     block_rows: RefCell<Vec<(u16, usize)>>,
     pending_action: Option<String>,
+    // self-update checks and installs
+    update_tx: mpsc::UnboundedSender<UpdateEvent>,
+    update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
+    update_available: Option<String>,
+    update_in_flight: bool,
 }
 
 fn next_selectable(items: &[(String, String, bool)], from: usize) -> Option<usize> {
@@ -331,6 +348,7 @@ impl App {
         approval_rx: mpsc::Receiver<ApprovalItem>,
         mode_handle: ModeHandle,
     ) -> Self {
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
         Self {
             agent,
             bus,
@@ -377,6 +395,76 @@ impl App {
             slash_index: 0,
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
+            update_tx,
+            update_rx,
+            update_available: None,
+            update_in_flight: false,
+        }
+    }
+
+    fn start_update(&mut self, check_only: bool) {
+        if self.update_in_flight {
+            self.push("cmd", "an update check is already running");
+            return;
+        }
+        self.update_in_flight = true;
+        self.push(
+            "cmd",
+            if check_only {
+                "checking for updates…"
+            } else {
+                "checking for updates and installing…"
+            },
+        );
+        let tx = self.update_tx.clone();
+        tokio::spawn(async move {
+            let res = crate::update::run_update(check_only, false)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateEvent::Result(res));
+        });
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Notice(version) => {
+                if self.update_available.as_deref() != Some(version.as_str()) {
+                    self.update_available = Some(version.clone());
+                    self.push(
+                        "system",
+                        format!("update available: hadal {version} · run /update to install"),
+                    );
+                }
+            }
+            UpdateEvent::Result(res) => {
+                self.update_in_flight = false;
+                match res {
+                    Ok(crate::update::UpdateRun::UpToDate { version }) => {
+                        self.update_available = None;
+                        self.push("cmd", format!("hadal {version} is up to date"));
+                    }
+                    Ok(crate::update::UpdateRun::Available { current, latest }) => {
+                        self.update_available = Some(latest.clone());
+                        self.push(
+                            "system",
+                            format!(
+                                "update available: hadal {current} -> {latest} · run /update to install"
+                            ),
+                        );
+                    }
+                    Ok(crate::update::UpdateRun::Updated { from, to, path }) => {
+                        self.update_available = None;
+                        self.push(
+                            "system",
+                            format!(
+                                "updated hadal {from} -> {to} ({}) · restart hadal to use the new version",
+                                path.display()
+                            ),
+                        );
+                    }
+                    Err(e) => self.push("error", format!("update failed: {e}")),
+                }
+            }
         }
     }
 
@@ -525,6 +613,7 @@ impl App {
                     ),
                 );
             }
+            "/update" => self.start_update(false),
             "/quit" | "/exit" => {
                 self.quit = true;
             }
@@ -1496,6 +1585,12 @@ impl App {
                 Style::default().fg(Color::Yellow),
             ));
         }
+        if let Some(version) = &self.update_available {
+            left_spans.push(Span::styled(
+                format!("  ↑ {version} · /update"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(24), Constraint::Length(64)])
@@ -1791,6 +1886,15 @@ impl App {
             "/compact" => self.run_action("/compact").await,
             "/connect" => self.run_action("/connect").await,
             "/help" => self.run_action("/help").await,
+            "/update" => {
+                if arg.is_empty() {
+                    self.run_action("/update").await;
+                } else if arg.eq_ignore_ascii_case("check") {
+                    self.start_update(true);
+                } else {
+                    self.push("error", "usage: /update [check]");
+                }
+            }
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -1941,6 +2045,17 @@ pub async fn run_tui_with_rx(
     app.refresh_git();
     app.load_transcript(&app.session.clone()).await?;
 
+    if update_checks_enabled() {
+        let tx = app.update_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(crate::update::CheckOutcome::Available(release)) =
+                crate::update::check_latest().await
+            {
+                let _ = tx.send(UpdateEvent::Notice(release.version));
+            }
+        });
+    }
+
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
     execute!(stdout, EnterAlternateScreen, Hide, EnableMouseCapture)?;
@@ -1969,6 +2084,9 @@ async fn run_loop(
     loop {
         if app.quit {
             break;
+        }
+        while let Ok(ev) = app.update_rx.try_recv() {
+            app.handle_update_event(ev);
         }
         if app.pending_reload {
             app.pending_reload = false;
@@ -2731,6 +2849,13 @@ fn provider_group(id: &str) -> &'static str {
         "ollama" | "ollama-cloud" | "lmstudio" | "vllm" => "Local",
         _ => "Other",
     }
+}
+
+fn update_checks_enabled() -> bool {
+    !matches!(
+        std::env::var("HADAL_NO_UPDATE_CHECK").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
 }
 
 fn store_auth_key(provider: &str, key: &str) -> std::result::Result<(), String> {

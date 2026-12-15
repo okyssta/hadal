@@ -44,9 +44,14 @@ hadal                  # bare `hadal` opens the TUI
 hadal auth deepseek    # store a key once (~/.hadal/auth.json, 0600)
 hadal providers        # every known provider; ● = ready
 hadal doctor           # check config, keys, database, workspace
+hadal update           # install the latest release in place (also /update in the TUI)
 ```
 
-Inside the TUI: `/models` model picker · `/connect` add a provider key · `/goal` session goal · `/thinking` toggle reasoning blocks · Ctrl+P command palette · click the approval dropdown (Smart / Full Access / Always Ask).
+The TUI checks for a newer release at startup and shows an update notice and a
+status-bar badge; `/update` installs it, and `/update check` only checks.
+Set `HADAL_NO_UPDATE_CHECK=1` to skip the startup check.
+
+Inside the TUI: `/models` model picker · `/connect` add a provider key · `/goal` session goal · `/thinking` toggle reasoning blocks · `/update` install updates · Ctrl+P command palette · click the approval dropdown (Smart / Full Access / Always Ask).
 
 Headless / one-shot:
 ```bash
@@ -82,7 +87,8 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 ## Features
 
 - **TUI** (`hadal tui` / bare `hadal`) — Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, model/provider/connect dialogs, command palette, live TPS + cache + context ring, clickable approval modes (Smart / Full Access / Always Ask)
-- **CLI** — `hadal chat`, `hadal orchestrate`, `hadal auth`, `hadal providers`, `hadal doctor`, `hadal backup`
+- **CLI** — `hadal chat`, `hadal orchestrate`, `hadal auth`, `hadal providers`, `hadal doctor`, `hadal backup`, `hadal update`
+- **Self-update** — `hadal update` (or `/update` in the TUI) checks the latest GitHub release, verifies its SHA-256 checksum, and replaces the binary in place; the TUI notifies you when a newer version exists
 - **Tools** — shell, read/write/edit files, patch, search, HTTP fetch, web search, memory, skills (`SKILL.md` compatible), screen control (opt-in)
 - **MCP host** — stdio + Streamable HTTP servers exposed as `mcp__<server>__<tool>`; Hermes and OpenClaw plugin sidecars
 - **Memory & skills** — SQLite (WAL + FTS5), durable facts, autolearn, skill registry
@@ -95,7 +101,7 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 |---|---|
 | `crates/hadal-core` | Agent loop, providers (313-provider catalog), tools, skills, MCP |
 | `crates/hadal-store` | SQLite persistence |
-| `crates/hadal-cli` | `hadal` binary: TUI, chat, orchestrate, auth, providers, doctor |
+| `crates/hadal-cli` | `hadal` binary: TUI, chat, orchestrate, auth, providers, doctor, update |
 | `tools/gen_catalog.py` | Regenerates the provider catalog from models.dev |
 | `scripts/` | `install.sh` / `install.ps1` (one-line), `package.sh` (release tarballs) |
 | `docs/` | Architecture, providers, MCP, orchestration, backups, release process |
