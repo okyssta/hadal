@@ -60,6 +60,7 @@ Inside the TUI:
 - `/providers` opens the provider picker, `/models` switches model
 - `/goal` sets a session goal, `/thinking` toggles reasoning blocks
 - `/backup` writes a SQLite snapshot, `/doctor` checks config, keys and database
+- `/mcp` adds and manages MCP servers
 - `/update` installs the latest release
 - Ctrl+P opens the command palette; click the approval dropdown to switch Smart / Full Access / Always Ask
 

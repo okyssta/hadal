@@ -3,6 +3,20 @@
 Hadal is an MCP client. Tools are namespaced `mcp__<server>__<tool>` so two
 servers can expose the same name.
 
+## Adding a server in the app
+
+`/mcp` lists the servers. "Add a server" takes one line, either a command
+(`npx -y <package>`) or a URL, and names the server after it. From a server's
+page you can switch it off, change it, set an environment variable or an access
+token, reconnect or remove it. Changes apply at once. Variables are saved in
+`config.toml`; access tokens go to a private file in `~/.hadal/mcp/`.
+
+The TUI connects servers in the background, so tools from a slow one appear a
+moment after startup; `/mcp` shows `connecting…` until then. `hadal chat` waits
+for them.
+
+The same servers can be written by hand:
+
 ## stdio
 
 ```toml

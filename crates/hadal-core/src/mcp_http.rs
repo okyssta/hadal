@@ -4,7 +4,6 @@
 //! client sends JSON-RPC over POST, keeps the `Mcp-Session-Id` the server
 //! returns, and accepts either a JSON response or an SSE stream.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -613,57 +612,46 @@ impl Tool for HttpMcpPromptTool {
     }
 }
 
-/// Connect every enabled HTTP server. Failures are logged and skipped.
-pub async fn connect_http_all(servers: &BTreeMap<String, McpServerConfig>) -> Vec<Arc<dyn Tool>> {
+/// Connect one HTTP server and return its tools.
+pub async fn connect_http(name: &str, cfg: &McpServerConfig) -> Result<Vec<Arc<dyn Tool>>> {
+    let client = McpHttpClient::connect(name, cfg).await?;
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
-    for (name, cfg) in servers {
-        if !cfg.enabled || cfg.url.trim().is_empty() {
-            continue;
-        }
-        match McpHttpClient::connect(name, cfg).await {
-            Ok(client) => {
-                let client = Arc::new(client);
-                let specs = client.specs().to_vec();
-                let prefix = format!("mcp__{}__", sanitize(name));
-                let count = specs.len();
-                for spec in specs {
-                    let remote = spec
-                        .name
-                        .strip_prefix(&prefix)
-                        .unwrap_or(&spec.name)
-                        .to_string();
-                    let n = remote.to_lowercase();
-                    let mutating = !(n.starts_with("read")
-                        || n.starts_with("list")
-                        || n.starts_with("get")
-                        || n.starts_with("search")
-                        || n.starts_with("fetch")
-                        || n.contains("readonly"));
-                    out.push(Arc::new(HttpMcpTool {
-                        client: client.clone(),
-                        spec,
-                        remote_name: remote,
-                        mutating,
-                    }));
-                }
-                if let Some(spec) = client.resource_spec().cloned() {
-                    out.push(Arc::new(HttpMcpResourceTool {
-                        client: client.clone(),
-                        spec,
-                    }));
-                }
-                if let Some(spec) = client.prompt_spec().cloned() {
-                    out.push(Arc::new(HttpMcpPromptTool {
-                        client: client.clone(),
-                        spec,
-                    }));
-                }
-                tracing::info!(server = %name, tools = count, "MCP HTTP tools registered");
-            }
-            Err(e) => tracing::warn!(server = %name, "MCP HTTP server unavailable: {e}"),
-        }
+    let client = Arc::new(client);
+    let specs = client.specs().to_vec();
+    let prefix = format!("mcp__{}__", sanitize(name));
+    for spec in specs {
+        let remote = spec
+            .name
+            .strip_prefix(&prefix)
+            .unwrap_or(&spec.name)
+            .to_string();
+        let n = remote.to_lowercase();
+        let mutating = !(n.starts_with("read")
+            || n.starts_with("list")
+            || n.starts_with("get")
+            || n.starts_with("search")
+            || n.starts_with("fetch")
+            || n.contains("readonly"));
+        out.push(Arc::new(HttpMcpTool {
+            client: client.clone(),
+            spec,
+            remote_name: remote,
+            mutating,
+        }));
     }
-    out
+    if let Some(spec) = client.resource_spec().cloned() {
+        out.push(Arc::new(HttpMcpResourceTool {
+            client: client.clone(),
+            spec,
+        }));
+    }
+    if let Some(spec) = client.prompt_spec().cloned() {
+        out.push(Arc::new(HttpMcpPromptTool {
+            client: client.clone(),
+            spec,
+        }));
+    }
+    Ok(out)
 }
 
 fn sanitize(s: &str) -> String {

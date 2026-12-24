@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -118,6 +120,25 @@ pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
     /// Registered tools the user has switched off.
     disabled: RwLock<Vec<&'static str>>,
+    /// Tools of MCP servers, which can be added and removed while running.
+    servers: RwLock<BTreeMap<String, Server>>,
+    /// Counts server changes, so a screen knows when to redraw.
+    changes: AtomicU64,
+}
+
+enum Server {
+    Connecting(u64),
+    Ready(Vec<Arc<dyn Tool>>),
+    Failed(String),
+}
+
+/// How one MCP server is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerStatus {
+    Connecting,
+    /// Connected, offering this many tools.
+    Ready(usize),
+    Failed(String),
 }
 
 impl ToolRegistry {
@@ -125,7 +146,76 @@ impl ToolRegistry {
         Self {
             tools: Vec::new(),
             disabled: RwLock::new(Vec::new()),
+            servers: RwLock::new(BTreeMap::new()),
+            changes: AtomicU64::new(0),
         }
+    }
+
+    fn servers(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Server>> {
+        self.servers.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change_servers(&self, edit: impl FnOnce(&mut BTreeMap<String, Server>, u64)) -> u64 {
+        let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        let change = self.changes.fetch_add(1, Ordering::SeqCst) + 1;
+        edit(&mut servers, change);
+        change
+    }
+
+    /// Mark a server as connecting. Its old tools are dropped at once. Returns
+    /// the ticket that `finish_server` must present.
+    pub fn begin_server(&self, name: &str) -> u64 {
+        self.change_servers(|servers, ticket| {
+            servers.insert(name.to_string(), Server::Connecting(ticket));
+        })
+    }
+
+    /// Record how connecting went, unless the server was removed or restarted
+    /// in the meantime.
+    pub fn finish_server(
+        &self,
+        name: &str,
+        ticket: u64,
+        outcome: std::result::Result<Vec<Arc<dyn Tool>>, String>,
+    ) {
+        self.change_servers(|servers, _| {
+            if matches!(servers.get(name), Some(Server::Connecting(t)) if *t == ticket) {
+                let state = match outcome {
+                    Ok(tools) => Server::Ready(tools),
+                    Err(e) => Server::Failed(e),
+                };
+                servers.insert(name.to_string(), state);
+            }
+        });
+    }
+
+    pub fn remove_server(&self, name: &str) {
+        self.change_servers(|servers, _| {
+            servers.remove(name);
+        });
+    }
+
+    pub fn server_status(&self, name: &str) -> Option<ServerStatus> {
+        self.servers().get(name).map(|server| match server {
+            Server::Connecting(_) => ServerStatus::Connecting,
+            Server::Ready(tools) => ServerStatus::Ready(tools.len()),
+            Server::Failed(e) => ServerStatus::Failed(e.clone()),
+        })
+    }
+
+    pub fn server_changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+
+    /// Built-in and plugin tools, then every connected server's.
+    fn all(&self) -> Vec<Arc<dyn Tool>> {
+        let mut out = self.tools.clone();
+        for server in self.servers().values() {
+            if let Server::Ready(tools) = server {
+                out.extend(tools.iter().cloned());
+            }
+        }
+        out
     }
 
     pub fn register(mut self, tool: Arc<dyn Tool>) -> Self {
@@ -153,7 +243,7 @@ impl ToolRegistry {
 
     /// Specs of the enabled tools, as offered to the model.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
+        self.all()
             .iter()
             .map(|t| t.spec())
             .filter(|s| self.enabled(&s.name))
@@ -165,18 +255,18 @@ impl ToolRegistry {
         if !self.enabled(name) {
             return None;
         }
-        self.tools.iter().find(|t| t.spec().name == name).cloned()
+        self.all().into_iter().find(|t| t.spec().name == name)
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.tools.iter().map(|t| t.spec().name).collect()
+        self.all().iter().map(|t| t.spec().name).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.all().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.len() == 0
     }
 }
 

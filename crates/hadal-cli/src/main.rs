@@ -433,6 +433,9 @@ async fn main() -> Result<()> {
                 tui_approver
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            // MCP servers connect behind the TUI, so a slow one never delays it.
+            let (tools, servers) = (state.agent.tools.clone(), config.mcp.clone());
+            tokio::spawn(async move { hadal_core::mcp::attach_all(&tools, &servers).await });
             let sid = match session {
                 Some(s) => Some(Uuid::parse_str(&s).context("invalid session id")?),
                 None => None,
@@ -475,6 +478,7 @@ async fn main() -> Result<()> {
                 Arc::new(CliApprover)
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            hadal_core::mcp::attach_all(&state.agent.tools, &config.mcp).await;
             run_orchestrate(&state, &config, &selected, &prompt, synthesize).await?;
         }
         Commands::Chat {
@@ -491,6 +495,7 @@ async fn main() -> Result<()> {
                 Arc::new(CliApprover)
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            hadal_core::mcp::attach_all(&state.agent.tools, &config.mcp).await;
             let agent = state.agent.clone();
             let sid = match session {
                 Some(s) => Uuid::parse_str(&s).context("invalid session id")?,
@@ -543,9 +548,6 @@ async fn build_state(
     let tools = {
         let mut registry = default_registry();
         registry = hadal_core::agui_client::register(registry, &config.agui_agents);
-        for tool in hadal_core::mcp::connect_all(&config.mcp).await {
-            registry = registry.register(tool);
-        }
         if config.tools.screen_enabled {
             registry = hadal_core::tools::screen::register(
                 registry,

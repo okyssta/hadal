@@ -6,6 +6,7 @@
 //! the same tool name without collision.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use tokio::sync::oneshot;
 use crate::config::McpServerConfig;
 use crate::error::{HadalError, Result};
 use crate::model::ToolSpec;
-use crate::tools::{Tool, ToolCtx, ToolOutput};
+use crate::tools::{Tool, ToolCtx, ToolOutput, ToolRegistry};
 
 struct Pending {
     tx: oneshot::Sender<Value>,
@@ -28,7 +29,9 @@ struct Pending {
 
 struct Inner {
     name: String,
-    stdin: tokio::sync::Mutex<ChildStdin>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// The last thing the server said on stderr, to explain why it failed.
+    complaint: Mutex<String>,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
     child: Mutex<Option<Child>>,
@@ -45,7 +48,7 @@ pub struct McpClient {
 
 impl McpClient {
     pub async fn spawn(name: &str, cfg: &McpServerConfig) -> Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
+        let mut cmd = Command::new(resolve_program(&cfg.command));
         cmd.args(&cfg.args)
             .envs(&cfg.env)
             .stdin(Stdio::piped())
@@ -66,7 +69,8 @@ impl McpClient {
 
         let inner = Arc::new(Inner {
             name: name.to_string(),
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
+            complaint: Mutex::new(String::new()),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             child: Mutex::new(Some(child)),
@@ -81,10 +85,16 @@ impl McpClient {
             .ok()
             .and_then(|mut c| c.as_mut().and_then(|c| c.stderr.take()))
         {
+            let inner = inner.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     tracing::debug!(target: "mcp", "{line}");
+                    if !line.trim().is_empty() {
+                        if let Ok(mut last) = inner.complaint.lock() {
+                            *last = line.trim().chars().take(200).collect();
+                        }
+                    }
                 }
             });
         }
@@ -97,6 +107,26 @@ impl McpClient {
         };
         tokio::spawn(read_loop(stdout, inner.clone()));
 
+        if let Err(e) = client.handshake(name).await {
+            // Give stderr a moment to arrive; it usually says what went wrong.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let said = inner
+                .complaint
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            return Err(if said.is_empty() {
+                e
+            } else {
+                HadalError::Tool(said)
+            });
+        }
+        Ok(client)
+    }
+
+    /// Initialize and ask what the server offers.
+    async fn handshake(&mut self, name: &str) -> Result<()> {
+        let client = self;
         let init = client
             .request(
                 "initialize",
@@ -145,19 +175,10 @@ impl McpClient {
                     .unwrap_or_else(|| json!({"type":"object","properties":{}})),
             });
         }
-        if let Some(spec) = discover_resource(&client).await {
-            client.resource = Some(spec);
-        }
-        if let Some(spec) = discover_prompt(&client).await {
-            client.prompt = Some(spec);
-        }
-
-        Ok(Self {
-            inner: client.inner,
-            tools,
-            resource: client.resource,
-            prompt: client.prompt,
-        })
+        client.resource = discover_resource(client).await;
+        client.prompt = discover_prompt(client).await;
+        client.tools = tools;
+        Ok(())
     }
     pub fn specs(&self) -> &[ToolSpec] {
         &self.tools
@@ -219,6 +240,9 @@ impl McpClient {
         let mut line = serde_json::to_vec(&msg)?;
         line.push(b'\n');
         let mut stdin = self.inner.stdin.lock().await;
+        let stdin = stdin
+            .as_mut()
+            .ok_or_else(|| HadalError::Tool("MCP server closed".into()))?;
         stdin.write_all(&line).await?;
         stdin.flush().await?;
         Ok(())
@@ -327,6 +351,39 @@ impl McpClient {
         }
         Ok(ToolOutput::ok(content))
     }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        // Closing stdin asks the server to exit; dropping the child kills one
+        // that will not. The reader task keeps `inner` alive, so do both here.
+        if let Ok(mut stdin) = self.inner.stdin.try_lock() {
+            stdin.take();
+        }
+        if let Ok(mut child) = self.inner.child.lock() {
+            child.take();
+        }
+    }
+}
+
+/// `npx` and friends are `.cmd` files on Windows, which a bare name does not
+/// find.
+fn resolve_program(command: &str) -> PathBuf {
+    let plain = PathBuf::from(command);
+    if !cfg!(windows) || plain.extension().is_some() {
+        return plain;
+    }
+    let dirs: Vec<PathBuf> = if command.contains(['/', '\\']) {
+        vec![PathBuf::new()]
+    } else {
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default()
+    };
+    dirs.iter()
+        .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(command).with_extension(ext)))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or(plain)
 }
 
 async fn discover_resource(client: &McpClient) -> Option<ToolSpec> {
@@ -477,9 +534,10 @@ async fn read_loop(stdout: ChildStdout, inner: Arc<Inner>) {
                         };
                         let mut line = serde_json::to_vec(&reply).unwrap_or_default();
                         line.push(b'\n');
-                        let mut stdin = inner.stdin.lock().await;
-                        let _ = stdin.write_all(&line).await;
-                        let _ = stdin.flush().await;
+                        if let Some(stdin) = inner.stdin.lock().await.as_mut() {
+                            let _ = stdin.write_all(&line).await;
+                            let _ = stdin.flush().await;
+                        }
                         continue;
                     }
                     if let Some(n) = id.as_u64() {
@@ -591,48 +649,75 @@ impl Tool for McpPromptTool {
     }
 }
 
-/// Connect every enabled server. Failures are logged and skipped: one broken
-/// MCP server must not stop the agent from starting.
-pub async fn connect_all(
-    servers: &std::collections::BTreeMap<String, McpServerConfig>,
-) -> Vec<Arc<dyn Tool>> {
-    let mut out: Vec<Arc<dyn Tool>> = crate::mcp_http::connect_http_all(servers).await;
-    for (name, cfg) in servers {
-        if !cfg.enabled || cfg.command.trim().is_empty() || !cfg.url.trim().is_empty() {
-            continue;
-        }
-        match McpClient::spawn(name, cfg).await {
-            Ok(client) => {
-                let client = Arc::new(client);
-                let specs = client.specs().to_vec();
-                let prefix = format!("mcp__{}__", sanitize(name));
-                let count = specs.len();
-                for spec in specs {
-                    let remote = spec
-                        .name
-                        .strip_prefix(&prefix)
-                        .unwrap_or(&spec.name)
-                        .to_string();
-                    out.push(Arc::new(McpTool::from_client(client.clone(), spec, remote)));
-                }
-                if let Some(spec) = client.resource_spec().cloned() {
-                    out.push(Arc::new(McpResourceTool {
-                        client: client.clone(),
-                        spec,
-                    }));
-                }
-                if let Some(spec) = client.prompt_spec().cloned() {
-                    out.push(Arc::new(McpPromptTool {
-                        client: client.clone(),
-                        spec,
-                    }));
-                }
-                tracing::info!(server = %name, tools = count, "MCP tools registered");
+/// Connect one server and return its tools.
+pub async fn connect(name: &str, cfg: &McpServerConfig) -> Result<Vec<Arc<dyn Tool>>> {
+    if !cfg.url.trim().is_empty() {
+        return crate::mcp_http::connect_http(name, cfg).await;
+    }
+    if cfg.command.trim().is_empty() {
+        return Err(HadalError::Config("no command or URL set".into()));
+    }
+    let client = Arc::new(McpClient::spawn(name, cfg).await?);
+    let prefix = format!("mcp__{}__", sanitize(name));
+    let mut out: Vec<Arc<dyn Tool>> = Vec::new();
+    for spec in client.specs().to_vec() {
+        let remote = spec
+            .name
+            .strip_prefix(&prefix)
+            .unwrap_or(&spec.name)
+            .to_string();
+        out.push(Arc::new(McpTool::from_client(client.clone(), spec, remote)));
+    }
+    if let Some(spec) = client.resource_spec().cloned() {
+        out.push(Arc::new(McpResourceTool {
+            client: client.clone(),
+            spec,
+        }));
+    }
+    if let Some(spec) = client.prompt_spec().cloned() {
+        out.push(Arc::new(McpPromptTool {
+            client: client.clone(),
+            spec,
+        }));
+    }
+    Ok(out)
+}
+
+/// Connect a server into the registry, replacing what it had. The server shows
+/// as connecting as soon as this is called; await the result to finish. A
+/// failure is recorded and logged: one broken server must not stop the agent.
+pub fn attach(
+    registry: &Arc<ToolRegistry>,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> impl Future<Output = ()> + Send + use<> {
+    let ticket = cfg.enabled.then(|| registry.begin_server(name));
+    if ticket.is_none() {
+        registry.remove_server(name);
+    }
+    let (registry, name, cfg) = (registry.clone(), name.to_string(), cfg.clone());
+    async move {
+        let Some(ticket) = ticket else { return };
+        let outcome = connect(&name, &cfg).await.map_err(|e| e.to_string());
+        match &outcome {
+            Ok(tools) => {
+                tracing::info!(server = %name, tools = tools.len(), "MCP tools registered")
             }
             Err(e) => tracing::warn!(server = %name, "MCP server unavailable: {e}"),
         }
+        registry.finish_server(&name, ticket, outcome);
     }
-    out
+}
+
+/// Connect every enabled server at once.
+pub async fn attach_all(
+    registry: &Arc<ToolRegistry>,
+    servers: &std::collections::BTreeMap<String, McpServerConfig>,
+) {
+    let all = servers
+        .iter()
+        .map(|(name, cfg)| attach(registry, name, cfg));
+    futures_util::future::join_all(all).await;
 }
 
 fn sanitize(s: &str) -> String {

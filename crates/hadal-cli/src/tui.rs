@@ -293,6 +293,7 @@ const PUFFER_MASKS: &[&[&str]] = &[
 /// Bare command names (no args) so `/` autocomplete and the palette work
 /// exactly like OpenCode: type `/mo`, pick `/models`, it just runs.
 mod delegate;
+mod mcp;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
@@ -313,6 +314,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "summarize history to free context"),
     ("/approval", "approval mode: smart | full | ask"),
     ("/delegate", "subagents and the models they may use"),
+    ("/mcp", "add and manage MCP servers"),
     ("/new", "new session"),
     ("/sessions", "session list"),
     (
@@ -343,6 +345,7 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/compact",
     "/approval",
     "/delegate",
+    "/mcp",
     "/new",
     "/sessions",
     "/image",
@@ -739,6 +742,10 @@ enum Dialog {
     Delegate,
     /// A route's name or purpose, typed.
     RouteText,
+    /// /mcp — tool servers.
+    Mcp,
+    /// A server's command, variable or token, typed.
+    McpText,
 }
 
 /// Persisted picker preferences (favourites and the last five distinct
@@ -949,6 +956,8 @@ struct App {
     /// The model picker is choosing for this route: (name, purpose).
     route_for: Option<(String, String)>,
     route_field: Option<delegate::Field>,
+    mcp_view: mcp::View,
+    mcp_field: Option<mcp::Field>,
     editor: EditorState,
     wizard: WizardState,
     wizard_rx: Option<mpsc::Receiver<std::result::Result<Vec<String>, String>>>,
@@ -971,6 +980,8 @@ struct App {
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
     update_available: Option<String>,
+    /// The version `/update` put on disk, waiting for a restart.
+    update_installed: Option<String>,
     update_in_flight: bool,
 }
 
@@ -1082,6 +1093,8 @@ impl App {
             delegate_view: Default::default(),
             route_for: None,
             route_field: None,
+            mcp_view: Default::default(),
+            mcp_field: None,
             editor: EditorState::default(),
             wizard: WizardState::default(),
             wizard_rx: None,
@@ -1098,11 +1111,17 @@ impl App {
             update_tx,
             update_rx,
             update_available: None,
+            update_installed: None,
             update_in_flight: false,
         }
     }
 
     fn start_update(&mut self, check_only: bool) {
+        if let Some(version) = &self.update_installed {
+            let done = format!("hadal {version} is installed · restart hadal to use it");
+            self.push("cmd", done);
+            return;
+        }
         if self.update_in_flight {
             self.push("cmd", "an update check is already running");
             return;
@@ -1154,6 +1173,7 @@ impl App {
                     }
                     Ok(crate::update::UpdateRun::Updated { from, to, path }) => {
                         self.update_available = None;
+                        self.update_installed = Some(to.clone());
                         self.push(
                             "system",
                             format!(
@@ -1618,6 +1638,7 @@ impl App {
                 }
             }
             Dialog::Delegate => self.pick_delegate(),
+            Dialog::Mcp => self.pick_mcp(),
             Dialog::Palette => {
                 if let Some(action) = self.pending_action.take() {
                     self.close_dialog();
@@ -1668,6 +1689,7 @@ impl App {
             "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/providers" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/delegate" => self.open_delegate(),
+            "/mcp" => self.open_mcp(),
             "/goal" => {
                 let cur = self.session.system_extra.clone();
                 self.open_dialog(Dialog::Goal, &cur);
@@ -4856,12 +4878,17 @@ impl App {
         // Typed pickers own their own geometry and hit map.
         if matches!(
             self.dialog,
-            Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts | Dialog::Delegate
+            Dialog::Models
+                | Dialog::ConnectProvider
+                | Dialog::Accounts
+                | Dialog::Delegate
+                | Dialog::Mcp
         ) {
             let rows = match self.dialog {
                 Dialog::Models => self.model_rows(),
                 Dialog::ConnectProvider => self.connect_rows(),
                 Dialog::Delegate => self.delegate_rows(),
+                Dialog::Mcp => self.mcp_rows(),
                 _ => self.account_rows(),
             };
             if !rows
@@ -4901,7 +4928,7 @@ impl App {
             };
             let footer: &[&str] = match self.dialog {
                 Dialog::Models => &["ctrl+a connect", "ctrl+f favorite", "enter select"],
-                Dialog::ConnectProvider | Dialog::Delegate => {
+                Dialog::ConnectProvider | Dialog::Delegate | Dialog::Mcp => {
                     &["tab next", "enter choose", "esc back"]
                 }
                 _ => &["ctrl+r rename", "ctrl+d remove", "enter activate"],
@@ -4923,6 +4950,7 @@ impl App {
                 }
                 Dialog::Models => ("Select model", "Search models"),
                 Dialog::Delegate => (self.delegate_title(), "Choose"),
+                Dialog::Mcp => (self.mcp_title(), "Choose"),
                 Dialog::ConnectProvider => ("Connect an integration", "Search providers"),
                 _ => ("Connected accounts", "Search accounts"),
             };
@@ -4953,6 +4981,7 @@ impl App {
             Dialog::ConnectKey => "API key",
             Dialog::Goal => "Session goal",
             Dialog::RouteText => "Route",
+            Dialog::McpText => "MCP server",
             _ => "",
         };
         crate::picker::frame_panel(frame, rect, title);
@@ -4990,6 +5019,24 @@ impl App {
                         Span::styled("▌", Style::default().fg(palette::TEXT)),
                     ]),
                     Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter save · Esc cancel",
+                        Style::default().fg(palette::MUTED),
+                    )),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            Dialog::McpText => {
+                let (prompt, hint) = self.mcp_text_prompt();
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw(prompt),
+                        Span::raw(self.mcp_text_shown()),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(hint, Style::default().fg(palette::MUTED))),
                     Line::from(Span::styled(
                         "Enter save · Esc cancel",
                         Style::default().fg(palette::MUTED),
@@ -5600,6 +5647,7 @@ impl App {
                 }
             }
             "/delegate" => self.open_delegate(),
+            "/mcp" => self.open_mcp(),
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -5821,6 +5869,7 @@ async fn run_loop(
         }
     });
     let mut needs_draw = true;
+    let mut mcp_seen = 0;
     let mut was_picking = false;
     let mut last_tick = Instant::now();
     // While a reply streams, redraw at most ~30 times a second; keys and mouse
@@ -5868,6 +5917,10 @@ async fn run_loop(
             needs_draw = true;
         }
         if app.login_poll() {
+            needs_draw = true;
+        }
+        if mcp_seen != app.agent.tools.server_changes() {
+            mcp_seen = app.agent.tools.server_changes();
             needs_draw = true;
         }
         if app.pending_approval.is_none() {
@@ -6154,11 +6207,13 @@ async fn run_loop(
                                     | Dialog::ConnectProvider
                                     | Dialog::Accounts
                                     | Dialog::Delegate
+                                    | Dialog::Mcp
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
                                     Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, 1);
@@ -6175,11 +6230,13 @@ async fn run_loop(
                                     | Dialog::ConnectProvider
                                     | Dialog::Accounts
                                     | Dialog::Delegate
+                                    | Dialog::Mcp
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
                                     Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, -1);
@@ -6196,6 +6253,7 @@ async fn run_loop(
                                 && app.dialog != Dialog::ModelEditor
                                 && app.dialog != Dialog::AccountLabel
                                 && app.dialog != Dialog::RouteText
+                                && app.dialog != Dialog::McpText
                             {
                                 if app.dialog == Dialog::Wizard {
                                     let hit = app
@@ -6254,6 +6312,7 @@ async fn run_loop(
                                         | Dialog::ConnectProvider
                                         | Dialog::Accounts
                                         | Dialog::Delegate
+                                        | Dialog::Mcp
                                 ) {
                                     let hit = app
                                         .picker_hits
@@ -6478,6 +6537,7 @@ async fn run_loop(
                             | Dialog::ConnectProvider
                             | Dialog::Accounts
                             | Dialog::Delegate
+                            | Dialog::Mcp
                             | Dialog::Palette => {
                                 let typed = matches!(
                                     app.dialog,
@@ -6485,12 +6545,14 @@ async fn run_loop(
                                         | Dialog::ConnectProvider
                                         | Dialog::Accounts
                                         | Dialog::Delegate
+                                        | Dialog::Mcp
                                 );
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
                                     Dialog::Accounts => app.account_rows(),
                                     Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => Vec::new(),
                                 };
                                 match key.code {
@@ -6704,12 +6766,19 @@ async fn run_loop(
                                 KeyCode::Backspace => {
                                     app.dialog_query.pop();
                                 }
-                                KeyCode::Char(ch) => {
-                                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                        && !key.modifiers.contains(KeyModifiers::ALT)
-                                    {
-                                        app.dialog_query.push(ch);
-                                    }
+                                KeyCode::Char(ch) if types_text(key.modifiers) => {
+                                    app.dialog_query.push(ch);
+                                }
+                                _ => {}
+                            },
+                            Dialog::McpText => match key.code {
+                                KeyCode::Esc => app.escape_dialog(),
+                                KeyCode::Enter => app.submit_mcp_text(),
+                                KeyCode::Backspace => {
+                                    app.dialog_query.pop();
+                                }
+                                KeyCode::Char(ch) if types_text(key.modifiers) => {
+                                    app.dialog_query.push(ch);
                                 }
                                 _ => {}
                             },
@@ -7578,6 +7647,11 @@ fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
 
 /// Trim, reject credentials/query/fragments, keep the path case and add `/v1`
 /// once when the endpoint has no path.
+/// Whether a key press types its character. Ctrl+Alt is AltGr.
+fn types_text(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL) == modifiers.contains(KeyModifiers::ALT)
+}
+
 fn normalize_base_url(raw: &str) -> std::result::Result<String, String> {
     let mut s = raw.trim().to_string();
     if s.is_empty() {

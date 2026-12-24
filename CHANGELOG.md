@@ -5,7 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
 ### Added
+- A `/mcp` screen to add, edit and remove MCP servers without a config file.
+  Changes apply without a restart, and `npx` works on Windows.
+- MCP servers connect in the background, so a slow one no longer delays startup.
 - Sign in with a ChatGPT plan or OpenRouter from `/connect` or `hadal auth`,
   and use your own Claude Code login through the `claude-code` provider.
 - Model lists are fetched live from each provider, newest first.
@@ -25,6 +30,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A base URL without `http://` is accepted, and models are fetched as soon as it
   is entered.
 - Log warnings no longer print over the TUI; they go to `~/.hadal/hadal.log`.
+- `hadal update` names the running version, not the release's, when the build is
+  newer, and clears out the old binaries it could not delete on Windows.
+- Updating still works when GitHub's API rate limit is used up.
 - The terminal UI gains session tabs, a `/settings` panel, several accounts per
   provider, custom endpoints, image attachments, reasoning effort and `/dir`.
 - `/backup` and `/doctor` run inside the TUI.

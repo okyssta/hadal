@@ -321,13 +321,13 @@ fn default_search_results() -> usize {
     5
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Filesystem roots advertised to the server for `roots/list`. Values may be
     /// absolute paths or `file://` URIs.
@@ -369,6 +369,13 @@ pub struct McpServerConfig {
 
 fn default_mcp_timeout() -> u64 {
     60
+}
+
+/// What an empty `[mcp.x]` table means: enabled, with the usual timeout.
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every server field has a default")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,9 +670,18 @@ impl Config {
         } else {
             toml::Value::Table(Default::default())
         };
-        // Delegation routes can be deleted, so that table is replaced whole.
+        // A merge would bring back what was deleted in the app: delegation
+        // routes, MCP servers and their variables.
         if let Some(table) = doc.as_table_mut() {
             table.remove("delegation");
+            if let Some(toml::Value::Table(servers)) = table.get_mut("mcp") {
+                servers.retain(|name, _| self.mcp.contains_key(name));
+                for (_, server) in servers.iter_mut() {
+                    if let Some(server) = server.as_table_mut() {
+                        server.remove("env");
+                    }
+                }
+            }
         }
         merge_toml(&mut doc, &overlay);
         let text = toml::to_string_pretty(&doc)

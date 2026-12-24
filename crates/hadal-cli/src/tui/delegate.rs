@@ -318,7 +318,9 @@ impl App {
 
     /// Esc goes back one step before it closes anything.
     pub(super) fn escape_dialog(&mut self) {
-        if self.dialog == Dialog::RouteText {
+        if matches!(self.dialog, Dialog::Mcp | Dialog::McpText) {
+            self.escape_mcp();
+        } else if self.dialog == Dialog::RouteText {
             self.route_field = None;
             self.show(View::List, "__add");
         } else if self.dialog == Dialog::Models && self.route_for.is_some() {
