@@ -189,7 +189,7 @@ impl super::Provider for AnthropicProvider {
         };
         let mut rb = self
             .client
-            .get(format!("{root}/models"))
+            .get(format!("{root}/models?limit=1000"))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json");
         if self.key_header.is_empty() || self.key_header.eq_ignore_ascii_case("x-api-key") {
@@ -232,7 +232,7 @@ impl super::Provider for AnthropicProvider {
             .unwrap_or_default();
         models.sort();
         models.dedup();
-        models.truncate(200);
+        models.truncate(2000);
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),
@@ -664,6 +664,7 @@ mod tests {
             max_tokens: Some(16),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         }
     }
 
@@ -711,6 +712,7 @@ mod effort_tests {
             max_tokens: Some(32),
             cache_hint: false,
             reasoning_effort: Some(effort),
+            local_agent: None,
         }
     }
 
@@ -773,6 +775,7 @@ mod off_effort_tests {
             max_tokens: Some(32),
             cache_hint: false,
             reasoning_effort: Some(Effort::Off),
+            local_agent: None,
         };
         let request = p.build_request(&req).unwrap().build().unwrap();
         let body = request.body().and_then(|b| b.as_bytes()).unwrap();

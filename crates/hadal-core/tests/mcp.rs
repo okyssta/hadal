@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use hadal_core::config::McpServerConfig;
-use hadal_core::mcp::{McpClient, connect_all};
+use hadal_core::mcp::{McpClient, attach, attach_all};
+use hadal_core::tools::{ServerStatus, ToolRegistry};
 
 #[tokio::test]
 async fn roots_are_advertised_to_the_server() {
@@ -102,7 +103,7 @@ async fn mcp_initialize_list_and_call() {
 }
 
 #[tokio::test]
-async fn connect_all_skips_broken_servers() {
+async fn attach_all_records_broken_servers_and_keeps_the_rest() {
     let mut servers = BTreeMap::new();
     servers.insert("echo".to_string(), echo_config());
     servers.insert(
@@ -121,9 +122,15 @@ async fn connect_all_skips_broken_servers() {
             ..Default::default()
         },
     );
-    let tools = connect_all(&servers).await;
-    assert_eq!(tools.len(), 3);
-    let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+    let registry = std::sync::Arc::new(ToolRegistry::new());
+    attach_all(&registry, &servers).await;
+    assert_eq!(registry.server_status("echo"), Some(ServerStatus::Ready(3)));
+    assert!(matches!(
+        registry.server_status("broken"),
+        Some(ServerStatus::Failed(_))
+    ));
+    let names = registry.names();
+    assert_eq!(names.len(), 3, "{names:?}");
     assert!(names.contains(&"mcp__echo__echo".to_string()), "{names:?}");
     assert!(
         names.contains(&"mcp__echo__read_resource".to_string()),
@@ -133,4 +140,26 @@ async fn connect_all_skips_broken_servers() {
         names.contains(&"mcp__echo__get_prompt".to_string()),
         "{names:?}"
     );
+
+    // Switching a server off takes its tools away without a restart.
+    let off = McpServerConfig {
+        enabled: false,
+        ..echo_config()
+    };
+    attach(&registry, "echo", &off).await;
+    assert!(registry.names().is_empty());
+    assert!(registry.get("mcp__echo__echo").is_none());
+}
+
+#[tokio::test]
+async fn a_server_removed_while_connecting_stays_removed() {
+    let registry = std::sync::Arc::new(ToolRegistry::new());
+    let connecting = attach(&registry, "echo", &echo_config());
+    assert_eq!(
+        registry.server_status("echo"),
+        Some(ServerStatus::Connecting)
+    );
+    registry.remove_server("echo");
+    connecting.await;
+    assert_eq!(registry.server_status("echo"), None);
 }

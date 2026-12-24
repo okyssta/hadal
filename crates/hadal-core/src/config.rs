@@ -66,7 +66,7 @@ pub struct ModelEntry {
     pub overrides: ModelCapabilities,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub kind: ProviderKind,
@@ -125,6 +125,13 @@ pub struct ProviderConfig {
     pub include_usage: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+/// What an empty `[providers.x]` table means: enabled, with usage reported.
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every provider field has a default")
+    }
 }
 
 fn default_true() -> bool {
@@ -314,13 +321,13 @@ fn default_search_results() -> usize {
     5
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Filesystem roots advertised to the server for `roots/list`. Values may be
     /// absolute paths or `file://` URIs.
@@ -362,6 +369,13 @@ pub struct McpServerConfig {
 
 fn default_mcp_timeout() -> u64 {
     60
+}
+
+/// What an empty `[mcp.x]` table means: enabled, with the usual timeout.
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every server field has a default")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +517,43 @@ pub struct Config {
     /// External AG-UI agents exposed through the `agui_agent` tool.
     #[serde(default)]
     pub agui_agents: Vec<AguiAgentConfig>,
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub delegation: DelegationConfig,
+}
+
+/// Subagents and the named models they, or the main agent, may run on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelegationConfig {
+    /// Offer the `delegate` tool.
+    pub enabled: bool,
+    /// Route for a task that names none; empty means the chat's own model.
+    pub default_route: String,
+    pub max_parallel: usize,
+    /// Model requests one subagent may make.
+    pub max_steps: u32,
+    pub routes: BTreeMap<String, Route>,
+}
+
+impl Default for DelegationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_route: String::new(),
+            max_parallel: 4,
+            max_steps: 16,
+            routes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub provider: String,
+    pub model: String,
+    /// What the agent reads to choose: "cheap: lookups and summaries".
+    #[serde(default)]
+    pub description: String,
 }
 
 fn is_default_value<T: Default + PartialEq>(v: &T) -> bool {
@@ -595,6 +646,14 @@ impl Config {
         if cfg.providers.is_empty() {
             cfg.providers = crate::provider::catalog::default_providers();
         }
+        // Endpoints added in the app were once saved disabled by mistake, with
+        // usage reporting off too. That pair is how they are recognised.
+        for pc in cfg.providers.values_mut() {
+            if pc.custom && !pc.enabled && !pc.include_usage {
+                pc.enabled = true;
+                pc.include_usage = true;
+            }
+        }
         Ok(cfg)
     }
 
@@ -611,6 +670,19 @@ impl Config {
         } else {
             toml::Value::Table(Default::default())
         };
+        // A merge would bring back what was deleted in the app: delegation
+        // routes, MCP servers and their variables.
+        if let Some(table) = doc.as_table_mut() {
+            table.remove("delegation");
+            if let Some(toml::Value::Table(servers)) = table.get_mut("mcp") {
+                servers.retain(|name, _| self.mcp.contains_key(name));
+                for (_, server) in servers.iter_mut() {
+                    if let Some(server) = server.as_table_mut() {
+                        server.remove("env");
+                    }
+                }
+            }
+        }
         merge_toml(&mut doc, &overlay);
         let text = toml::to_string_pretty(&doc)
             .map_err(|e| HadalError::Config(format!("serialize config: {e}")))?;
@@ -773,6 +845,12 @@ mod tests {
         let p = expand_tilde("~/x");
         assert!(p.ends_with("x"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn a_provider_built_in_code_is_enabled() {
+        let pc = ProviderConfig::default();
+        assert!(pc.enabled && pc.include_usage);
     }
 
     #[test]

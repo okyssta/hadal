@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_API_URL: &str = "https://api.github.com/repos/okyssta/hadal/releases/latest";
+const LATEST_PAGE: &str = "https://github.com/okyssta/hadal/releases/latest";
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +226,17 @@ pub async fn fetch_latest_for(
         .context("check for Hadal updates")?;
     let status = resp.status();
     if !status.is_success() {
+        // GitHub's API allows few unsigned requests per address. The releases
+        // page is not counted, and it redirects to the latest tag.
+        if url == DEFAULT_API_URL && matches!(status.as_u16(), 403 | 429) {
+            let page = client
+                .head(LATEST_PAGE)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .context("check for Hadal updates")?;
+            return release_from_page(page.url().as_str(), platform);
+        }
         let body = resp.text().await.unwrap_or_default();
         return Err(status_error(status, &body, "update check"));
     }
@@ -284,6 +296,31 @@ pub async fn fetch_latest_for(
         html_url,
         asset,
         checksum,
+    })
+}
+
+/// The release behind a `…/releases/tag/<tag>` page, with its assets named as
+/// the release workflow names them.
+fn release_from_page(page: &str, platform: Platform) -> Result<ReleaseInfo> {
+    let (repo, tag) = page
+        .split_once("/releases/tag/")
+        .context("could not find the latest release")?;
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    ensure!(
+        Version::parse(&version).is_some(),
+        "release tag '{tag}' is not a version"
+    );
+    let asset = |name: String| ReleaseAsset {
+        url: format!("{repo}/releases/download/{tag}/{name}"),
+        name,
+    };
+    let archive = format!("hadal-{tag}-{}.{}", platform.target, platform.archive);
+    Ok(ReleaseInfo {
+        tag: tag.to_string(),
+        version,
+        html_url: page.to_string(),
+        checksum: asset(format!("{archive}.sha256")),
+        asset: asset(archive),
     })
 }
 
@@ -443,8 +480,18 @@ fn replace_executable(new_bin: &Path, exe: &Path) -> Result<()> {
 
     #[cfg(windows)]
     {
-        let backup = parent.join(format!("{name}.old-{}", std::process::id()));
-        let _ = fs::remove_file(&backup);
+        // Windows cannot delete a running program, so an earlier update left
+        // the binary it replaced. Clear those out now.
+        let prefix = format!("{name}.old-");
+        for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let backup = parent.join(format!("{prefix}{}-{nanos}", std::process::id()));
         let had_old = exe.exists();
         if had_old {
             fs::rename(exe, &backup).with_context(|| {
@@ -534,8 +581,9 @@ pub async fn run_update(check_only: bool, force: bool) -> Result<UpdateRun> {
     let latest_v = Version::parse(&release.version).context("latest version is not semver")?;
     let newer = latest_v > current_v;
     if !newer && !force {
+        // A build from source can be ahead of the latest release.
         return Ok(UpdateRun::UpToDate {
-            version: release.version,
+            version: CURRENT_VERSION.to_string(),
         });
     }
     if check_only {
@@ -658,6 +706,26 @@ mod tests {
         assert!(Version::parse("1.0.0-rc.2") > Version::parse("1.0.0-rc.1"));
         assert_eq!(Version::parse("v0.1.0"), Version::parse("0.1.0"));
         assert!(Version::parse("not-a-version").is_none());
+    }
+
+    #[test]
+    fn a_release_page_names_the_assets_to_download() {
+        let platform = Platform {
+            target: "x86_64-pc-windows-msvc",
+            archive: "zip",
+        };
+        let page = "https://github.com/okyssta/hadal/releases/tag/v0.3.0";
+        let release = release_from_page(page, platform).unwrap();
+        assert_eq!(release.version, "0.3.0");
+        assert_eq!(
+            release.asset.url,
+            "https://github.com/okyssta/hadal/releases/download/v0.3.0/hadal-v0.3.0-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            release.checksum.url,
+            format!("{}.sha256", release.asset.url)
+        );
+        assert!(release_from_page("https://github.com/okyssta/hadal/releases", platform).is_err());
     }
 
     #[test]

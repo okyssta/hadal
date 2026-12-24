@@ -77,6 +77,7 @@ fn request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
         max_tokens: None,
         cache_hint: true,
         reasoning_effort: Some(Effort::High),
+        local_agent: None,
     }
 }
 

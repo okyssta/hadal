@@ -292,6 +292,9 @@ const PUFFER_MASKS: &[&[&str]] = &[
 
 /// Bare command names (no args) so `/` autocomplete and the palette work
 /// exactly like OpenCode: type `/mo`, pick `/models`, it just runs.
+mod delegate;
+mod mcp;
+
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
     ("/models", "model picker · /models <name> switches directly"),
@@ -310,6 +313,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "toggle reasoning blocks (display only)"),
     ("/compact", "summarize history to free context"),
     ("/approval", "approval mode: smart | full | ask"),
+    ("/delegate", "subagents and the models they may use"),
+    ("/mcp", "add and manage MCP servers"),
     ("/new", "new session"),
     ("/sessions", "session list"),
     (
@@ -339,6 +344,8 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/thinking",
     "/compact",
     "/approval",
+    "/delegate",
+    "/mcp",
     "/new",
     "/sessions",
     "/image",
@@ -731,6 +738,14 @@ enum Dialog {
     Palette,
     /// /goal — edit the session goal (system prompt) as text.
     Goal,
+    /// /delegate — subagent model routes.
+    Delegate,
+    /// A route's name or purpose, typed.
+    RouteText,
+    /// /mcp — tool servers.
+    Mcp,
+    /// A server's command, variable or token, typed.
+    McpText,
 }
 
 /// Persisted picker preferences (favourites and the last five distinct
@@ -828,12 +843,17 @@ struct EditorState {
     return_to: Option<Dialog>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Per provider: how many models it has now, or why the fetch failed.
+type ModelsReport = Vec<(String, std::result::Result<usize, String>)>;
+
+#[derive(Clone, PartialEq, Eq)]
 struct ModelsCacheKey {
     query: String,
     providers: usize,
     current: (String, String),
     prefs_rev: u64,
+    models_rev: u64,
+    routing: bool,
 }
 
 struct App {
@@ -862,6 +882,8 @@ struct App {
     pending_approval: Option<ApprovalItem>,
     pending_reload: bool,
     approval_rx: mpsc::Receiver<ApprovalItem>,
+    /// Requests waiting for the one on screen: parallel subagents ask at once.
+    approval_queue: VecDeque<ApprovalItem>,
     mode_handle: ModeHandle,
     quit: bool,
     turn_started: Option<Instant>,
@@ -930,10 +952,25 @@ struct App {
     settings_edit: Option<(String, String)>,
     models_for_default: bool,
     models_for_editor: bool,
+    delegate_view: delegate::View,
+    /// The model picker is choosing for this route: (name, purpose).
+    route_for: Option<(String, String)>,
+    route_field: Option<delegate::Field>,
+    mcp_view: mcp::View,
+    mcp_field: Option<mcp::Field>,
     editor: EditorState,
     wizard: WizardState,
     wizard_rx: Option<mpsc::Receiver<std::result::Result<Vec<String>, String>>>,
     wizard_test_rx: Option<mpsc::Receiver<std::result::Result<String, String>>>,
+    /// Model list refresh in flight, and the providers waiting for the next one.
+    models_rx: Option<mpsc::Receiver<ModelsReport>>,
+    models_wanted: std::collections::BTreeSet<String>,
+    models_rev: u64,
+    /// Browser sign-in in progress: the provider it was for, or why it failed.
+    login_rx: Option<mpsc::Receiver<std::result::Result<String, String>>>,
+    login_task: Option<tokio::task::JoinHandle<()>>,
+    /// Why the last refresh failed, per provider.
+    models_errors: std::collections::BTreeMap<String, String>,
     // click targets for collapsible blocks: (row, line index)
     block_rows: RefCell<Vec<(u16, usize)>>,
     pending_action: Option<String>,
@@ -943,6 +980,8 @@ struct App {
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
     update_available: Option<String>,
+    /// The version `/update` put on disk, waiting for a restart.
+    update_installed: Option<String>,
     update_in_flight: bool,
 }
 
@@ -990,6 +1029,7 @@ impl App {
             pending_approval: None,
             pending_reload: false,
             approval_rx,
+            approval_queue: VecDeque::new(),
             mode_handle,
             quit: false,
             turn_started: None,
@@ -1050,21 +1090,38 @@ impl App {
             settings_edit: None,
             models_for_default: false,
             models_for_editor: false,
+            delegate_view: Default::default(),
+            route_for: None,
+            route_field: None,
+            mcp_view: Default::default(),
+            mcp_field: None,
             editor: EditorState::default(),
             wizard: WizardState::default(),
             wizard_rx: None,
             wizard_test_rx: None,
+            models_rx: None,
+            models_wanted: Default::default(),
+            models_rev: 0,
+            models_errors: Default::default(),
+            login_rx: None,
+            login_task: None,
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
             queued_images: Vec::new(),
             update_tx,
             update_rx,
             update_available: None,
+            update_installed: None,
             update_in_flight: false,
         }
     }
 
     fn start_update(&mut self, check_only: bool) {
+        if let Some(version) = &self.update_installed {
+            let done = format!("hadal {version} is installed · restart hadal to use it");
+            self.push("cmd", done);
+            return;
+        }
         if self.update_in_flight {
             self.push("cmd", "an update check is already running");
             return;
@@ -1116,6 +1173,7 @@ impl App {
                     }
                     Ok(crate::update::UpdateRun::Updated { from, to, path }) => {
                         self.update_available = None;
+                        self.update_installed = Some(to.clone());
                         self.push(
                             "system",
                             format!(
@@ -1461,6 +1519,7 @@ impl App {
         self.dialog = Dialog::None;
         self.dialog_query.clear();
         self.connect_target = None;
+        self.route_for = None;
     }
 
     async fn apply_dialog_pick(&mut self) {
@@ -1470,7 +1529,9 @@ impl App {
                 if let Some((provider, model)) =
                     crate::picker::selected_route(&rows, self.dialog_index)
                 {
-                    if self.models_for_editor {
+                    if self.route_for.is_some() {
+                        self.set_route_model(provider, model);
+                    } else if self.models_for_editor {
                         self.models_for_editor = false;
                         self.open_model_editor(provider, model);
                     } else if self.models_for_default {
@@ -1493,7 +1554,10 @@ impl App {
                         self.switch_route(&provider, &model).await;
                     }
                 }
-                self.close_dialog();
+                // A choice may have opened another screen; leave that one up.
+                if self.dialog == Dialog::Models {
+                    self.close_dialog();
+                }
             }
             Dialog::ConnectProvider => {
                 let rows = self.connect_rows();
@@ -1508,7 +1572,10 @@ impl App {
                         self.dialog_query.clear();
                         self.dialog_index = 0;
                         self.dialog_scroll = 0;
-                        if ready {
+                        if ready
+                            || hadal_core::provider::ACCOUNT_PROVIDERS.contains(&provider.as_str())
+                            || crate::login::account_for(&provider).is_some()
+                        {
                             self.account_target = Some(provider);
                             self.dialog = Dialog::Accounts;
                         } else {
@@ -1529,6 +1596,18 @@ impl App {
                             self.dialog_query.clear();
                             self.dialog_index = 0;
                         }
+                        "__login__" => self.start_login(&provider).await,
+                        "__logout__" => {
+                            match hadal_core::oauth::chatgpt_sign_out() {
+                                Ok(()) => {
+                                    self.agent.providers.remove(&provider);
+                                    self.push("cmd", "signed out of ChatGPT");
+                                }
+                                Err(e) => self.push("error", format!("could not sign out: {e}")),
+                            }
+                            self.account_target = None;
+                            self.close_dialog();
+                        }
                         "__models__" => {
                             self.dialog = Dialog::Models;
                             self.dialog_query = format!("{provider}/");
@@ -1544,6 +1623,8 @@ impl App {
                                         "error",
                                         format!("account selected but provider failed: {e}"),
                                     );
+                                } else {
+                                    self.refresh_models(vec![provider.clone()]);
                                 }
                                 self.push("cmd", format!("{provider} account activated"));
                                 self.account_target = None;
@@ -1556,6 +1637,8 @@ impl App {
                     }
                 }
             }
+            Dialog::Delegate => self.pick_delegate(),
+            Dialog::Mcp => self.pick_mcp(),
             Dialog::Palette => {
                 if let Some(action) = self.pending_action.take() {
                     self.close_dialog();
@@ -1604,18 +1687,9 @@ impl App {
                 self.start_dir();
             }
             "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
-            "/providers" => {
-                let mut out = vec!["providers — pick in /connect, switch with /models:".into()];
-                for id in self.agent.providers.ready_ids() {
-                    let mark = if id == self.session.provider {
-                        "●"
-                    } else {
-                        " "
-                    };
-                    out.push(format!("  {mark} {id}"));
-                }
-                self.push("cmd", out.join("\n"));
-            }
+            "/providers" => self.open_dialog(Dialog::ConnectProvider, ""),
+            "/delegate" => self.open_delegate(),
+            "/mcp" => self.open_mcp(),
             "/goal" => {
                 let cur = self.session.system_extra.clone();
                 self.open_dialog(Dialog::Goal, &cur);
@@ -2500,6 +2574,8 @@ impl App {
                 self.wizard.error = None;
                 self.wizard.step = 1;
                 self.wizard.focus = 0;
+                // No reason to wait for a key press to ask for the models.
+                self.wizard_fetch();
             }
             1 => self.wizard_fetch(),
             3 => self.wizard_save(),
@@ -2548,6 +2624,154 @@ impl App {
         self.wizard.fetch_error = None;
     }
 
+    async fn start_login(&mut self, provider: &str) {
+        let Some(account) = crate::login::account_for(provider) else {
+            return;
+        };
+        self.account_target = None;
+        self.close_dialog();
+        // Only one redirect listener at a time.
+        if let Some(task) = self.login_task.take() {
+            task.abort();
+        }
+        let login = match hadal_core::oauth::begin(account).await {
+            Ok(login) => login,
+            Err(e) => {
+                self.push("error", format!("could not start sign-in: {e}"));
+                return;
+            }
+        };
+        self.push(
+            "cmd",
+            format!(
+                "Opening your browser to sign in. If it does not open, visit:\n{}",
+                login.url
+            ),
+        );
+        crate::login::open_browser(&login.url);
+        let provider = provider.to_string();
+        let (tx, rx) = mpsc::channel(1);
+        self.login_task = Some(tokio::spawn(async move {
+            let result = crate::login::complete(login).await.map(|()| provider);
+            let _ = tx.send(result).await;
+        }));
+        self.login_rx = Some(rx);
+    }
+
+    fn login_poll(&mut self) -> bool {
+        let Some(result) = self.login_rx.as_mut().and_then(|rx| rx.try_recv().ok()) else {
+            return false;
+        };
+        self.login_rx = None;
+        let loaded = result.and_then(|provider| {
+            self.agent
+                .reload_provider(&provider)
+                .map(|()| provider)
+                .map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(provider) => {
+                self.push(
+                    "cmd",
+                    format!(
+                        "signed in to {} · pick a model with /models",
+                        display_provider(&self.config, &provider)
+                    ),
+                );
+                self.refresh_models(vec![provider]);
+            }
+            Err(e) => self.push("error", format!("sign-in failed: {e}")),
+        }
+        true
+    }
+
+    /// Put each waiting approval in front of its tab once that tab is free.
+    fn offer_approvals(&mut self) -> bool {
+        let mut shown = false;
+        for _ in 0..self.approval_queue.len() {
+            let Some(item) = self.approval_queue.pop_front() else {
+                break;
+            };
+            // Nobody is waiting for the answer any more (the turn stopped).
+            if item.reply.is_closed() {
+                continue;
+            }
+            let sid = item.req.session_id;
+            let slot = if sid == self.session.id {
+                &mut self.pending_approval
+            } else if let Some(session) = self.tabs.iter().find(|s| s.id == sid).cloned() {
+                let tab = self
+                    .hidden
+                    .entry(sid)
+                    .or_insert_with(|| TabUi::blank(session));
+                tab.unread = true;
+                &mut tab.pending_approval
+            } else {
+                continue;
+            };
+            if slot.is_none() {
+                *slot = Some(item);
+                shown = true;
+            } else {
+                self.approval_queue.push_back(item);
+            }
+        }
+        shown
+    }
+
+    /// Fetch current model lists in the background. Ids that arrive while a
+    /// fetch is running wait for the next one.
+    fn refresh_models(&mut self, ids: Vec<String>) {
+        self.models_wanted.extend(ids);
+        if self.models_rx.is_some() || self.models_wanted.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = std::mem::take(&mut self.models_wanted)
+            .into_iter()
+            .collect();
+        let registry = self.agent.providers.clone();
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let _ = tx.send(registry.refresh_models(&ids).await).await;
+        });
+        self.models_rx = Some(rx);
+    }
+
+    fn models_poll(&mut self) -> bool {
+        let Some(mut rx) = self.models_rx.take() else {
+            return false;
+        };
+        let report = match rx.try_recv() {
+            Ok(report) => report,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                self.models_rx = Some(rx);
+                return false;
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+        };
+        // Keep the highlighted model highlighted while rows move under it.
+        let picking = self.dialog == Dialog::Models;
+        let held = picking
+            .then(|| self.model_rows())
+            .filter(|rows| crate::picker::first_selectable(rows) != self.dialog_index)
+            .and_then(|rows| crate::picker::selected_route(&rows, self.dialog_index));
+        for (id, result) in report.into_iter() {
+            match result {
+                Ok(_) => self.models_errors.remove(&id),
+                Err(error) => self.models_errors.insert(id, fetch_error_copy(&error)),
+            };
+        }
+        self.models_rev = self.models_rev.wrapping_add(1);
+        if picking {
+            let rows = self.model_rows();
+            self.dialog_index = held
+                .and_then(|route| rows.iter().position(|r| r.route.as_ref() == Some(&route)))
+                .unwrap_or_else(|| crate::picker::first_selectable(&rows));
+        }
+        self.refresh_models(Vec::new());
+        true
+    }
+
     fn wizard_poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(rx) = self.wizard_rx.take() {
@@ -2564,7 +2788,13 @@ impl App {
                     self.wizard.fetch_error = None;
                     self.wizard.step = 2;
                     self.wizard.focus = 0;
-                    self.wizard.row = 0;
+                    // A short list is what the server offers: take all of it.
+                    if self.wizard.selected.is_empty() && self.wizard.fetched.len() <= 25 {
+                        self.wizard.selected = self.wizard.fetched.clone();
+                        self.wizard.default_model = self.wizard.selected.first().cloned();
+                    }
+                    // Land on "Review models" once something is selected.
+                    self.wizard.row = usize::from(!self.wizard.selected.is_empty());
                     changed = true;
                 }
                 Ok(Err(e)) => {
@@ -2826,6 +3056,7 @@ impl App {
                 max_tokens: Some(8),
                 cache_hint: false,
                 reasoning_effort: None,
+                local_agent: None,
             };
             let (dtx, mut drx) = mpsc::channel(16);
             let drain = tokio::spawn(async move { while drx.recv().await.is_some() {} });
@@ -3897,6 +4128,8 @@ impl App {
             providers: self.agent.providers.ids().len(),
             current: (self.session.provider.clone(), self.session.model.clone()),
             prefs_rev: self.prefs_rev,
+            models_rev: self.models_rev,
+            routing: self.route_for.is_some(),
         };
         if let Some((cached, rows)) = self.models_cache.borrow().as_ref() {
             if cached == &key {
@@ -3910,64 +4143,60 @@ impl App {
 
     fn build_model_rows(&self) -> Vec<crate::picker::Row> {
         use crate::picker::Row;
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeSet;
         let q = self.dialog_query.trim().to_lowercase();
         let registry = self.agent.providers.clone();
-        let _ready: BTreeSet<String> = registry.ids().into_iter().collect();
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        // (provider, model, detail)
-        let mut entries: Vec<(String, String, String)> = Vec::new();
-        // Configured providers first, including custom endpoints and their
-        // model map keys, so a saved endpoint is always findable.
-        for (pid, pc) in &self.config.providers {
-            if !pc.enabled {
-                continue;
-            }
-            let mut models: Vec<String> = pc.models.clone();
-            for m in pc.model_map.keys() {
-                if !models.contains(m) {
-                    models.push(m.clone());
+        let ready: BTreeSet<String> = registry.ready_ids().into_iter().collect();
+        let mut ids: BTreeSet<String> = registry.ids().into_iter().collect();
+        ids.extend(self.config.providers.keys().cloned());
+        ids.extend(
+            hadal_core::provider::catalog_data::CATALOG
+                .iter()
+                .map(|e| e.id.to_string()),
+        );
+        ids.retain(|id| self.config.providers.get(id).is_none_or(|pc| pc.enabled));
+        // A subagent route is only useful on a provider that can answer.
+        let routing = self.route_for.is_some();
+        if routing {
+            ids.retain(|id| ready.contains(id));
+        }
+        let mut order: Vec<String> = ids.into_iter().collect();
+        order.sort_by_key(|id| (*id != self.session.provider, !ready.contains(id)));
+        // (provider, model), each provider's newest models first.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for pid in &order {
+            let mut models = registry.models_for(pid);
+            if models.is_empty() {
+                if let Some(pc) = self.config.providers.get(pid) {
+                    models.extend(pc.models.iter().cloned());
+                    models.extend(pc.model_map.keys().cloned());
+                    if models.is_empty() {
+                        models.push(pc.default_model.clone());
+                    }
                 }
-            }
-            if let Some(p) = registry.get(pid) {
-                let live = p.models();
-                if !live.is_empty() {
-                    models = live;
-                }
-            }
-            if models.is_empty() && !pc.default_model.is_empty() {
-                models.push(pc.default_model.clone());
             }
             // The model in use stays listed, even for an endpoint that names none.
-            if *pid == self.session.provider && !models.contains(&self.session.model) {
+            if *pid == self.session.provider && !routing && !models.contains(&self.session.model) {
                 models.insert(0, self.session.model.clone());
             }
+            let mut seen = BTreeSet::new();
             for mid in models {
-                if !mid.is_empty() && seen.insert((pid.clone(), mid.clone())) {
-                    entries.push((pid.clone(), mid, pid.clone()));
+                if !mid.is_empty() && seen.insert(mid.clone()) {
+                    entries.push((pid.clone(), mid));
                 }
             }
         }
-        for e in hadal_core::provider::catalog_data::CATALOG {
-            if let Some(p) = registry.get(e.id) {
-                let live = p.models();
-                if !live.is_empty() {
-                    for mid in live {
-                        if seen.insert((e.id.to_string(), mid.clone())) {
-                            entries.push((e.id.to_string(), mid, e.id.to_string()));
-                        }
-                    }
-                    continue;
-                }
-            }
-            for (i, mid) in e.models.iter().enumerate() {
-                if seen.insert((e.id.to_string(), mid.to_string())) {
-                    let _ = i;
-                    entries.push((e.id.to_string(), mid.to_string(), e.id.to_string()));
-                }
-            }
-        }
+        // "openrouter/" (Browse models) scopes to that provider, newest first.
+        let scope = q
+            .strip_suffix('/')
+            .filter(|p| order.iter().any(|id| id.eq_ignore_ascii_case(p)));
         let matches = |pid: &str, mid: &str| {
+            if routing && !ready.contains(pid) {
+                return false;
+            }
+            if let Some(scope) = scope {
+                return pid.eq_ignore_ascii_case(scope);
+            }
             q.is_empty()
                 || pid.to_lowercase().contains(&q)
                 || mid.to_lowercase().contains(&q)
@@ -4010,15 +4239,28 @@ impl App {
             ));
         }
         recent_rows.truncate(5);
-        // Flat search results: exact, prefix, then contains.
+        // Flat search results: exact, prefix, then contains. The sort is stable,
+        // so each provider keeps its newest-first order.
         let mut body_rows = Vec::new();
+        let listed = |pid: &str, mid: &str| {
+            let is = |r: &Row| r.route.as_ref().is_some_and(|(p, m)| p == pid && m == mid);
+            favorite_rows.iter().any(is) || recent_rows.iter().any(is)
+        };
+        let row = |pid: &str, mid: &str| {
+            Row::item(
+                mid.to_string(),
+                display_provider(&self.config, pid),
+                (pid.to_string(), mid.to_string()),
+                pid == self.session.provider && mid == self.session.model,
+            )
+        };
         if !q.is_empty() {
-            let mut flat: Vec<(u8, &(String, String, String))> = entries
+            let mut flat: Vec<(u8, &(String, String))> = entries
                 .iter()
-                .filter(|(pid, mid, _)| matches(pid, mid))
+                .filter(|(pid, mid)| matches(pid, mid))
                 .map(|e| {
                     let mid = e.1.to_lowercase();
-                    let rank = if mid == q {
+                    let rank = if scope.is_some() || mid == q {
                         0
                     } else if mid.starts_with(&q) {
                         1
@@ -4030,64 +4272,23 @@ impl App {
                     (rank, e)
                 })
                 .collect();
-            flat.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.0.to_lowercase().cmp(&b.1.0.to_lowercase()))
-                    .then_with(|| a.1.1.cmp(&b.1.1))
-            });
-            for (_, (pid, mid, _detail)) in flat {
-                let route = (pid.clone(), mid.clone());
-                if favorite_rows
-                    .iter()
-                    .any(|r| r.route.as_ref() == Some(&route))
-                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
-                {
-                    continue;
+            flat.sort_by_key(|(rank, _)| *rank);
+            for (_, (pid, mid)) in flat {
+                if !listed(pid, mid) {
+                    body_rows.push(row(pid, mid));
                 }
-                body_rows.push(Row::item(
-                    mid.clone(),
-                    display_provider(&self.config, pid),
-                    route,
-                    pid == &self.session.provider && mid == &self.session.model,
-                ));
             }
         } else {
-            let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-            for (pid, mid, _) in &entries {
-                let route = (pid.clone(), mid.clone());
-                if favorite_rows
-                    .iter()
-                    .any(|r| r.route.as_ref() == Some(&route))
-                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
-                {
+            let mut heading = "";
+            for (pid, mid) in &entries {
+                if listed(pid, mid) {
                     continue;
                 }
-                groups
-                    .entry(pid.clone())
-                    .or_default()
-                    .push((pid.clone(), mid.clone()));
-            }
-            // Configured providers first, then catalog providers alphabetically.
-            let mut order: Vec<String> = self.config.providers.keys().cloned().collect();
-            order.sort();
-            for pid in groups.keys() {
-                if !order.contains(pid) {
-                    order.push(pid.clone());
+                if heading != pid {
+                    heading = pid;
+                    body_rows.push(Row::heading(display_provider(&self.config, pid)));
                 }
-            }
-            for pid in order {
-                let Some(items) = groups.get(&pid) else {
-                    continue;
-                };
-                body_rows.push(Row::heading(display_provider(&self.config, &pid)));
-                for (_, mid) in items {
-                    body_rows.push(Row::item(
-                        mid.clone(),
-                        display_provider(&self.config, &pid),
-                        (pid.clone(), mid.clone()),
-                        pid == self.session.provider && mid == &self.session.model,
-                    ));
-                }
+                body_rows.push(row(pid, mid));
             }
         }
         let mut out = Vec::new();
@@ -4128,6 +4329,8 @@ impl App {
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let popular = [
+            "chatgpt",
+            "claude-code",
             "openai",
             "anthropic",
             "google",
@@ -4149,7 +4352,12 @@ impl App {
                 continue;
             }
             let (detail, cur) = self.provider_state(id, &ready, &entry);
-            popular_rows.push(Row::item(id, detail, (id.to_string(), String::new()), cur));
+            popular_rows.push(Row::item(
+                display_provider(&self.config, id),
+                detail,
+                (id.to_string(), String::new()),
+                cur,
+            ));
         }
         let mut service_rows = Vec::new();
         // Config-managed and custom endpoints first, merged by ID with the
@@ -4220,12 +4428,51 @@ impl App {
                 }
             }
         }
-        out.push(Row::item(
-            "Add account",
-            "paste a key",
-            ("__add__".into(), String::new()),
-            false,
-        ));
+        let ready = self.agent.providers.ready_ids().contains(&provider);
+        let item = |label: &str, detail: &str, id: &str| {
+            Row::item(label, detail, (id.into(), String::new()), false)
+        };
+        match provider.as_str() {
+            "chatgpt" => {
+                if ready {
+                    out.push(Row::note(
+                        "Signed in · usage counts against your ChatGPT plan",
+                    ));
+                    out.push(item("Sign out", "forget the tokens", "__logout__"));
+                    out.push(item("Browse models", "for this provider", "__models__"));
+                }
+                out.push(item(
+                    "Continue with ChatGPT",
+                    "opens your browser",
+                    "__login__",
+                ));
+                return out;
+            }
+            "claude-code" => {
+                if ready {
+                    out.push(Row::note(
+                        "Runs your installed Claude Code and its own login",
+                    ));
+                    out.push(Row::note("Not logged in? Run: claude auth login"));
+                    out.push(item("Browse models", "for this provider", "__models__"));
+                } else {
+                    out.push(Row::note("Claude Code is not on your PATH"));
+                    out.push(Row::note(
+                        "Install it, run claude auth login, restart Hadal",
+                    ));
+                }
+                return out;
+            }
+            "openrouter" => {
+                out.push(item(
+                    "Sign in with OpenRouter",
+                    "opens your browser",
+                    "__login__",
+                ));
+            }
+            _ => {}
+        }
+        out.push(item("Add account", "paste a key", "__add__"));
         let accounts = crate::creds::accounts(&provider);
         if accounts.is_empty() {
             out.push(Row::note("No saved accounts"));
@@ -4275,6 +4522,11 @@ impl App {
                 );
             }
             return ("✓ connected".into(), id == self.session.provider);
+        }
+        match id {
+            "chatgpt" => return ("sign in".into(), false),
+            "claude-code" => return ("needs Claude Code".into(), false),
+            _ => {}
         }
         if entry.auth_mode == hadal_core::config::AuthMode::None {
             return ("no key needed".into(), false);
@@ -4626,11 +4878,17 @@ impl App {
         // Typed pickers own their own geometry and hit map.
         if matches!(
             self.dialog,
-            Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+            Dialog::Models
+                | Dialog::ConnectProvider
+                | Dialog::Accounts
+                | Dialog::Delegate
+                | Dialog::Mcp
         ) {
             let rows = match self.dialog {
                 Dialog::Models => self.model_rows(),
                 Dialog::ConnectProvider => self.connect_rows(),
+                Dialog::Delegate => self.delegate_rows(),
+                Dialog::Mcp => self.mcp_rows(),
                 _ => self.account_rows(),
             };
             if !rows
@@ -4670,11 +4928,29 @@ impl App {
             };
             let footer: &[&str] = match self.dialog {
                 Dialog::Models => &["ctrl+a connect", "ctrl+f favorite", "enter select"],
-                Dialog::ConnectProvider => &["tab next", "enter choose", "esc back"],
+                Dialog::ConnectProvider | Dialog::Delegate | Dialog::Mcp => {
+                    &["tab next", "enter choose", "esc back"]
+                }
                 _ => &["ctrl+r rename", "ctrl+d remove", "enter activate"],
             };
+            let models_error = (self.dialog == Dialog::Models)
+                .then(|| {
+                    let route = crate::picker::selected_route(&rows, self.dialog_index);
+                    let (provider, _) = route?;
+                    let error = self.models_errors.get(&provider)?;
+                    Some(format!("{provider}: {error} · ctrl+r retry"))
+                })
+                .flatten();
             let (title, placeholder) = match self.dialog {
+                Dialog::Models if self.models_rx.is_some() => {
+                    ("Select model · updating list…", "Search models")
+                }
+                Dialog::Models if self.route_for.is_some() => {
+                    ("Pick the model for subagents", "Search models")
+                }
                 Dialog::Models => ("Select model", "Search models"),
+                Dialog::Delegate => (self.delegate_title(), "Choose"),
+                Dialog::Mcp => (self.mcp_title(), "Choose"),
                 Dialog::ConnectProvider => ("Connect an integration", "Search providers"),
                 _ => ("Connected accounts", "Search accounts"),
             };
@@ -4687,7 +4963,7 @@ impl App {
                 scroll: self.dialog_scroll,
                 detail: &detail,
                 footer,
-                error: None,
+                error: models_error.as_deref(),
             };
             let hits = crate::picker::draw(frame, area, &view);
             *self.picker_hits.borrow_mut() = hits;
@@ -4704,6 +4980,8 @@ impl App {
             Dialog::AccountLabel => "Account label",
             Dialog::ConnectKey => "API key",
             Dialog::Goal => "Session goal",
+            Dialog::RouteText => "Route",
+            Dialog::McpText => "MCP server",
             _ => "",
         };
         crate::picker::frame_panel(frame, rect, title);
@@ -4725,6 +5003,40 @@ impl App {
                         Span::styled("▌", Style::default().fg(palette::TEXT)),
                     ]),
                     Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter save · Esc cancel",
+                        Style::default().fg(palette::MUTED),
+                    )),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            Dialog::RouteText => {
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw(self.route_text_prompt()),
+                        Span::raw(self.dialog_query.clone()),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter save · Esc cancel",
+                        Style::default().fg(palette::MUTED),
+                    )),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            Dialog::McpText => {
+                let (prompt, hint) = self.mcp_text_prompt();
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw(prompt),
+                        Span::raw(self.mcp_text_shown()),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(hint, Style::default().fg(palette::MUTED))),
                     Line::from(Span::styled(
                         "Enter save · Esc cancel",
                         Style::default().fg(palette::MUTED),
@@ -5334,6 +5646,8 @@ impl App {
                     self.push("error", "usage: /update [check]");
                 }
             }
+            "/delegate" => self.open_delegate(),
+            "/mcp" => self.open_mcp(),
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -5555,6 +5869,8 @@ async fn run_loop(
         }
     });
     let mut needs_draw = true;
+    let mut mcp_seen = 0;
+    let mut was_picking = false;
     let mut last_tick = Instant::now();
     // While a reply streams, redraw at most ~30 times a second; keys and mouse
     // still redraw at once.
@@ -5590,6 +5906,23 @@ async fn run_loop(
         if app.dialog == Dialog::Wizard && app.wizard_poll() {
             needs_draw = true;
         }
+        // Opening the model picker refreshes lists older than an hour.
+        let picking = app.dialog == Dialog::Models;
+        if picking && !was_picking {
+            app.refresh_models(app.agent.providers.stale_models(3600));
+            needs_draw = true;
+        }
+        was_picking = picking;
+        if app.models_poll() {
+            needs_draw = true;
+        }
+        if app.login_poll() {
+            needs_draw = true;
+        }
+        if mcp_seen != app.agent.tools.server_changes() {
+            mcp_seen = app.agent.tools.server_changes();
+            needs_draw = true;
+        }
         if app.pending_approval.is_none() {
             if let Some(action) = app.pending_action.take() {
                 if let Some(rest) = action.strip_prefix("__switch:") {
@@ -5602,28 +5935,11 @@ async fn run_loop(
                 needs_draw = true;
             }
         }
-        loop {
-            match app.approval_rx.try_recv() {
-                Ok(item) => {
-                    let sid = item.req.session_id;
-                    if sid == app.session.id {
-                        if app.pending_approval.is_none() {
-                            app.pending_approval = Some(item);
-                        }
-                    } else if let Some(session) = app.tabs.iter().find(|s| s.id == sid).cloned() {
-                        let tab = app
-                            .hidden
-                            .entry(sid)
-                            .or_insert_with(|| TabUi::blank(session));
-                        if tab.pending_approval.is_none() {
-                            tab.pending_approval = Some(item);
-                        }
-                        tab.unread = true;
-                    }
-                    needs_draw = true;
-                }
-                Err(_) => break,
-            }
+        while let Ok(item) = app.approval_rx.try_recv() {
+            app.approval_queue.push_back(item);
+        }
+        if app.offer_approvals() {
+            needs_draw = true;
         }
         // Taken before the events are drained: a turn that has ended by now
         // has sent all of them.
@@ -5887,11 +6203,17 @@ async fn run_loop(
                                 }
                             } else if matches!(
                                 app.dialog,
-                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                Dialog::Models
+                                    | Dialog::ConnectProvider
+                                    | Dialog::Accounts
+                                    | Dialog::Delegate
+                                    | Dialog::Mcp
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, 1);
@@ -5904,11 +6226,17 @@ async fn run_loop(
                                 app.settings_row = app.settings_row.saturating_sub(1);
                             } else if matches!(
                                 app.dialog,
-                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                Dialog::Models
+                                    | Dialog::ConnectProvider
+                                    | Dialog::Accounts
+                                    | Dialog::Delegate
+                                    | Dialog::Mcp
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, -1);
@@ -5924,6 +6252,8 @@ async fn run_loop(
                                 && app.dialog != Dialog::Goal
                                 && app.dialog != Dialog::ModelEditor
                                 && app.dialog != Dialog::AccountLabel
+                                && app.dialog != Dialog::RouteText
+                                && app.dialog != Dialog::McpText
                             {
                                 if app.dialog == Dialog::Wizard {
                                     let hit = app
@@ -5976,7 +6306,14 @@ async fn run_loop(
                                     }
                                     continue;
                                 }
-                                if matches!(app.dialog, Dialog::Models | Dialog::ConnectProvider) {
+                                if matches!(
+                                    app.dialog,
+                                    Dialog::Models
+                                        | Dialog::ConnectProvider
+                                        | Dialog::Accounts
+                                        | Dialog::Delegate
+                                        | Dialog::Mcp
+                                ) {
                                     let hit = app
                                         .picker_hits
                                         .borrow()
@@ -6199,19 +6536,27 @@ async fn run_loop(
                             Dialog::Models
                             | Dialog::ConnectProvider
                             | Dialog::Accounts
+                            | Dialog::Delegate
+                            | Dialog::Mcp
                             | Dialog::Palette => {
                                 let typed = matches!(
                                     app.dialog,
-                                    Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                    Dialog::Models
+                                        | Dialog::ConnectProvider
+                                        | Dialog::Accounts
+                                        | Dialog::Delegate
+                                        | Dialog::Mcp
                                 );
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
                                     Dialog::Accounts => app.account_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
+                                    Dialog::Mcp => app.mcp_rows(),
                                     _ => Vec::new(),
                                 };
                                 match key.code {
-                                    KeyCode::Esc => app.close_dialog(),
+                                    KeyCode::Esc => app.escape_dialog(),
                                     KeyCode::Up => {
                                         if typed {
                                             app.dialog_index =
@@ -6322,6 +6667,12 @@ async fn run_loop(
                                         }
                                     }
                                     KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && app.dialog == Dialog::Models =>
+                                    {
+                                        app.refresh_models(app.agent.providers.stale_models(0));
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R')
                                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
                                         if app.dialog == Dialog::Accounts {
@@ -6409,6 +6760,28 @@ async fn run_loop(
                                     _ => {}
                                 }
                             }
+                            Dialog::RouteText => match key.code {
+                                KeyCode::Esc => app.escape_dialog(),
+                                KeyCode::Enter => app.submit_route_text(),
+                                KeyCode::Backspace => {
+                                    app.dialog_query.pop();
+                                }
+                                KeyCode::Char(ch) if types_text(key.modifiers) => {
+                                    app.dialog_query.push(ch);
+                                }
+                                _ => {}
+                            },
+                            Dialog::McpText => match key.code {
+                                KeyCode::Esc => app.escape_dialog(),
+                                KeyCode::Enter => app.submit_mcp_text(),
+                                KeyCode::Backspace => {
+                                    app.dialog_query.pop();
+                                }
+                                KeyCode::Char(ch) if types_text(key.modifiers) => {
+                                    app.dialog_query.push(ch);
+                                }
+                                _ => {}
+                            },
                             Dialog::AccountLabel => match key.code {
                                 KeyCode::Esc => {
                                     app.dialog = Dialog::Accounts;
@@ -6464,10 +6837,13 @@ async fn run_loop(
                                         match store_auth_key(&target, &key_text) {
                                             Ok(()) => {
                                                 match agent.reload_provider(&target) {
-                                                    Ok(()) => app.push(
-                                                        "cmd",
-                                                        format!("connected {target} · key saved without verification"),
-                                                    ),
+                                                    Ok(()) => {
+                                                        app.refresh_models(vec![target.clone()]);
+                                                        app.push(
+                                                            "cmd",
+                                                            format!("connected {target} · key saved, fetching models"),
+                                                        );
+                                                    }
                                                     Err(e) => app.push(
                                                         "error",
                                                         format!("saved key but provider failed to load: {e}"),
@@ -7271,10 +7647,25 @@ fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
 
 /// Trim, reject credentials/query/fragments, keep the path case and add `/v1`
 /// once when the endpoint has no path.
+/// Whether a key press types its character. Ctrl+Alt is AltGr.
+fn types_text(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL) == modifiers.contains(KeyModifiers::ALT)
+}
+
 fn normalize_base_url(raw: &str) -> std::result::Result<String, String> {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
         return Err("Enter a base URL with a host".into());
+    }
+    // `localhost:11434` is enough: add the scheme that host most likely speaks.
+    if !s.contains("://") {
+        let host = s.split(['/', ':']).next().unwrap_or("");
+        let local = host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_unspecified())
+            || !host.contains('.')
+            || host.ends_with(".local");
+        s = format!("{}://{s}", if local { "http" } else { "https" });
     }
     let lower = s.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -7352,7 +7743,7 @@ fn key_over_remote_http(base_url: &str) -> bool {
 fn fetch_error_copy(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
-        "Timed out after 5s".into()
+        "Timed out".into()
     } else if lower.contains("401") || lower.contains("403") {
         "Access denied · Check key or permissions".into()
     } else if lower.contains("404") || lower.contains("405") {
@@ -7396,6 +7787,11 @@ fn cycle(values: &[&str], current: Option<&str>) -> String {
 }
 
 fn display_provider(cfg: &Config, id: &str) -> String {
+    match id {
+        "chatgpt" => return "ChatGPT plan".to_string(),
+        "claude-code" => return "Claude Code".to_string(),
+        _ => {}
+    }
     cfg.providers
         .get(id)
         .map(|pc| {

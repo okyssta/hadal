@@ -27,14 +27,15 @@ they are never written to logs.
 
 ## Catalog
 
-`hadal init` writes all 51 presets into a new `config.toml`. `GET /api/providers`
+`hadal init` writes all 53 presets into a new `config.toml`. `GET /api/providers`
 returns the same catalog under `presets`, including the wire `kind`, base URL and
 model list. Presets are starting points: edit the table or add a new one.
 
 | Group | Presets |
 |---|---|
 | First-party APIs | `openai`, `anthropic`, `google`, `openai-responses`, `azure-openai` |
-| Subscriptions | `openai-codex` (ChatGPT), `claude-oauth` (Claude Pro/Max) |
+| Account sign-in | `chatgpt`, `claude-code` (see below) |
+| Subscription tokens | `openai-codex`, `claude-oauth` |
 | Aggregators / gateways | `openrouter`, `ai-gateway`, `kilocode`, `gmi`, `arcee`, `nous`, `github`, `huggingface`, `nvidia`, `novita` |
 | Coding plans | `opencode-zen`, `opencode-go`, `commandcode`, `commandcode-anthropic`, `kimi-coding`, `qwen-oauth`, `alibaba`, `alibaba-coding-plan`, `alibaba-coding-plan-cn`, `xiaomi` |
 | Direct model hosts | `deepseek`, `xai`, `mistral`, `groq`, `together`, `fireworks`, `perplexity`, `cerebras`, `sambanova`, `nebius`, `hyperbolic`, `deepinfra`, `stepfun`, `upstage`, `zai`, `kimi`, `minimax`, `qwen`, `tencent-tokenhub`, `nebius-token-factory`, `ollama-cloud` |
@@ -42,6 +43,59 @@ model list. Presets are starting points: edit the table or add a new one.
 
 The exact list is in `crates/hadal-core/src/provider/catalog.rs`; the API response
 is authoritative at runtime.
+
+## Signing in with an account
+
+| Provider | How | What Hadal stores |
+|---|---|---|
+| `chatgpt` | `/connect` → ChatGPT plan → Continue with ChatGPT, or `hadal auth chatgpt` | access and refresh tokens in `~/.hadal/oauth/chatgpt.json` |
+| `openrouter` | `/connect` → openrouter → Sign in with OpenRouter, or `hadal auth openrouter --browser` | an ordinary API key |
+| `claude-code` | install [Claude Code](https://code.claude.com), run `claude auth login` | nothing |
+
+`chatgpt` is OpenAI's
+[ChatGPT plan usage for locally run open-source apps](https://developers.openai.com/siwc/token-sharing-open-source):
+requests go to `api.openai.com/v1/responses` with `store: false`, and count
+against your plan. OpenAI offers paid or hosted apps this only on request.
+
+`claude-code` exists because Anthropic does not let third-party apps offer
+Claude.ai sign-in or reuse its tokens. Hadal runs your unmodified `claude`
+binary in print mode, so Claude Code does the work with its own tools and
+permissions; Hadal's tools are not used. In Ask mode each turn asks once before
+it may edit files, and denying runs Claude Code in plan mode. See Anthropic's
+[legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+before building a product on this.
+
+## Model lists
+
+The model picker asks each connected provider which models it has, adds context
+sizes and release dates from [models.dev](https://models.dev), and shows the
+newest first. Lists are cached in `~/.hadal/models.json`, refreshed in the
+background when the picker opens and the cache is over an hour old, and on
+`ctrl+r`. Nothing is fetched at startup. Custom endpoints keep the models you
+chose. `HADAL_MODELS_DEV_URL=off` disables the models.dev request.
+
+## Subagents and model routes
+
+The agent has a `delegate` tool: a subagent gets one task, a fresh history, the
+same tools and the same approvals, and returns a report. Several in one reply
+run in parallel. Run `/delegate` to name the models they may use: add one by
+picking what it is for, then a model from the list. The same screen edits or
+removes routes, picks the default and turns delegation off. It is saved as:
+
+```toml
+[delegation]
+default_route = "fast"   # empty: subagents use the chat's model
+max_parallel = 4
+max_steps = 16
+
+[delegation.routes.fast]
+provider = "openrouter"
+model = "<model-id>"
+description = "cheap lookups and summaries"
+```
+
+With routes set the agent also gets `switch_model`, which moves the rest of one
+reply to another route. It only ever sees route names and descriptions.
 
 ## Wire kinds
 
@@ -117,6 +171,10 @@ device login, PKCE flow or background refresh: the first request after expiry
 pays the refresh round-trip, and a failed refresh surfaces as an error.
 
 ## Claude subscription (`claude-oauth`)
+
+> Anthropic's terms do not permit third-party apps to use Claude.ai
+> subscription tokens, so this preset risks your account. Use `claude-code`
+> above, or an Anthropic API key.
 
 The preset uses Anthropic's Messages API with a bearer token and the OAuth beta
 header. Create a token with the Claude CLI (`claude setup-token`) and export it:

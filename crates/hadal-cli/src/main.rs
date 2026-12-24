@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod creds;
+mod login;
 mod palette;
 mod picker;
 mod tui;
@@ -115,6 +116,9 @@ enum Commands {
         /// Read the token from this environment variable instead of stdin.
         #[arg(long)]
         token_env: Option<String>,
+        /// Sign in with a browser (OpenRouter; `chatgpt` always does).
+        #[arg(long)]
+        browser: bool,
     },
     /// Write a consistent SQLite snapshot of sessions, memory and settings.
     Backup {
@@ -172,15 +176,29 @@ async fn main() -> Result<()> {
     } else {
         "hadal=info"
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
-        )
-        .init();
-
     let paths = Paths::discover()?;
     paths.ensure()?;
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+    );
+    // The TUI owns the terminal, so its log goes to a file.
+    let log_file = matches!(cli.command, None | Some(Commands::Tui { .. }))
+        .then(|| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(paths.home.join("hadal.log"))
+                .ok()
+        })
+        .flatten();
+    match log_file {
+        Some(file) => logs
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => logs.init(),
+    }
     let mut config = Config::load(&paths)?;
     // `hadal init` writes the file as configured, without the overlay below.
     let saved_config = config.clone();
@@ -209,7 +227,30 @@ async fn main() -> Result<()> {
         Commands::Auth {
             provider,
             token_env,
+            browser,
         } => {
+            if provider == "claude-code" {
+                // Claude Code signs in itself; Hadal never sees the credential.
+                let binary = hadal_core::provider::claude_code::binary()
+                    .with_context(|| hadal_core::provider::claude_code::INSTALL_HINT.to_string())?;
+                let status = std::process::Command::new(binary)
+                    .args(["auth", "login"])
+                    .status()
+                    .context("run claude auth login")?;
+                anyhow::ensure!(status.success(), "claude auth login failed");
+                return Ok(());
+            }
+            if let Some(account) =
+                login::account_for(&provider).filter(|_| browser || provider == "chatgpt")
+            {
+                let pending = hadal_core::oauth::begin(account).await?;
+                println!("Sign in here:\n{}\n", pending.url);
+                login::open_browser(&pending.url);
+                login::complete(pending).await.map_err(anyhow::Error::msg)?;
+                println!("signed in to '{provider}'");
+                return Ok(());
+            }
+            anyhow::ensure!(!browser, "'{provider}' has no browser sign-in");
             let mut token = token_env
                 .as_deref()
                 .and_then(|name| std::env::var(name).ok())
@@ -392,6 +433,9 @@ async fn main() -> Result<()> {
                 tui_approver
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            // MCP servers connect behind the TUI, so a slow one never delays it.
+            let (tools, servers) = (state.agent.tools.clone(), config.mcp.clone());
+            tokio::spawn(async move { hadal_core::mcp::attach_all(&tools, &servers).await });
             let sid = match session {
                 Some(s) => Some(Uuid::parse_str(&s).context("invalid session id")?),
                 None => None,
@@ -434,6 +478,7 @@ async fn main() -> Result<()> {
                 Arc::new(CliApprover)
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            hadal_core::mcp::attach_all(&state.agent.tools, &config.mcp).await;
             run_orchestrate(&state, &config, &selected, &prompt, synthesize).await?;
         }
         Commands::Chat {
@@ -450,6 +495,7 @@ async fn main() -> Result<()> {
                 Arc::new(CliApprover)
             };
             let state = build_state(config.clone(), &paths, approver).await?;
+            hadal_core::mcp::attach_all(&state.agent.tools, &config.mcp).await;
             let agent = state.agent.clone();
             let sid = match session {
                 Some(s) => Uuid::parse_str(&s).context("invalid session id")?,
@@ -502,9 +548,6 @@ async fn build_state(
     let tools = {
         let mut registry = default_registry();
         registry = hadal_core::agui_client::register(registry, &config.agui_agents);
-        for tool in hadal_core::mcp::connect_all(&config.mcp).await {
-            registry = registry.register(tool);
-        }
         if config.tools.screen_enabled {
             registry = hadal_core::tools::screen::register(
                 registry,
@@ -832,6 +875,9 @@ struct CliApprover;
 #[async_trait]
 impl Approver for CliApprover {
     async fn approve(&self, req: ApprovalRequest) -> hadal_core::Result<ApprovalDecision> {
+        // Parallel subagents must not share one answer line.
+        static ONE_PROMPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _turn = ONE_PROMPT.lock().await;
         println!(
             "\n\x1b[33mapprove?\x1b[0m {} {}\n  {} [y/N] ",
             req.name, req.arguments, req.reason

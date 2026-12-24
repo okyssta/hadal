@@ -162,11 +162,17 @@ impl super::Provider for OpenAiProvider {
             .base_url
             .trim_end_matches('/')
             .trim_end_matches("/chat/completions");
+        // OpenRouter pages at 500 unless asked for more.
+        let page = if root.contains("openrouter.ai") {
+            "?limit=1000"
+        } else {
+            ""
+        };
         let mut rb = self
             .client
-            .get(format!("{root}/models"))
+            .get(format!("{root}/models{page}"))
             .header("content-type", "application/json")
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
             .query(&self.query);
         if !self.keyless {
             let key = self.key.as_ref().ok_or_else(|| {
@@ -181,13 +187,13 @@ impl super::Provider for OpenAiProvider {
         for (k, v) in &self.headers {
             rb = rb.header(k, v);
         }
-        // Five-second total deadline, one attempt. A slow local endpoint must
+        // Ten-second total deadline, one attempt. A slow local endpoint must
         // not sit on the draw loop; the wizard offers manual IDs on failure.
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), rb.send())
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), rb.send())
             .await
             .map_err(|_| HadalError::Provider {
                 provider: self.id.clone(),
-                message: "timed out after 5s".into(),
+                message: "timed out after 10s".into(),
             })?
             .map_err(|e| HadalError::Provider {
                 provider: self.id.clone(),
@@ -533,6 +539,7 @@ mod tests {
             max_tokens: None,
             cache_hint: false,
             reasoning_effort: effort,
+            local_agent: None,
         }
     }
 
@@ -615,6 +622,7 @@ mod off_effort_tests {
             max_tokens: None,
             cache_hint: false,
             reasoning_effort: Some(Effort::Off),
+            local_agent: None,
         };
         let request = p.build_request(&req, false).unwrap().build().unwrap();
         let body = request.body().and_then(|b| b.as_bytes()).unwrap();

@@ -55,10 +55,12 @@ skip the startup check.
 
 Inside the TUI:
 
-- `/connect` adds a provider key (stored in `~/.hadal/auth.json`, 0600)
-- `/providers` lists providers, `/models` switches model
+- `/connect` adds a provider key (stored in `~/.hadal/auth.json`, 0600), signs in with ChatGPT or OpenRouter, or uses your Claude Code login
+- `/delegate` picks the models subagents may run on
+- `/providers` opens the provider picker, `/models` switches model
 - `/goal` sets a session goal, `/thinking` toggles reasoning blocks
 - `/backup` writes a SQLite snapshot, `/doctor` checks config, keys and database
+- `/mcp` adds and manages MCP servers
 - `/update` installs the latest release
 - Ctrl+P opens the command palette; click the approval dropdown to switch Smart / Full Access / Always Ask
 
@@ -66,7 +68,7 @@ Inside the TUI:
 
 Hadal ships a **generated catalog of 313 providers and 3,544 models** (from [models.dev](https://models.dev), the same catalog OpenCode uses), covering OpenCode's, CommandCode's, and Pi's provider sets in one registry. Providers activate **on demand** the moment you have credentials, with no config editing.
 
-Credential resolution: environment variable → `~/.hadal/auth.json` → token file → inline config. Wire formats: OpenAI-compatible chat completions, Anthropic Messages, Google Gemini, OpenAI Responses (ChatGPT/Codex subscriptions), plus 51 curated presets (OAuth refresh, local Ollama/vLLM/LM Studio, …). Switch live in the TUI with `/models` and `/providers`, no restart.
+Credential resolution: environment variable → `~/.hadal/auth.json` → token file → inline config. Wire formats: OpenAI-compatible chat completions, Anthropic Messages, Google Gemini, OpenAI Responses (ChatGPT/Codex subscriptions), plus 53 curated presets (OAuth refresh, local Ollama/vLLM/LM Studio, …). Switch live in the TUI with `/models` and `/providers`, no restart.
 
 Without the TUI:
 
@@ -93,6 +95,7 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 - **CLI**: `hadal chat`, `orchestrate`, `auth`, `providers`, `doctor`, `backup`, `update`
 - **Self-update**: checks the latest GitHub release, verifies its SHA-256 checksum, and replaces the binary in place
 - **Tools**: shell, read/write/edit files, patch, search, HTTP fetch, web search, memory, skills (`SKILL.md` compatible), screen control (opt-in)
+- **Subagents**: `delegate` runs independent tasks in parallel, each on the model you route it to ([docs](docs/PROVIDERS.md#subagents-and-model-routes))
 - **MCP host**: stdio + Streamable HTTP servers exposed as `mcp__<server>__<tool>`; Hermes and OpenClaw plugin sidecars
 - **Memory & skills**: SQLite (WAL + FTS5), durable facts, autolearn, skill registry
 - **Approvals & audit**: per-tool approval gates, full tool audit trail in SQLite, session search/fork/regenerate, durable turn ledger

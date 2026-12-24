@@ -68,10 +68,15 @@ impl ResponsesProvider {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
-        if let Some(t) = req.temperature.filter(|_| !is_openai_reasoning(&req.model)) {
+        // ChatGPT plan usage rejects sampling and output-length fields.
+        let plan = self.id == "chatgpt";
+        let temperature = req
+            .temperature
+            .filter(|_| !plan && !is_openai_reasoning(&req.model));
+        if let Some(t) = temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(m) = req.max_tokens {
+        if let Some(m) = req.max_tokens.filter(|_| !plan) {
             body["max_output_tokens"] = json!(m);
         }
         if let Some(effort) = req.reasoning_effort.and_then(|e| e.openai()) {
@@ -194,9 +199,18 @@ impl super::Provider for ResponsesProvider {
                     .collect()
             })
             .unwrap_or_default();
+        // ChatGPT plan usage answers `{"models":[{slug, visibility}]}`.
+        models.extend(
+            value["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["visibility"] == "list")
+                .filter_map(|r| r["slug"].as_str().map(str::to_string)),
+        );
         models.sort();
         models.dedup();
-        models.truncate(200);
+        models.truncate(2000);
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),
@@ -667,9 +681,41 @@ mod tests {
             max_tokens: Some(32),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         // build_request only builds; it must not fail before the HTTP call.
         assert!(p.build_request(&req).is_ok());
         assert!(p.endpoint().ends_with("/responses"));
+    }
+
+    #[test]
+    fn chatgpt_plan_requests_omit_the_fields_it_rejects() {
+        let pc = ProviderConfig {
+            api_key: Some("token".into()),
+            ..Default::default()
+        };
+        let body = |id: &str| {
+            let provider = ResponsesProvider::new(id, &pc, "http://localhost/v1".into()).unwrap();
+            let request = provider
+                .build_request(&ChatRequest {
+                    model: "some-model".into(),
+                    messages: vec![ChatMessage::system("rules"), ChatMessage::user("hi")],
+                    tools: Vec::new(),
+                    temperature: Some(0.5),
+                    max_tokens: Some(64),
+                    cache_hint: false,
+                    reasoning_effort: None,
+                    local_agent: None,
+                })
+                .unwrap()
+                .build()
+                .unwrap();
+            serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap()).unwrap()
+        };
+        let plan = body("chatgpt");
+        assert!(plan.get("temperature").is_none() && plan.get("max_output_tokens").is_none());
+        assert_eq!(plan["store"], false);
+        assert_eq!(plan["instructions"], "rules");
+        assert_eq!(body("openai")["max_output_tokens"], 64);
     }
 }

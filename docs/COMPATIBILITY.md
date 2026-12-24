@@ -15,7 +15,7 @@ Hadal does not reimplement other agents. It speaks their extension contracts. Th
 | **OpenClaw plugins** (`openclaw.plugin.json` + `register(api)`) | **Basic tools + before/after hooks** | Node child loads the manifest, basic `registerTool`, and `before_tool_call`/`after_tool_call`; deep SDK imports, channels and providers are reported as unsupported |
 | **AG-UI agents** (OpenBot) | **Client only** | A remote AG-UI endpoint is a Hadal tool (`agui_agent`); the request carries a signed run assertion (HMAC, 10-minute TTL). Remote tools run outside Hadal's approval and audit ledger. |
 | OpenMausBot | No plugin API | Patterns adopted: resumable events, bot-box isolation |
-| **Providers** | **OpenAI-compatible + Anthropic + Gemini + Responses** | 51 presets, including ChatGPT/Codex and Claude OAuth subscription presets; any compatible endpoint by config; generic OAuth refresh after a 401. No Bedrock/Vertex or device login. |
+| **Providers** | **OpenAI-compatible + Anthropic + Gemini + Responses** | 53 presets, including ChatGPT and Claude Code account sign-ins; any compatible endpoint by config; generic OAuth refresh after a 401. No Bedrock/Vertex or device login. |
 
 ## MCP: the universal bridge (shipped)
 
@@ -138,7 +138,7 @@ server in Hadal; the server role was removed with the gateway.
 
 Wire formats implemented: OpenAI Chat Completions, Anthropic Messages, Google Gemini `streamGenerateContent`, and OpenAI Responses.
 
-Presets: 51 entries, including OpenAI, Anthropic, Google, OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, Fireworks, Perplexity, Cerebras, SambaNova, Nebius, Hyperbolic, GitHub Models, Ollama, LM Studio, vLLM, ChatGPT/Codex and Claude subscription routes. Additional OpenAI-compatible providers are a config entry, not a code change.
+Presets: 53 entries, including OpenAI, Anthropic, Google, OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, Fireworks, Perplexity, Cerebras, SambaNova, Nebius, Hyperbolic, GitHub Models, Ollama, LM Studio, vLLM, ChatGPT/Codex and Claude subscription routes. Additional OpenAI-compatible providers are a config entry, not a code change.
 
 A generic wrapper refreshes an OAuth token after a 401 and retries once. Native adapters still missing: AWS Bedrock (SigV4), Vertex AI (service account), Azure OpenAI deployment routing (works today with a deployment-scoped base URL and `api-version` query), provider device login, and credential pools. OAuth refresh is verified against a mock token endpoint, not live ChatGPT/Claude accounts.
 

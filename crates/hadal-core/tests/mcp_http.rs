@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use hadal_core::config::McpServerConfig;
-use hadal_core::mcp_http::connect_http_all;
+use hadal_core::mcp::connect;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -109,9 +109,7 @@ async fn connects_lists_and_calls_an_http_mcp_server() {
         timeout_secs: 5,
         ..Default::default()
     };
-    let mut servers = BTreeMap::new();
-    servers.insert("http_echo".to_string(), cfg);
-    let tools = connect_http_all(&servers).await;
+    let tools = connect("http_echo", &cfg).await.unwrap();
     assert_eq!(tools.len(), 3);
     let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
     assert!(

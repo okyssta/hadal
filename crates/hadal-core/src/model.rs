@@ -221,6 +221,13 @@ impl Usage {
     }
 }
 
+/// What a provider that runs its own tools (Claude Code) may do with them.
+#[derive(Debug, Clone)]
+pub struct LocalAgent {
+    pub workspace: std::path::PathBuf,
+    pub allow_edits: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -235,6 +242,8 @@ pub struct ChatRequest {
     /// Reasoning effort chosen for this turn. `None` (or Auto) sends nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<Effort>,
+    #[serde(skip)]
+    pub local_agent: Option<LocalAgent>,
 }
 
 #[derive(Debug, Clone, Default)]
