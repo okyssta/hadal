@@ -51,4 +51,4 @@ curl 'http://127.0.0.1:8787/api/memory?q=concise'
   plaintext in the SQLite database. Treat both with the same care as chat
   history.
 - A process that exits immediately after a CLI turn may drop the background
-  extraction task; the gateway is long-lived, so it does not have this problem.
+  extraction task; the TUI is long-lived, so it does not have this problem.

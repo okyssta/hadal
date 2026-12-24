@@ -6,12 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::config::McpServerConfig;
@@ -93,7 +93,10 @@ impl McpHttpClient {
             .await?;
         tracing::info!(
             server = name,
-            version = init.pointer("/serverInfo/version").and_then(|v| v.as_str()).unwrap_or("?"),
+            version = init
+                .pointer("/serverInfo/version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?"),
             "MCP HTTP server connected"
         );
         this.notify("notifications/initialized", json!({})).await?;
@@ -225,19 +228,8 @@ impl McpHttpClient {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let mut resp = self
-            .request_builder(&msg)
-            .await
-            .send()
-            .await
-            .map_err(|e| HadalError::Provider {
-                provider: format!("mcp:{}", self.name),
-                message: e.to_string(),
-            })?;
-        if resp.status().as_u16() == 401 && self.refresh.is_some() {
-            self.refresh_access().await?;
-            resp = self
-                .request_builder(&msg)
+        let mut resp =
+            self.request_builder(&msg)
                 .await
                 .send()
                 .await
@@ -245,6 +237,14 @@ impl McpHttpClient {
                     provider: format!("mcp:{}", self.name),
                     message: e.to_string(),
                 })?;
+        if resp.status().as_u16() == 401 && self.refresh.is_some() {
+            self.refresh_access().await?;
+            resp = self.request_builder(&msg).await.send().await.map_err(|e| {
+                HadalError::Provider {
+                    provider: format!("mcp:{}", self.name),
+                    message: e.to_string(),
+                }
+            })?;
         }
         if let Some(session) = resp
             .headers()
@@ -281,7 +281,9 @@ impl McpHttpClient {
                     }
                 }
             }
-            found.ok_or_else(|| HadalError::Tool(format!("MCP {} returned no response", self.name)))?
+            found.ok_or_else(|| {
+                HadalError::Tool(format!("MCP {} returned no response", self.name))
+            })?
         } else {
             serde_json::from_str::<Value>(&text)?
         };
@@ -296,19 +298,25 @@ impl McpHttpClient {
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let msg = json!({"jsonrpc":"2.0","method":method,"params":params});
-        let resp = self
-            .request_builder(&msg)
-            .await
-            .send()
-            .await
-            .map_err(|e| HadalError::Provider {
-                provider: format!("mcp:{}", self.name),
-                message: e.to_string(),
-            })?;
+        let resp =
+            self.request_builder(&msg)
+                .await
+                .send()
+                .await
+                .map_err(|e| HadalError::Provider {
+                    provider: format!("mcp:{}", self.name),
+                    message: e.to_string(),
+                })?;
         if !resp.status().is_success() && resp.status().as_u16() != 202 {
             return Err(HadalError::Upstream {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default().chars().take(500).collect(),
+                body: resp
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(500)
+                    .collect(),
             });
         }
         Ok(())
@@ -325,7 +333,10 @@ impl McpHttpClient {
         )
         .await
         .map_err(|_| {
-            HadalError::Tool(format!("MCP {} timed out after {:?}", self.name, self.timeout))
+            HadalError::Tool(format!(
+                "MCP {} timed out after {:?}",
+                self.name, self.timeout
+            ))
         })??;
         let is_error = result
             .get("isError")
@@ -369,9 +380,7 @@ impl McpHttpClient {
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<ToolOutput> {
-        let result = self
-            .request("resources/read", json!({"uri": uri}))
-            .await?;
+        let result = self.request("resources/read", json!({"uri": uri})).await?;
         Ok(render_resource(&result))
     }
 
@@ -605,9 +614,7 @@ impl Tool for HttpMcpPromptTool {
 }
 
 /// Connect every enabled HTTP server. Failures are logged and skipped.
-pub async fn connect_http_all(
-    servers: &BTreeMap<String, McpServerConfig>,
-) -> Vec<Arc<dyn Tool>> {
+pub async fn connect_http_all(servers: &BTreeMap<String, McpServerConfig>) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     for (name, cfg) in servers {
         if !cfg.enabled || cfg.url.trim().is_empty() {
@@ -661,7 +668,13 @@ pub async fn connect_http_all(
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

@@ -13,7 +13,7 @@ timeout_secs = 60
 ```
 
 Hadal spawns the child with the configured env, sends newline-delimited
-JSON-RPC, drains stderr to tracing, and kills the child when the gateway stops.
+JSON-RPC, drains stderr to tracing, and kills the child when the TUI exits.
 
 ## Streamable HTTP
 

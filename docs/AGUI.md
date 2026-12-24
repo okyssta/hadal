@@ -28,7 +28,7 @@ The endpoint is off unless a shared secret is set:
 
 ```bash
 export HADAL_AGUI_SECRET=$(openssl rand -hex 24)
-hadal serve
+hadal
 ```
 
 `GET /.well-known/hadal` then reports `"agui": true`.
@@ -52,8 +52,8 @@ web approval prompt. Treat this endpoint as trusted-operator only:
 
 - keep it behind a private network, Tailscale, or an authenticating proxy;
 - rotate `HADAL_AGUI_SECRET`;
-- run the gateway as a low-privilege user with a narrow workspace;
-- do not expose it to the public internet with `trust_loopback` enabled.
+- run the TUI as a low-privilege user with a narrow workspace;
+- keep outbound AG-UI endpoints on hosts you trust; they are not sandboxed.
 
 A production deployment should replace this with an AG-UI interrupt/resume
 adapter that maps approvals to protocol interrupts.

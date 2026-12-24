@@ -20,7 +20,7 @@ modal renders the same values under **Runtime profile**.
 ```
 
 - `rss_bytes` is read from `/proc/self/status` (`VmRSS`) on Linux; it is `0` on
-  platforms without procfs. It measures the whole gateway process, including
+  platforms without procfs. It measures the whole TUI process, including
   SQLite pages and plugin child bookkeeping.
 - Token totals are the persisted per-session sums, not a live provider meter.
 - The route requires the normal device token unless loopback is trusted.
@@ -45,7 +45,7 @@ This is an 800-turn check, not the 24-hour soak in the plan.
 
 ## Post-feature soak (current build)
 
-Two consecutive 800-turn runs against the same gateway after attachments, search,
+Two consecutive 800-turn runs against the same TUI after attachments, search,
 automations, cancellation, web search and OAuth refresh, on a benchhome database
 that already held previous soak data:
 

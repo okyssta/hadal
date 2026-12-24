@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -60,7 +60,7 @@ impl AnthropicProvider {
         let key = self.key.as_ref().ok_or_else(|| {
             HadalError::Config(format!("provider '{}' has no API key set", self.id))
         })?;
-        let (system, messages) = to_anthropic_messages(&req.messages);
+        let (system, messages) = to_anthropic_messages(&req.messages)?;
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens.unwrap_or(8192),
@@ -76,6 +76,19 @@ impl AnthropicProvider {
         }
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
+        }
+        if let Some(effort) = req.reasoning_effort {
+            match effort {
+                crate::model::Effort::Auto => {}
+                crate::model::Effort::Off => {
+                    body["thinking"] = json!({"type": "disabled"});
+                }
+                other => {
+                    if let Some(budget) = other.budget() {
+                        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    }
+                }
+            }
         }
         if !req.tools.is_empty() {
             let mut tools: Vec<Value> = req
@@ -179,11 +192,10 @@ impl super::Provider for AnthropicProvider {
                 body: truncate(&body, 2000),
             });
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| HadalError::Provider {
-                provider: self.id.clone(),
-                message: format!("models response: {e}"),
-            })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| HadalError::Provider {
+            provider: self.id.clone(),
+            message: format!("models response: {e}"),
+        })?;
         let mut models: Vec<String> = value["data"]
             .as_array()
             .map(|rows| {
@@ -256,10 +268,8 @@ impl super::Provider for AnthropicProvider {
                                 .unwrap_or("")
                                 .to_string();
                             if let Some(u) = m.get("usage") {
-                                out.usage.input_tokens = u
-                                    .get("input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
+                                out.usage.input_tokens =
+                                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                                 out.usage.cached_tokens = u
                                     .get("cache_read_input_tokens")
                                     .and_then(Value::as_u64)
@@ -290,9 +300,7 @@ impl super::Provider for AnthropicProvider {
                         if let Some(delta) = v.get("delta") {
                             match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "text_delta" => {
-                                    if let Some(text) =
-                                        delta.get("text").and_then(Value::as_str)
-                                    {
+                                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                         out.content.push_str(text);
                                         let _ = tx
                                             .send(ProviderEvent::TextDelta(text.to_string()))
@@ -305,9 +313,7 @@ impl super::Provider for AnthropicProvider {
                                     {
                                         out.reasoning.push_str(text);
                                         let _ = tx
-                                            .send(ProviderEvent::ReasoningDelta(
-                                                text.to_string(),
-                                            ))
+                                            .send(ProviderEvent::ReasoningDelta(text.to_string()))
                                             .await;
                                     }
                                 }
@@ -382,7 +388,7 @@ struct ToolAccum {
 
 /// Convert canonical history into Anthropic's system + alternating messages.
 /// Consecutive tool results are merged into a single user turn.
-fn to_anthropic_messages(history: &[ChatMessage]) -> (String, Vec<Value>) {
+fn to_anthropic_messages(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
     for m in history {
@@ -408,6 +414,51 @@ fn to_anthropic_messages(history: &[ChatMessage]) -> (String, Vec<Value>) {
                     }
                 }
                 messages.push(json!({"role": "user", "content": [block], "_tool_results": true}));
+            }
+            Role::User if !m.attachments.is_empty() => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({"type": "text", "text": m.content}));
+                }
+                for a in &m.attachments {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": a.mime_type,
+                            "data": crate::attachment::base64_standard(a)?,
+                        },
+                    }));
+                }
+                let merged = if let Some(last) = messages.last_mut() {
+                    if last.get("role").and_then(Value::as_str) == Some("user")
+                        && last.get("_tool_results").and_then(Value::as_bool) != Some(true)
+                    {
+                        match last.get_mut("content") {
+                            Some(Value::Array(arr)) => {
+                                arr.extend(blocks.clone());
+                                true
+                            }
+                            Some(Value::String(text)) => {
+                                let mut arr = Vec::new();
+                                if !text.is_empty() {
+                                    arr.push(json!({"type": "text", "text": text}));
+                                }
+                                arr.extend(blocks.clone());
+                                last["content"] = Value::Array(arr);
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !merged {
+                    messages.push(json!({"role": "user", "content": blocks}));
+                }
             }
             Role::User => {
                 if let Some(last) = messages.last_mut() {
@@ -449,7 +500,7 @@ fn to_anthropic_messages(history: &[ChatMessage]) -> (String, Vec<Value>) {
             obj.remove("_tool_results");
         }
     }
-    (system, messages)
+    Ok((system, messages))
 }
 
 #[cfg(test)]
@@ -470,7 +521,7 @@ mod tests {
             a,
             ChatMessage::tool("t1", "shell", "ok"),
         ];
-        let (sys, msgs) = to_anthropic_messages(&h);
+        let (sys, msgs) = to_anthropic_messages(&h).unwrap();
         assert_eq!(sys, "sys");
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
@@ -484,6 +535,7 @@ mod tests {
             temperature: None,
             max_tokens: Some(16),
             cache_hint: false,
+            reasoning_effort: None,
         }
     }
 
@@ -493,8 +545,8 @@ mod tests {
         pc.api_key = Some("oauth-token".into());
         pc.api_key_header = "authorization".into();
         pc.default_model = "claude-sonnet-4-5".into();
-        let p =
-            AnthropicProvider::new("claude-oauth", &pc, "https://api.anthropic.com".into()).unwrap();
+        let p = AnthropicProvider::new("claude-oauth", &pc, "https://api.anthropic.com".into())
+            .unwrap();
         let built = p.build_request(&request()).unwrap().build().unwrap();
         assert_eq!(
             built.headers().get("authorization").unwrap(),
@@ -513,5 +565,90 @@ mod tests {
         let built = p.build_request(&request()).unwrap().build().unwrap();
         assert_eq!(built.headers().get("x-api-key").unwrap(), "sk-ant");
         assert!(built.headers().get("authorization").is_none());
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+    use crate::config::ProviderConfig;
+    use crate::model::Effort;
+
+    fn request(effort: Effort) -> ChatRequest {
+        ChatRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: Some(32),
+            cache_hint: false,
+            reasoning_effort: Some(effort),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_a_thinking_budget() {
+        let pc = ProviderConfig {
+            api_key: Some("k".into()),
+            base_url: "https://api.anthropic.com".into(),
+            ..Default::default()
+        };
+        let p = AnthropicProvider::new("anthropic", &pc, pc.base_url.clone()).unwrap();
+        let req = p
+            .build_request(&request(Effort::High))
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(json["thinking"]["type"], "enabled");
+        assert_eq!(json["thinking"]["budget_tokens"], 8192);
+    }
+
+    #[test]
+    fn auto_effort_omits_thinking() {
+        let pc = ProviderConfig {
+            api_key: Some("k".into()),
+            base_url: "https://api.anthropic.com".into(),
+            ..Default::default()
+        };
+        let p = AnthropicProvider::new("anthropic", &pc, pc.base_url.clone()).unwrap();
+        let req = p
+            .build_request(&request(Effort::Auto))
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert!(json.get("thinking").is_none());
+    }
+}
+#[cfg(test)]
+mod off_effort_tests {
+    use super::*;
+    use crate::config::ProviderConfig;
+    use crate::model::Effort;
+
+    #[test]
+    fn off_effort_disables_thinking() {
+        let pc = ProviderConfig {
+            api_key: Some("k".into()),
+            base_url: "https://api.anthropic.com".into(),
+            ..Default::default()
+        };
+        let p = AnthropicProvider::new("anthropic", &pc, pc.base_url.clone()).unwrap();
+        let req = ChatRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: Some(32),
+            cache_hint: false,
+            reasoning_effort: Some(Effort::Off),
+        };
+        let request = p.build_request(&req).unwrap().build().unwrap();
+        let body = request.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(json["thinking"]["type"], "disabled");
     }
 }

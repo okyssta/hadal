@@ -1,7 +1,6 @@
-
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -50,7 +49,7 @@ impl GeminiProvider {
             "{}/models/{}:streamGenerateContent?alt=sse",
             self.base_url, model
         );
-        let (system, contents) = to_gemini_contents(&req.messages);
+        let (system, contents) = to_gemini_contents(&req.messages)?;
         let mut body = json!({"contents": contents});
         if !system.is_empty() {
             body["systemInstruction"] = json!({"parts": [{"text": system}]});
@@ -70,6 +69,13 @@ impl GeminiProvider {
         }
         if let Some(m) = req.max_tokens {
             generation["maxOutputTokens"] = json!(m);
+        }
+        if let Some(effort) = req.reasoning_effort {
+            if effort == crate::model::Effort::Off {
+                generation["thinkingConfig"] = json!({"thinkingBudget": 0});
+            } else if let Some(budget) = effort.budget() {
+                generation["thinkingConfig"] = json!({"thinkingBudget": budget});
+            }
         }
         if !generation.as_object().map(|o| o.is_empty()).unwrap_or(true) {
             body["generationConfig"] = generation;
@@ -125,11 +131,10 @@ impl super::Provider for GeminiProvider {
                 body: truncate(&body, 2000),
             });
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| HadalError::Provider {
-                provider: self.id.clone(),
-                message: format!("models response: {e}"),
-            })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| HadalError::Provider {
+            provider: self.id.clone(),
+            message: format!("models response: {e}"),
+        })?;
         let mut models: Vec<String> = value["models"]
             .as_array()
             .map(|rows| {
@@ -254,7 +259,7 @@ impl super::Provider for GeminiProvider {
     }
 }
 
-fn to_gemini_contents(history: &[ChatMessage]) -> (String, Vec<Value>) {
+fn to_gemini_contents(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
     let mut system = String::new();
     let mut contents: Vec<Value> = Vec::new();
     for m in history {
@@ -274,7 +279,19 @@ fn to_gemini_contents(history: &[ChatMessage]) -> (String, Vec<Value>) {
                         }
                     }])
                 } else {
-                    json!([{"text": m.content}])
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !m.content.is_empty() {
+                        parts.push(json!({"text": m.content}));
+                    }
+                    for a in &m.attachments {
+                        parts.push(json!({
+                            "inline_data": {
+                                "mime_type": a.mime_type,
+                                "data": crate::attachment::base64_standard(a)?,
+                            }
+                        }));
+                    }
+                    json!(parts)
                 };
                 push_parts(&mut contents, "user", parts);
             }
@@ -291,7 +308,7 @@ fn to_gemini_contents(history: &[ChatMessage]) -> (String, Vec<Value>) {
             }
         }
     }
-    (system, contents)
+    Ok((system, contents))
 }
 
 fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Value) {
@@ -305,4 +322,44 @@ fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Value) {
         }
     }
     contents.push(json!({"role": role, "parts": parts_arr}));
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+    use crate::config::ProviderConfig;
+    use crate::model::Effort;
+
+    fn request(effort: Effort) -> ChatRequest {
+        ChatRequest {
+            model: "gemini-2.5-flash".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: Some(32),
+            cache_hint: false,
+            reasoning_effort: Some(effort),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_thinking_config() {
+        let pc = ProviderConfig {
+            api_key: Some("k".into()),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            ..Default::default()
+        };
+        let p = GeminiProvider::new("google", &pc, pc.base_url.clone()).unwrap();
+        let req = p
+            .build_request(&request(Effort::Medium))
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            json["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            4096
+        );
+    }
 }

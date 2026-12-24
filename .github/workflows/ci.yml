@@ -20,26 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install desktop build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
-            libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev
-
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "apps/desktop-native -> target"
-          key: desktop
-
       - name: Workspace tests
         run: cargo test --workspace
 
-      - name: Native desktop test
-        run: cargo test --manifest-path apps/desktop-native/Cargo.toml
+      - name: CLI smoke test
+        run: |
+          cargo build --release -p hadal-cli
+          ./scripts/package.sh
+          ./scripts/smoke-release.sh

@@ -1,7 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::error::{HadalError, Result};
 use crate::model::ToolSpec;
@@ -90,7 +90,9 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a UTF-8 text file. Returns numbered lines. Use offset/limit for large files.".into(),
+            description:
+                "Read a UTF-8 text file. Returns numbered lines. Use offset/limit for large files."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -109,11 +111,13 @@ impl Tool for ReadFile {
         let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 5000) as usize;
         let meta = tokio::fs::metadata(&path).await?;
         if meta.len() > 8 * 1024 * 1024 {
-            return Ok(ToolOutput::err("file is larger than 8 MiB; use search_files or a shell command"));
+            return Ok(ToolOutput::err(
+                "file is larger than 8 MiB; use search_files or a shell command",
+            ));
         }
-        let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
-            HadalError::Tool(format!("read {}: {e}", path.display()))
-        })?;
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
         let total = text.lines().count();
         let body: Vec<String> = text
             .lines()
@@ -170,7 +174,6 @@ impl Tool for WriteFile {
     }
 }
 
-
 pub struct EditFile;
 
 #[async_trait]
@@ -202,9 +205,9 @@ impl Tool for EditFile {
         if old.is_empty() {
             return Ok(ToolOutput::err("old_text must not be empty"));
         }
-        let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
-            HadalError::Tool(format!("read {}: {e}", path.display()))
-        })?;
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
         let matches = text.matches(old).count();
         if matches == 0 {
             return Ok(ToolOutput::err(format!(
@@ -236,7 +239,6 @@ impl Tool for EditFile {
         )))
     }
 }
-
 
 pub struct ApplyPatch;
 
@@ -276,18 +278,22 @@ impl Tool for ApplyPatch {
         let path = resolve_path(ctx, args["path"].as_str().unwrap_or_default())?;
         let edits = args["edits"].as_array().cloned().unwrap_or_default();
         if edits.is_empty() || edits.len() > 50 {
-            return Ok(ToolOutput::err("edits must contain between 1 and 50 entries"));
+            return Ok(ToolOutput::err(
+                "edits must contain between 1 and 50 entries",
+            ));
         }
-        let original = tokio::fs::read_to_string(&path).await.map_err(|e| {
-            HadalError::Tool(format!("read {}: {e}", path.display()))
-        })?;
+        let original = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
         let mut updated = original.clone();
         for (index, edit) in edits.iter().enumerate() {
             let old = edit["old_text"].as_str().unwrap_or_default();
             let new = edit["new_text"].as_str().unwrap_or_default();
             let replace_all = edit["replace_all"].as_bool().unwrap_or(false);
             if old.is_empty() {
-                return Ok(ToolOutput::err(format!("edit {index}: old_text must not be empty")));
+                return Ok(ToolOutput::err(format!(
+                    "edit {index}: old_text must not be empty"
+                )));
             }
             let matches = updated.matches(old).count();
             if matches == 0 {
@@ -349,13 +355,7 @@ impl Tool for ListDir {
     }
 }
 
-fn walk(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut Vec<String>,
-    cap: usize,
-) -> Result<()> {
+fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>, cap: usize) -> Result<()> {
     if out.len() > 2000 {
         return Ok(());
     }
@@ -468,6 +468,10 @@ fn search_dir(dir: &Path, query: &str, max: usize, out: &mut Vec<String>) -> Res
         if name.to_lowercase().contains(query) {
             out.push(format!("{}  (name match)", path.display()));
         }
+        // A linked file may sit outside the workspace, so its content is not read.
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         let Ok(meta) = e.metadata() else { continue };
         if meta.len() > 2 * 1024 * 1024 {
             continue;
@@ -493,7 +497,13 @@ mod tests {
     use std::time::Duration;
 
     fn ctx(dir: &Path) -> ToolCtx {
-        ToolCtx::new(dir.to_path_buf(), vec![], 10_000, Duration::from_secs(5), vec![])
+        ToolCtx::new(
+            dir.to_path_buf(),
+            vec![],
+            10_000,
+            Duration::from_secs(5),
+            vec![],
+        )
     }
 
     #[test]
@@ -504,6 +514,28 @@ mod tests {
         assert!(resolve_path(&c, "../etc/passwd").is_err());
         assert!(resolve_path(&c, "/etc/passwd").is_err());
         assert!(resolve_path(&c, "a.txt").is_ok());
+        std::fs::remove_dir_all(tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn search_does_not_read_through_links() {
+        let tmp = std::env::temp_dir().join(format!("hadal-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("ws")).unwrap();
+        std::fs::write(tmp.join("secret.txt"), "topsecret").unwrap();
+        let link = tmp.join("ws").join("link.txt");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(tmp.join("secret.txt"), &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(tmp.join("secret.txt"), &link);
+        if made.is_err() {
+            eprintln!("symlinks unavailable; skipping search link test");
+        } else {
+            let out = SearchFiles
+                .execute(&ctx(&tmp.join("ws")), json!({"query": "topsecret"}))
+                .await
+                .unwrap();
+            assert!(out.content.starts_with("no matches"), "{}", out.content);
+        }
         std::fs::remove_dir_all(tmp).ok();
     }
 
@@ -538,7 +570,6 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
-
     #[tokio::test]
     async fn edit_file_requires_a_unique_match_unless_replace_all() {
         let tmp = std::env::temp_dir().join(format!("hadal-edit-{}", uuid::Uuid::new_v4()));
@@ -548,7 +579,10 @@ mod tests {
         std::fs::write(&path, "alpha\nbeta\nalpha\n").unwrap();
         let c = ctx(&ws);
         let ambiguous = EditFile
-            .execute(&c, json!({"path":"note.txt","old_text":"alpha","new_text":"gamma"}))
+            .execute(
+                &c,
+                json!({"path":"note.txt","old_text":"alpha","new_text":"gamma"}),
+            )
             .await
             .unwrap();
         assert!(ambiguous.is_error);
@@ -561,10 +595,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!edited.is_error, "{}", edited.content);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gamma\nbeta\ngamma\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "gamma\nbeta\ngamma\n"
+        );
         std::fs::remove_dir_all(tmp).ok();
     }
-
 
     #[tokio::test]
     async fn apply_patch_is_atomic_and_sequential() {
@@ -611,7 +647,10 @@ mod tests {
         std::fs::write(ws.join("note.txt"), "hello").unwrap();
         let c = ctx(&ws);
         let out = EditFile
-            .execute(&c, json!({"path":"note.txt","old_text":"absent","new_text":"x"}))
+            .execute(
+                &c,
+                json!({"path":"note.txt","old_text":"absent","new_text":"x"}),
+            )
             .await
             .unwrap();
         assert!(out.is_error);

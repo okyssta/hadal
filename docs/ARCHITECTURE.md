@@ -1,6 +1,6 @@
-# Hadal Architecture
+﻿# Hadal Architecture
 
-This document describes the code that exists today. Planned work is marked **planned** and lives in `PLAN.md`.
+This document describes the code that exists today. Planned work is marked **planned**.
 
 ## Crate boundaries
 
@@ -8,10 +8,10 @@ This document describes the code that exists today. Planned work is marked **pla
 |---|---|---|
 | `hadal-core` | Config, canonical messages, provider trait + wire formats, agent loop, tools, skills, memory trait, MCP client, events, response cache | nothing in the workspace |
 | `hadal-store` | SQLite schema, `ConversationStore` + `MemoryAccess` implementations, device tokens, KV | `hadal-core` |
-| `hadal-gateway` | axum router, auth/pairing extractor, approval broker, event bus, WS handler, static PWA | core, store |
-| `hadal-cli` | `hadal` binary: config wiring, commands, terminal rendering, CLI approver | core, store, gateway |
+| `hadal-cli` | `hadal` binary: config wiring, TUI, approval bridge, event channel | core, store |
 
-The dependency direction is one-way. Core defines traits; store and gateway implement them. Core never imports axum or rusqlite.
+The dependency direction is one-way. Core defines traits; store implements them.
+Core never imports rusqlite.
 
 ## Turn loop (`crates/hadal-core/src/agent.rs`)
 
@@ -75,7 +75,7 @@ Built-ins: `shell`, `read_file`, `write_file`, `list_dir`, `search_files`, `http
 
 Path safety: lexical normalization then canonicalization of the longest existing prefix; the result must start with the workspace or an allowed root. This rejects `..` and symlink escapes.
 
-Shell safety: `sh -c` in the workspace, output cap, timeout, process group, denylist, and a conservative read-only classifier (single command, no metacharacters, known program) so `ls`/`git status` do not trigger approval while `rm` does.
+Shell safety: `sh -c` in the workspace, output cap, timeout, process group, denylist, and a conservative read-only classifier (single command, no metacharacters, known program named without a path, no flag or argument that writes or runs something) so `ls`/`git status` do not trigger approval while `rm`, `find -delete` and `env rm` do. A read-only command also asks when it would dump the environment (`env`, `printenv`) or read outside the workspace and allowed roots. This is a check on the command text, not a sandbox. `tools.shell_enabled` and `tools.http_enabled` remove `shell` and `http_fetch` from the model's tool list.
 
 `ToolCtx` carries workspace, roots, limits, HTTP client and optional memory/skills services. It is cloned per agent, cheap.
 
@@ -109,27 +109,18 @@ Tables:
 
 **Known debt (M1):** compaction deletes and reinserts messages (it now preserves the system prompt and summary). The target model is session → window → immutable events with a compaction fork, so history is never destroyed and a bad summary can be re-derived.
 
-## Gateway (`crates/hadal-gateway/src/`)
+## CLI (`crates/hadal-cli/src/`)
 
-- `lib.rs`: `AppState`, `EventBus` (per-session broadcast), auth extractor, pairing code/token helpers, router, static assets, `.well-known`.
-- `api.rs`: REST handlers.
-- `ws.rs`: WebSocket command loop, per-subscription forwarder task, 30 s ping, origin check.
-- `broker.rs`: approval waiters + early decisions, 300 s timeout → deny.
+`main.rs` loads config and paths, builds the provider registry, store, skills,
+tool registry (+ MCP, Hermes, OpenClaw, AG-UI client), and one `Agent`, then
+starts the Ratatui TUI. Bare `hadal` and `hadal tui` are the same UI. The TUI
+owns the approval queue, session switching, slash commands, and the one
+broadcast channel shared by the visible session. `--version` prints the version;
+`--session`, `--yes`, `--provider` and `--model` tune a launch.
 
-Auth:
-
-- Loopback is trusted only when `trust_loopback` is true and `ConnectInfo` is a loopback address.
-- Otherwise `Authorization: Bearer <token>` or `?token=` for WS. Tokens are 32 random bytes hex; only SHA-256 hashes are stored.
-- Pairing code is normalized (dashes/case ignored), compared directly (constant-time is **planned**), and exchanged for a token.
-- WS `Origin`, when present, must match `Host`.
-
-## Web app (`apps/web/`)
-
-One HTML file with embedded CSS/JS; no build step, no framework. It stores the token in `localStorage`, probes `/api/sessions` so loopback works without pairing, renders streamed text via `textContent`, and renders tool calls as collapsed `<details>` blocks plus approval cards. PWA manifest + service worker make it installable; the service worker never caches `/api/` or `/ws`.
-
-## CLI (`crates/hadal-cli/src/main.rs`)
-
-`init`, `serve`, `chat`, `doctor`, `version`. `serve` wires config → provider registry → store → skills → tool registry (+ MCP) → agent → gateway. `chat` uses the same core with a terminal approver; `--yes` swaps in auto-approval.
+`/backup` writes a `VACUUM INTO` snapshot; `/doctor` prints config, credential,
+database and skill state; `/connect` stores a provider key in
+`HADAL_HOME/auth.json` (0600).
 
 ## Performance choices
 
@@ -146,7 +137,6 @@ One HTML file with embedded CSS/JS; no build step, no framework. It stores the t
 - No durable admission queue; a prompt accepted during a crash is lost (M1).
 - Compaction rewrites rows (M1).
 - No credential pools/OAuth (M7).
-- No channels (M4), AG-UI (M5), native desktop/mobile (M2/M6).
 - `http_fetch` has no SSRF policy yet (M3).
 - Approval code comparison is not constant-time (M3).
-- Shell children inherit the gateway environment (M3).
+- Shell children inherit the TUI environment (M3).

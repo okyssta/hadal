@@ -16,10 +16,72 @@ pub enum ProviderKind {
     Responses,
 }
 
+/// How a provider authenticates. `Stored` resolves the key from the
+/// credential store / environment; `None` sends no Authorization header at
+/// all, which is what local OpenAI-compatible servers expect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Stored,
+    None,
+}
+
+/// One independently resolvable model capability. `None` means unknown: never
+/// infer a capability from a model name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_effort: Option<bool>,
+}
+
+impl ModelCapabilities {
+    pub fn is_empty(&self) -> bool {
+        self.context_window.is_none()
+            && self.max_output_tokens.is_none()
+            && self.supports_tools.is_none()
+            && self.supports_vision.is_none()
+            && self.supports_effort.is_none()
+    }
+}
+
+/// Per-model metadata for one provider. `detected` is what discovery reported
+/// (cached here so it survives a restart); `overrides` is what the user set in
+/// the model editor and always wins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelEntry {
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub detected: ModelCapabilities,
+    #[serde(default)]
+    pub overrides: ModelCapabilities,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub kind: ProviderKind,
+    /// True for providers added inside the TUI wizard (not a pinned preset).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
+    /// Human name shown in pickers. Empty falls back to the provider ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    /// `stored` (default) or `none` (local servers without a key).
+    #[serde(default, skip_serializing_if = "is_stored_auth")]
+    pub auth_mode: AuthMode,
+    /// Per-model capability and override map, keyed by the full model ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_map: BTreeMap<String, ModelEntry>,
     #[serde(default)]
     pub base_url: String,
     /// Name of the environment variable holding the key. Secrets never belong in config.toml.
@@ -69,7 +131,11 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_stored_auth(mode: &AuthMode) -> bool {
+    *mode == AuthMode::Stored
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -141,6 +207,9 @@ pub struct AgentConfig {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// Default reasoning effort for new sessions. Auto sends nothing.
+    #[serde(default)]
+    pub effort: crate::model::Effort,
     /// In-memory exact-match response cache (0 disables).
     #[serde(default = "default_cache_entries")]
     pub cache_entries: usize,
@@ -190,6 +259,7 @@ impl Default for AgentConfig {
             skills_enabled: true,
             temperature: None,
             max_output_tokens: None,
+            effort: crate::model::Effort::Auto,
             cache_entries: default_cache_entries(),
             cache_ttl_secs: default_cache_ttl(),
             autolearn: false,
@@ -348,7 +418,7 @@ pub struct BotConfig {
     pub allowed_tools: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SlackConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -387,7 +457,7 @@ fn default_slack_secret_env() -> String {
     "SLACK_SIGNING_SECRET".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiscordConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -419,7 +489,7 @@ fn default_discord_api() -> String {
     "https://discord.com/api/v10".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WhatsAppConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -466,7 +536,7 @@ fn default_whatsapp_api() -> String {
     "https://graph.facebook.com/v20.0".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ChannelsConfig {
     #[serde(default)]
     pub telegram: TelegramConfig,
@@ -480,7 +550,7 @@ pub struct ChannelsConfig {
     pub whatsapp: WhatsAppConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelegramConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -520,7 +590,7 @@ fn default_telegram_secret_env() -> String {
     "TELEGRAM_WEBHOOK_SECRET".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebhookConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -571,9 +641,78 @@ fn default_agui_timeout() -> u64 {
     120
 }
 
+/// Sparse UI overlay persisted in config.toml under `[ui.overrides]`. Every
+/// field is optional so a missing key inherits the built-in or env value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UiConfig {
+    #[serde(default, skip_serializing_if = "UiOverrides::is_empty")]
+    pub overrides: UiOverrides,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UiOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Last effort the user picked; new sessions inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_tabs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_unread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_to_send: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiline_paste_confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hints: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+}
+
+impl UiOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.theme.is_none()
+            && self.contrast.is_none()
+            && self.animations.is_none()
+            && self.default_provider.is_none()
+            && self.default_model.is_none()
+            && self.effort.is_none()
+            && self.tabs.is_none()
+            && self.restore_tabs.is_none()
+            && self.show_unread.is_none()
+            && self.approval_mode.is_none()
+            && self.shell.is_none()
+            && self.http.is_none()
+            && self.command_timeout_secs.is_none()
+            && self.enter_to_send.is_none()
+            && self.multiline_paste_confirm.is_none()
+            && self.key_hints.is_none()
+            && self.log_level.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_value")]
     pub server: ServerConfig,
     #[serde(default)]
     pub agent: AgentConfig,
@@ -581,16 +720,42 @@ pub struct Config {
     pub tools: ToolsConfig,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// Sparse UI overlay. Unknown keys elsewhere in the file are preserved on
+    /// save by patching only the keys this document owns.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub ui: UiConfig,
     /// MCP servers spawned over stdio. Tool names are namespaced `mcp__<server>__<tool>`.
     #[serde(default)]
     pub mcp: BTreeMap<String, McpServerConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_value")]
     pub channels: ChannelsConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bots: Vec<BotConfig>,
     /// External AG-UI agents exposed through the `agui_agent` tool.
     #[serde(default)]
     pub agui_agents: Vec<AguiAgentConfig>,
+}
+
+fn is_default_value<T: Default + PartialEq>(v: &T) -> bool {
+    v == &T::default()
+}
+
+/// The user's home directory. Windows sessions often have no `HOME`, so
+/// `USERPROFILE` is the fallback; the current directory is the last resort.
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Hadal's state directory: `HADAL_HOME` when set, else `<home>/.hadal`.
+pub fn hadal_home() -> PathBuf {
+    std::env::var_os("HADAL_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".hadal"))
 }
 
 #[derive(Debug, Clone)]
@@ -606,12 +771,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn discover() -> Result<Self> {
-        let home = std::env::var("HADAL_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".hadal")
-            });
-        Ok(Self::from_home(home))
+        Ok(Self::from_home(crate::config::hadal_home()))
     }
 
     pub fn from_home(home: PathBuf) -> Self {
@@ -654,7 +814,7 @@ impl Config {
         if !paths.config_file.exists() {
             let mut cfg = Config::default();
             cfg.providers = crate::provider::catalog::default_providers();
-            cfg.bots = default_bots();
+            cfg.tools.workspace = paths.workspace.to_string_lossy().to_string();
             let text = toml::to_string_pretty(&cfg)
                 .map_err(|e| HadalError::Config(format!("serialize default config: {e}")))?;
             std::fs::write(&paths.config_file, text)?;
@@ -670,10 +830,26 @@ impl Config {
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let text = toml::to_string_pretty(self)
+        let overlay = toml::Value::try_from(self)
             .map_err(|e| HadalError::Config(format!("serialize config: {e}")))?;
-        std::fs::write(&paths.config_file, text)?;
-        Ok(())
+        // Patch only the keys this typed document owns: read the existing
+        // file as a generic TOML value, merge known keys, and leave unknown
+        // keys untouched so a newer Hadal (or a hand edit) is not erased.
+        let mut doc = if paths.config_file.exists() {
+            let text = std::fs::read_to_string(&paths.config_file)?;
+            toml::from_str::<toml::Value>(&text)
+                .map_err(|e| HadalError::Config(format!("{}: {e}", paths.config_file.display())))?
+        } else {
+            toml::Value::Table(Default::default())
+        };
+        merge_toml(&mut doc, &overlay);
+        let text = toml::to_string_pretty(&doc)
+            .map_err(|e| HadalError::Config(format!("serialize config: {e}")))?;
+        // Validate before touching the real file. A malformed document must
+        // never replace a working config.
+        let _: Config = toml::from_str(&text)
+            .map_err(|e| HadalError::Config(format!("validate config: {e}")))?;
+        write_atomic(&paths.config_file, text.as_bytes())
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
@@ -716,13 +892,75 @@ impl Config {
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
+    // `~/.hadal` must follow HADAL_HOME, not the literal home directory.
+    if let Some(rest) = path.strip_prefix("~/.hadal") {
+        let rest = rest.trim_start_matches(['/', '\\']);
+        return if rest.is_empty() {
+            hadal_home()
+        } else {
+            hadal_home().join(rest)
+        };
+    }
     if let Some(rest) = path.strip_prefix("~/") {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(rest)
+        home_dir().join(rest)
     } else if path == "~" {
-        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+        home_dir()
     } else {
         PathBuf::from(path)
+    }
+}
+
+/// Deep-merge `overlay` into `base`: tables merge recursively, everything else
+/// replaces. Keys present only in `base` survive.
+fn merge_toml(base: &mut toml::Value, overlay: &toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base), toml::Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(key) {
+                    Some(existing @ toml::Value::Table(_)) if value.is_table() => {
+                        merge_toml(existing, value);
+                    }
+                    _ => {
+                        base.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
+
+/// Write a same-directory temporary file, flush it, then replace the target.
+/// On Windows `rename` refuses to overwrite, so the target is removed first.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config".into());
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(HadalError::Config(format!(
+                "replace {}: {e}",
+                path.display()
+            )))
+        }
     }
 }
 
@@ -759,12 +997,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_tables_parse_but_fresh_config_omits_them() {
+        let legacy = r#"
+[server]
+host = "0.0.0.0"
+port = 9000
+trust_loopback = false
+
+[channels.telegram]
+enabled = true
+token_env = "TG_TOKEN"
+
+[[bots]]
+id = "b"
+name = "B"
+"#;
+        let cfg: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(cfg.server.port, 9000);
+        assert!(cfg.channels.telegram.enabled);
+        assert_eq!(cfg.bots.len(), 1);
+
+        let fresh = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(
+            !fresh.contains("[server]"),
+            "fresh config still writes [server]"
+        );
+        assert!(
+            !fresh.contains("[channels"),
+            "fresh config still writes channels"
+        );
+        assert!(
+            !fresh.contains("[[bots]]"),
+            "fresh config still writes bots"
+        );
+    }
+
+    #[test]
     fn resolves_prefixed_model() {
         let mut cfg = Config::default();
         cfg.providers.insert(
             "openrouter".into(),
             ProviderConfig {
                 kind: ProviderKind::Openai,
+                custom: false,
+                display_name: String::new(),
+                auth_mode: AuthMode::Stored,
+                model_map: BTreeMap::new(),
                 base_url: "https://openrouter.ai/api/v1".into(),
                 api_key_env: "OPENROUTER_API_KEY".into(),
                 api_key: None,
@@ -787,5 +1065,80 @@ mod tests {
             cfg.resolve_model("openrouter/x/y").unwrap(),
             ("openrouter".into(), "x/y".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn save_preserves_unknown_keys_and_replaces_owned_ones() {
+        let dir = std::env::temp_dir().join(format!("hadal-config-patch-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::from_home(dir.clone());
+        std::fs::write(
+            &paths.config_file,
+            r#"
+[agent]
+default_model = "openai/gpt-4o-mini"
+unknown_agent_key = 7
+
+[providers.desk]
+kind = "openai"
+base_url = "http://127.0.0.1:1234/v1"
+future_field = "keep me"
+
+[future_table]
+answer = 42
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::load(&paths).unwrap();
+        cfg.agent.default_model = "openai/gpt-4o".into();
+        cfg.save(&paths).unwrap();
+
+        let text = std::fs::read_to_string(&paths.config_file).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            doc["agent"]["default_model"].as_str(),
+            Some("openai/gpt-4o")
+        );
+        assert_eq!(doc["agent"]["unknown_agent_key"].as_integer(), Some(7));
+        assert_eq!(
+            doc["providers"]["desk"]["future_field"].as_str(),
+            Some("keep me")
+        );
+        assert_eq!(doc["future_table"]["answer"].as_integer(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("hadal-config-atomic-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        write_atomic(&path, b"x = 1\n").unwrap();
+        write_atomic(&path, b"x = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 2\n");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
     }
 }

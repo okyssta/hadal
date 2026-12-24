@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
@@ -66,7 +66,10 @@ impl HermesHost {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| {
-            HadalError::Tool(format!("spawn Hermes plugin host for {}: {e}", dir.display()))
+            HadalError::Tool(format!(
+                "spawn Hermes plugin host for {}: {e}",
+                dir.display()
+            ))
         })?;
         let stdin = child
             .stdin
@@ -78,11 +81,7 @@ impl HermesHost {
             .ok_or_else(|| HadalError::Tool("Hermes host stdout unavailable".into()))?;
 
         let inner = Arc::new(Inner {
-            plugin: sanitize(
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("plugin"),
-            ),
+            plugin: sanitize(dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin")),
             stdin: tokio::sync::Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -509,9 +508,7 @@ pub async fn connect_all(dir: &Path) -> Vec<Arc<dyn Tool>> {
 }
 
 /// Load tools and the hook adapters registered by the same plugins.
-pub async fn connect_all_with_hooks(
-    dir: &Path,
-) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn ToolHook>>) {
+pub async fn connect_all_with_hooks(dir: &Path) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn ToolHook>>) {
     let empty = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return empty;
@@ -547,11 +544,7 @@ pub async fn connect_all_with_hooks(
                         .strip_prefix(&prefix)
                         .unwrap_or(&spec.name)
                         .to_string();
-                    out.push(Arc::new(HermesTool::new(
-                        host.clone(),
-                        spec,
-                        remote,
-                    )));
+                    out.push(Arc::new(HermesTool::new(host.clone(), spec, remote)));
                 }
                 if host.has_hook("pre_tool_call") || host.has_hook("post_tool_call") {
                     hooks_out.push(Arc::new(HermesHooks { host: host.clone() }));
@@ -573,7 +566,13 @@ pub async fn connect_all_with_hooks(
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

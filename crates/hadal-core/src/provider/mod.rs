@@ -41,13 +41,32 @@ pub trait Provider: Send + Sync {
 
 pub struct ProviderRegistry {
     providers: std::sync::RwLock<BTreeMap<String, Arc<dyn Provider>>>,
+    /// The effective config this registry was built from. Kept so per-model
+    /// metadata and custom endpoints survive a provider reload and so the TUI
+    /// can resolve budgets without a second config read.
+    config: std::sync::RwLock<Config>,
 }
 
 impl ProviderRegistry {
-    pub fn from_providers(providers: std::collections::BTreeMap<String, Arc<dyn Provider>>) -> Self {
+    pub fn from_providers(
+        providers: std::collections::BTreeMap<String, Arc<dyn Provider>>,
+    ) -> Self {
         Self {
             providers: std::sync::RwLock::new(providers),
+            config: std::sync::RwLock::new(Config::default()),
         }
+    }
+
+    /// Replace the stored config (after the wizard saves a custom endpoint).
+    pub fn set_config(&self, cfg: Config) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Insert or replace one provider (e.g. after `hadal auth` writes a new
@@ -68,23 +87,39 @@ impl ProviderRegistry {
 
     pub fn from_config(cfg: &Config) -> Result<Self> {
         let mut providers = BTreeMap::new();
+        // Read the private credential store once per registry load. Probing it
+        // per provider cost hundreds of file reads on a cold start.
+        let auth = crate::provider::load_auth_keys();
         for (id, pc) in &cfg.providers {
             if !pc.enabled {
                 continue;
             }
-            let p = build_provider(id, pc)?;
+            let mut pc = pc.clone();
+            if pc.api_key.is_none() {
+                if let Some(key) = resolved_key(id, &pc, &auth) {
+                    pc.api_key = Some(key);
+                }
+            }
+            let p = build_provider(id, &pc)?;
             providers.insert(id.clone(), p);
         }
         // Catalog providers (models.dev / OpenCode + CommandCode + Pi sets)
         // are added on demand: any catalog entry the user has credentials
-        // for becomes usable without editing config.toml.
+        // for becomes usable without editing config.toml. Check credentials
+        // before allocating its model list.
         for entry in catalog_data::CATALOG {
             if providers.contains_key(entry.id) {
                 continue;
             }
-            let pc = catalog::catalog_provider_config(entry);
-            if crate::provider::api_key_for(entry.id, &pc).is_none() && !catalog::is_local(entry.id) {
+            let local = catalog::is_local(entry.id);
+            if !local && !env_ready(entry.key_env) && !auth.contains_key(entry.id) {
                 continue;
+            }
+            let mut pc = catalog::catalog_provider_config(entry);
+            if pc.api_key.is_none() {
+                if let Some(key) = resolved_key(entry.id, &pc, &auth) {
+                    pc.api_key = Some(key);
+                }
             }
             if let Ok(p) = build_provider(entry.id, &pc) {
                 providers.insert(entry.id.to_string(), p);
@@ -97,6 +132,7 @@ impl ProviderRegistry {
         }
         Ok(Self {
             providers: std::sync::RwLock::new(providers),
+            config: std::sync::RwLock::new(cfg.clone()),
         })
     }
 
@@ -121,26 +157,101 @@ impl ProviderRegistry {
         let mut out = Vec::new();
         let guard = self.providers.read().unwrap_or_else(|e| e.into_inner());
         for (id, p) in guard.iter() {
-            let cat = catalog::catalog_entry(id);
-            for (i, m) in p.models().iter().enumerate() {
-                let cw = cat
-                    .and_then(|e| e.context_windows.get(i).copied())
-                    .filter(|c| *c > 0);
+            for m in p.models() {
+                let meta = self.model_meta(id, &m);
                 out.push(ModelInfo {
-                    id: m.clone(),
+                    id: m,
                     provider: id.clone(),
-                    context_window: cw,
-                    supports_tools: true,
-                    supports_vision: false,
+                    context_window: meta.context_window,
+                    supports_tools: meta.supports_tools.unwrap_or(true),
+                    supports_vision: meta.supports_vision.unwrap_or(false),
                 });
             }
         }
         out
     }
 
+    /// Resolve one model's capabilities: the user's override wins, then cached
+    /// detected metadata, then the catalog's context window. Unknown stays
+    /// `None`; callers decide the labelled default.
+    pub fn model_meta(&self, provider: &str, model: &str) -> ResolvedModel {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let entry = cfg
+            .providers
+            .get(provider)
+            .and_then(|pc| pc.model_map.get(model));
+        let (detected, overrides) = match entry {
+            Some(e) => (e.detected.clone(), e.overrides.clone()),
+            None => (Default::default(), Default::default()),
+        };
+        let catalog_window = catalog::catalog_entry(provider)
+            .and_then(|e| {
+                e.models
+                    .iter()
+                    .position(|m| *m == model)
+                    .and_then(|i| e.context_windows.get(i).copied())
+            })
+            .filter(|w| *w > 0);
+        let pick = |o: Option<u64>, d: Option<u64>, fallback: Option<u64>| o.or(d).or(fallback);
+        ResolvedModel {
+            context_window: pick(
+                overrides.context_window,
+                detected.context_window,
+                catalog_window,
+            ),
+            max_output_tokens: pick_u32(overrides.max_output_tokens, detected.max_output_tokens),
+            supports_tools: overrides.supports_tools.or(detected.supports_tools),
+            supports_vision: overrides.supports_vision.or(detected.supports_vision),
+            supports_effort: overrides.supports_effort.or(detected.supports_effort),
+            detected,
+            overrides,
+        }
+    }
+
     pub fn default_for(&self, provider: &str) -> Option<Arc<dyn Provider>> {
         self.get(provider)
     }
+
+    /// Build one provider from `cfg` (custom entries included) and install it.
+    pub fn install_from_config(&self, cfg: &Config, id: &str) -> Result<()> {
+        let pc = cfg
+            .providers
+            .get(id)
+            .cloned()
+            .or_else(|| catalog::catalog_provider_config_for(id))
+            .ok_or_else(|| HadalError::Config(format!("unknown provider '{id}'")))?;
+        let auth = load_auth_keys();
+        let mut pc = pc;
+        if pc.api_key.is_none() {
+            if let Some(key) = resolved_key(id, &pc, &auth) {
+                pc.api_key = Some(key);
+            }
+        }
+        let p = build_provider(id, &pc)?;
+        self.upsert(id, p);
+        self.set_config(cfg.clone());
+        Ok(())
+    }
+}
+
+/// One model's resolved capabilities. `detected` and `overrides` are kept for
+/// the shared model editor ("512k · Set by you" with "Detected 128k").
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedModel {
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_effort: Option<bool>,
+    pub detected: crate::config::ModelCapabilities,
+    pub overrides: crate::config::ModelCapabilities,
+}
+
+fn pick_u32(override_v: Option<u64>, detected: Option<u64>) -> Option<u32> {
+    override_v
+        .or(detected)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .filter(|v| *v > 0)
 }
 
 pub fn build_provider(id: &str, pc: &ProviderConfig) -> Result<Arc<dyn Provider>> {
@@ -158,11 +269,7 @@ pub fn build_provider(id: &str, pc: &ProviderConfig) -> Result<Arc<dyn Provider>
     )?))
 }
 
-pub(crate) fn build_inner(
-    id: &str,
-    pc: &ProviderConfig,
-    base: &str,
-) -> Result<Arc<dyn Provider>> {
+pub(crate) fn build_inner(id: &str, pc: &ProviderConfig, base: &str) -> Result<Arc<dyn Provider>> {
     let base = base.to_string();
     match pc.kind {
         ProviderKind::Openai => Ok(Arc::new(openai::OpenAiProvider::new(id, pc, base)?)),
@@ -172,25 +279,59 @@ pub(crate) fn build_inner(
     }
 }
 
-/// OpenCode/Pi-style credential store: ~/.hadal/auth.json maps provider id
-/// to {"key": "..."} (or a bare string). Written by `hadal auth <provider>`.
+/// Load the whole credential store once: provider id -> key. The file is
+/// `<HADAL_HOME>/auth.json`; both `{"key": "..."}` entries and bare strings
+/// are accepted, matching the old format.
+pub(crate) fn load_auth_keys() -> BTreeMap<String, String> {
+    let path = crate::config::hadal_home().join("auth.json");
+    let Some(text) = std::fs::read_to_string(path).ok() else {
+        return BTreeMap::new();
+    };
+    let Some(value) = serde_json::from_str::<serde_json::Value>(&text).ok() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    if let Some(obj) = value.as_object() {
+        for (id, entry) in obj {
+            let key = entry
+                .get("accounts")
+                .and_then(|a| a.as_array())
+                .and_then(|accounts| {
+                    let active = entry.get("active").and_then(|v| v.as_str());
+                    accounts.iter().find(|a| {
+                        active
+                            .map(|id| a.get("id").and_then(|v| v.as_str()) == Some(id))
+                            .unwrap_or(false)
+                    })
+                })
+                .and_then(|a| a.get("key"))
+                .and_then(|k| k.as_str())
+                .or_else(|| entry.get("key").and_then(|k| k.as_str()))
+                .or_else(|| entry.as_str())
+                .map(str::trim)
+                .filter(|k| !k.is_empty());
+            if let Some(key) = key {
+                out.insert(id.clone(), key.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn env_ready(name: &str) -> bool {
+    !name.is_empty()
+        && std::env::var(name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+}
+
+/// Credential precedence: environment/config first, then the saved store.
+fn resolved_key(id: &str, pc: &ProviderConfig, auth: &BTreeMap<String, String>) -> Option<String> {
+    api_key(pc).or_else(|| auth.get(id).cloned())
+}
+
 pub(crate) fn auth_json_key(provider_id: &str) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home).join(".hadal/auth.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let entry = v.get(provider_id)?;
-    if let Some(k) = entry.get("key").and_then(|k| k.as_str()) {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_string());
-        }
-    }
-    if let Some(k) = entry.as_str() {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_string());
-        }
-    }
-    None
+    load_auth_keys().remove(provider_id)
 }
 
 pub(crate) fn api_key_for(provider_id: &str, pc: &ProviderConfig) -> Option<String> {
@@ -215,9 +356,7 @@ pub(crate) fn api_key(pc: &ProviderConfig) -> Option<String> {
     }
     if !pc.api_key_file.trim().is_empty() {
         let expanded = if let Some(rest) = pc.api_key_file.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(rest))
-                .unwrap_or_else(|_| std::path::PathBuf::from(&pc.api_key_file))
+            crate::config::home_dir().join(rest)
         } else {
             std::path::PathBuf::from(&pc.api_key_file)
         };
@@ -320,6 +459,51 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual timing probe"]
+    fn registry_load_cost() {
+        let dir =
+            std::env::temp_dir().join(format!("hadal-registry-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_home = std::env::var_os("HADAL_HOME");
+        // SAFETY: this test runs with --test-threads=1 and restores the value.
+        unsafe {
+            std::env::set_var("HADAL_HOME", &dir);
+        }
+        let cfg = Config::default();
+        let iterations = 20;
+
+        // Warm up both paths.
+        let _ = ProviderRegistry::from_config(&cfg);
+        for entry in catalog_data::CATALOG {
+            let pc = catalog::catalog_provider_config(entry);
+            let _ = crate::provider::api_key_for(entry.id, &pc);
+        }
+
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            for entry in catalog_data::CATALOG {
+                let pc = catalog::catalog_provider_config(entry);
+                let _ = crate::provider::api_key_for(entry.id, &pc);
+            }
+        }
+        let old = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = ProviderRegistry::from_config(&cfg);
+        }
+        let new = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("HADAL_HOME", v) },
+            None => unsafe { std::env::remove_var("HADAL_HOME") },
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        println!("registry load: old {old:.2} ms, new {new:.2} ms over {iterations} runs");
+        assert!(new < old, "registry load did not get faster");
+    }
+
+    #[test]
     fn reads_key_from_a_file() {
         let path = std::env::temp_dir().join(format!("hadal-key-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, "file-secret\n").unwrap();
@@ -355,12 +539,18 @@ mod tests {
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("2"),
         );
-        assert_eq!(retry_delay(&headers, Duration::from_millis(400)), Duration::from_secs(2));
+        assert_eq!(
+            retry_delay(&headers, Duration::from_millis(400)),
+            Duration::from_secs(2)
+        );
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("999"),
         );
-        assert_eq!(retry_delay(&headers, Duration::from_millis(400)), Duration::from_secs(30));
+        assert_eq!(
+            retry_delay(&headers, Duration::from_millis(400)),
+            Duration::from_secs(30)
+        );
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("not-a-number"),
@@ -369,5 +559,61 @@ mod tests {
             retry_delay(&headers, Duration::from_millis(400)),
             Duration::from_millis(400)
         );
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use crate::config::{ModelCapabilities, ModelEntry};
+
+    #[test]
+    fn overrides_win_over_detected_and_catalog() {
+        let mut cfg = Config::default();
+        let mut pc = ProviderConfig {
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            ..Default::default()
+        };
+        pc.model_map.insert(
+            "lab/code.1".into(),
+            ModelEntry {
+                manual: true,
+                detected: ModelCapabilities {
+                    context_window: Some(128_000),
+                    supports_tools: Some(true),
+                    ..Default::default()
+                },
+                overrides: ModelCapabilities {
+                    context_window: Some(512_000),
+                    supports_effort: Some(true),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.insert("desk".into(), pc.clone());
+        let reg = ProviderRegistry::from_config(&cfg).unwrap();
+        let meta = reg.model_meta("desk", "lab/code.1");
+        assert_eq!(meta.context_window, Some(512_000));
+        assert_eq!(meta.detected.context_window, Some(128_000));
+        assert_eq!(meta.supports_tools, Some(true));
+        assert_eq!(meta.supports_effort, Some(true));
+        assert_eq!(meta.supports_vision, None);
+    }
+
+    #[test]
+    fn unknown_stays_unknown() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "desk".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                ..Default::default()
+            },
+        );
+        let reg = ProviderRegistry::from_config(&cfg).unwrap();
+        let meta = reg.model_meta("desk", "mystery-model");
+        assert_eq!(meta.context_window, None);
+        assert_eq!(meta.supports_effort, None);
+        assert_eq!(meta.supports_tools, None);
     }
 }

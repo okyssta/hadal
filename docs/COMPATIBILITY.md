@@ -64,10 +64,10 @@ Install a plugin by copying or symlinking it into `~/.hadal/plugins/hermes/` (on
 ```bash
 mkdir -p ~/.hadal/plugins/hermes
 ln -s /path/to/my-plugin ~/.hadal/plugins/hermes/my-plugin
-hadal serve
+hadal
 ```
 
-The model then sees `hermes__my_plugin__my_tool`. `/api/tools` reports the source as `hermes`; the web Tools panel groups it separately from core and MCP tools. A broken plugin is logged and skipped; it cannot keep the gateway offline.
+The model then sees `hermes__my_plugin__my_tool`. `/api/tools` reports the source as `hermes`; the web Tools panel groups it separately from core and MCP tools. A broken plugin is logged and skipped; it cannot keep the TUI offline.
 
 What the host does today:
 
@@ -90,9 +90,9 @@ What the host does today:
 | `register_platform(...)` | Ignored; channels M4 |
 | `llm(...)`, `spawn_task(...)` | Not exposed |
 
-Security: the plugin is native Python and runs with the gateway user's permissions. This is **not** a sandbox. Only install plugins you trust; the sandboxed host is M4 work. The tool host is a separate process, so a crash kills only that plugin, and tool output is capped by the agent's normal tool result handling.
+Security: the plugin is native Python and runs with the TUI user's permissions. This is **not** a sandbox. Only install plugins you trust; the sandboxed host is M4 work. The tool host is a separate process, so a crash kills only that plugin, and tool output is capped by the agent's normal tool result handling.
 
-Evidence: `crates/hadal-core/tests/hermes.rs` loads a fixture plugin, calls `echo` and `add`, blocks/rewrites calls through `pre_tool_call`, appends ` [transformed]` through `transform_tool_result`, and records `on_session_start`/`on_session_end` in a fixture log; a gateway test creates and deletes a session and asserts both lifecycle hooks fire exactly once. A live browser session asked the mock model to call `hermes__hermes_echo__echo` and got `echo: sidecar works`. A separate live turn attempted `write_file blocked.txt`; the plugin's `pre_tool_call` blocked it before approval, the tool card showed `ERROR`, and the file was not created. The real bundled `google_meet` plugin loads and reports its five tools as unavailable because its Playwright dependency is absent. The real bundled `disk-cleanup` 2.0.0 plugin also loads with three hooks (`pre_tool_call`, `post_tool_call`, `on_session_end`), zero tools; its cleanup hook now runs when a session is deleted, not at the end of every turn. Both are the same `check_fn`/hook behavior Hermes uses, not a silent success.
+Evidence: `crates/hadal-core/tests/hermes.rs` loads a fixture plugin, calls `echo` and `add`, blocks/rewrites calls through `pre_tool_call`, appends ` [transformed]` through `transform_tool_result`, and records `on_session_start`/`on_session_end` in a fixture log; a TUI/session test creates and deletes a session and asserts both lifecycle hooks fire exactly once. A live browser session asked the mock model to call `hermes__hermes_echo__echo` and got `echo: sidecar works`. A separate live turn attempted `write_file blocked.txt`; the plugin's `pre_tool_call` blocked it before approval, the tool card showed `ERROR`, and the file was not created. The real bundled `google_meet` plugin loads and reports its five tools as unavailable because its Playwright dependency is absent. The real bundled `disk-cleanup` 2.0.0 plugin also loads with three hooks (`pre_tool_call`, `post_tool_call`, `on_session_end`), zero tools; its cleanup hook now runs when a session is deleted, not at the end of every turn. Both are the same `check_fn`/hook behavior Hermes uses, not a silent success.
 
 ```json
 {"type":"ready","plugin":"my_plugin","tools":[{"name":"echo","description":"...","parameters":{...}}],"hooks":["on_session_end"]}
@@ -109,7 +109,7 @@ An OpenClaw plugin is a directory with `openclaw.plugin.json` and `index.ts`/`in
 ```bash
 mkdir -p ~/.hadal/plugins/openclaw
 ln -s /path/to/my-plugin ~/.hadal/plugins/openclaw/my-plugin
-hadal serve
+hadal
 ```
 
 Tools appear as `openclaw__my_plugin__my_tool`; `/api/tools` reports the source as `openclaw`. The host:
@@ -118,12 +118,12 @@ Tools appear as `openclaw__my_plugin__my_tool`; `/api/tools` reports the source 
 2. Registers a small `openclaw/plugin-sdk/plugin-entry` shim (`definePluginEntry`, `emptyPluginConfigSchema`) and resolves a source plugin's `./x.js` imports to `./x.ts`.
 3. Calls `register(api)` and captures `api.registerTool` (direct tool, factory, or `contextVersion: 2` descriptor), `registerHook` names, and warnings.
 4. Calls `tool.execute(toolCallId, args)` and normalizes text/content-array results.
-5. Reports unsupported `registerChannel`, `registerProvider`, `registerService`, gateway methods, HTTP routes and deep SDK imports as warnings instead of pretending they work.
+5. Reports unsupported `registerChannel`, `registerProvider`, `registerService`, HTTP routes and deep SDK imports as warnings instead of pretending they work.
 6. Runs `before_tool_call` for every tool: `block`, `blockReason` and `params` rewrites are honored; a hook error or `requireApproval` is treated as a block because the hook chain has no approval broker yet. `after_tool_call` observes the result.
 
 Handshake has a 20 s timeout; calls have 60 s. The host script is written to `<hadal-home>/runtime/openclaw_plugin_host.mjs` (0600).
 
-Limits, stated plainly: deep `openclaw/plugin-sdk/*` runtime imports, TypeBox (unless the plugin's own dependencies resolve), channels, providers, gateway RPC, node commands and UI surfaces are not available. A plugin that only needs the basic tool registration contract loads; a complex one reports why it did not.
+Limits, stated plainly: deep `openclaw/plugin-sdk/*` runtime imports, TypeBox (unless the plugin's own dependencies resolve), channels, providers, RPC, node commands and UI surfaces are not available. A plugin that only needs the basic tool registration contract loads; a complex one reports why it did not.
 
 Evidence: `crates/hadal-core/tests/openclaw.rs` loads a fixture using `definePluginEntry`, calls `echo` and `add`, and blocks/rewrites through `before_tool_call`; a live browser session asked the mock model to call `openclaw__oc_echo__echo`, and the answer was `oc: openclaw works`.
 
@@ -149,5 +149,5 @@ A generic wrapper refreshes an OAuth token after a 401 and retries once. Native 
 - If your integration is tools: ship an MCP server. It works now.
 - If your integration is instructions: ship a `SKILL.md`. It works now.
 - If you have a Hermes plugin: put it in `~/.hadal/plugins/hermes/`; its tools load today, and `pre_tool_call`/`post_tool_call` plus `on_session_start`/`on_session_end` are active.
-- If you have an OpenClaw plugin: basic `registerTool` plus `before_tool_call`/`after_tool_call` work. Channels, providers, gateway RPC and deep SDK imports do not.
+- If you have an OpenClaw plugin: basic `registerTool` plus `before_tool_call`/`after_tool_call` work. Channels, providers, RPC and deep SDK imports do not.
 - If you have an AG-UI agent: both roles are available now; review the auto-approval and audit limits above.

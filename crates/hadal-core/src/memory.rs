@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::error::Result;
 use crate::model::ToolSpec;
@@ -34,7 +34,8 @@ impl Tool for MemorySearchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory_search".into(),
-            description: "Search long-term memory (facts, preferences, lessons) for this workspace.".into(),
+            description:
+                "Search long-term memory (facts, preferences, lessons) for this workspace.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

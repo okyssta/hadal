@@ -11,6 +11,84 @@ pub enum Role {
     Tool,
 }
 
+/// Reasoning effort the user picked for a session. `Auto` keeps today's
+/// behaviour and sends no effort field at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// Send no effort field at all (provider default).
+    #[default]
+    Auto,
+    /// Explicitly disable thinking for models that support a disable field.
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl Effort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Auto => "Auto",
+            Effort::Off => "Off",
+            Effort::Low => "Low",
+            Effort::Medium => "Medium",
+            Effort::High => "High",
+            Effort::Max => "Max",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Effort::Auto => "auto",
+            Effort::Off => "off",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Max => "max",
+        }
+    }
+
+    /// Parse a command /settings argument. Empty means Auto.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Effort::Auto),
+            "off" | "none" | "no" | "0" => Some(Effort::Off),
+            "low" | "l" => Some(Effort::Low),
+            "medium" | "med" | "m" => Some(Effort::Medium),
+            "high" | "h" => Some(Effort::High),
+            "max" | "x" | "xhigh" => Some(Effort::Max),
+            _ => None,
+        }
+    }
+
+    /// OpenAI-compatible Chat Completions `reasoning_effort`. Auto omits it.
+    /// Off asks the provider to disable thinking where it understands `none`.
+    /// Max maps to `high`, the strongest documented value.
+    pub fn openai(self) -> Option<&'static str> {
+        match self {
+            Effort::Auto => None,
+            Effort::Off => Some("none"),
+            Effort::Low => Some("low"),
+            Effort::Medium => Some("medium"),
+            Effort::High | Effort::Max => Some("high"),
+        }
+    }
+
+    /// Token budget for Anthropic thinking and Gemini thinkingConfig.
+    pub fn budget(self) -> Option<u32> {
+        match self {
+            Effort::Auto => None,
+            Effort::Off => Some(0),
+            Effort::Low => Some(1024),
+            Effort::Medium => Some(4096),
+            Effort::High => Some(8192),
+            Effort::Max => Some(16384),
+        }
+    }
+}
+
 impl Role {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -23,6 +101,18 @@ impl Role {
 }
 
 /// Canonical, provider-neutral message. Providers translate this into their wire format.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Attachment {
+    /// Absolute path under HADAL_HOME/attachments.
+    pub path: String,
+    /// Original filename shown in the transcript.
+    pub filename: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -34,6 +124,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Image metadata and on-disk paths. Bytes never live in the message text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -47,7 +140,11 @@ impl ChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content)
     }
-    pub fn tool(call_id: impl Into<String>, name: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn tool(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
         let mut m = Self::new(Role::Tool, content);
         m.tool_call_id = Some(call_id.into());
         m.name = Some(name.into());
@@ -61,6 +158,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            attachments: Vec::new(),
             created_at: Utc::now(),
         }
     }
@@ -118,6 +216,9 @@ pub struct ChatRequest {
     /// Opaque provider hint, e.g. Anthropic prompt-cache breakpoints.
     #[serde(default)]
     pub cache_hint: bool,
+    /// Reasoning effort chosen for this turn. `None` (or Auto) sends nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, Default)]

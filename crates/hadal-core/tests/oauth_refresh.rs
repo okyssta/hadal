@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use hadal_core::config::{ProviderConfig, ProviderKind};
+use hadal_core::config::{AuthMode, ProviderConfig, ProviderKind};
 use hadal_core::model::{ChatMessage, ChatRequest};
 use hadal_core::provider::build_provider;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,7 +29,11 @@ async fn serve() -> (String, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
             let mut reader = BufReader::new(read_half);
             let mut request_line = String::new();
             reader.read_line(&mut request_line).await.unwrap();
-            let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
             let mut headers = BTreeMap::new();
             loop {
                 let mut line = String::new();
@@ -73,7 +77,8 @@ async fn serve() -> (String, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             } else {
-                let payload = r#"{"error":{"message":"token expired","type":"invalid_request_error"}}"#;
+                let payload =
+                    r#"{"error":{"message":"token expired","type":"invalid_request_error"}}"#;
                 let response = format!(
                     "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     payload.len(),
@@ -98,6 +103,10 @@ async fn a_401_refreshes_once_and_retries() {
 
     let pc = ProviderConfig {
         kind: ProviderKind::Openai,
+        auth_mode: AuthMode::Stored,
+        model_map: Default::default(),
+        display_name: String::new(),
+        custom: false,
         base_url: format!("{base}/v1"),
         api_key: None,
         api_key_env: String::new(),
@@ -124,6 +133,7 @@ async fn a_401_refreshes_once_and_retries() {
         temperature: None,
         max_tokens: None,
         cache_hint: false,
+        reasoning_effort: None,
     };
     let outcome = provider.stream_chat(request, tx).await.unwrap();
     while rx.recv().await.is_some() {}
@@ -135,7 +145,10 @@ async fn a_401_refreshes_once_and_retries() {
     assert_eq!(seen[0].path, "/v1/chat/completions");
     assert_eq!(seen[0].auth.as_deref(), Some("Bearer old-token"));
     assert_eq!(seen[1].path, "/token");
-    assert!(seen[1].body.contains("grant_type=refresh_token"), "{seen:?}");
+    assert!(
+        seen[1].body.contains("grant_type=refresh_token"),
+        "{seen:?}"
+    );
     assert!(seen[1].body.contains("refresh_token=refresh-1"), "{seen:?}");
     assert!(seen[1].body.contains("client_id=client-1"), "{seen:?}");
     assert_eq!(seen[2].path, "/v1/chat/completions");
@@ -146,7 +159,11 @@ async fn a_401_refreshes_once_and_retries() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&access_file).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&access_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
     std::fs::remove_dir_all(tmp).ok();

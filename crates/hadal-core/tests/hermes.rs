@@ -99,8 +99,7 @@ async fn hermes_pre_tool_call_blocks_and_rewrites() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hermes_echo");
     copy_dir(&fixture, &dest);
 
-    let (_tools, hooks) =
-        hermes::connect_all_with_hooks(&tmp.path().join("plugins/hermes")).await;
+    let (_tools, hooks) = hermes::connect_all_with_hooks(&tmp.path().join("plugins/hermes")).await;
     assert_eq!(hooks.len(), 1, "expected one hook adapter");
     let hook = &hooks[0];
     let call = |name: &str, args: serde_json::Value| HookCall {
@@ -112,13 +111,19 @@ async fn hermes_pre_tool_call_blocks_and_rewrites() {
     };
 
     let blocked = hook
-        .pre_tool_call(&call("hermes__hermes_echo__echo", json!({"text": "blocked"})))
+        .pre_tool_call(&call(
+            "hermes__hermes_echo__echo",
+            json!({"text": "blocked"}),
+        ))
         .await
         .unwrap();
     assert!(matches!(blocked, HookDecision::Block(_)), "{blocked:?}");
 
     let rewritten = hook
-        .pre_tool_call(&call("hermes__hermes_echo__echo", json!({"text": "rewrite"})))
+        .pre_tool_call(&call(
+            "hermes__hermes_echo__echo",
+            json!({"text": "rewrite"}),
+        ))
         .await
         .unwrap();
     match rewritten {
@@ -141,10 +146,16 @@ async fn hermes_pre_tool_call_blocks_and_rewrites() {
     assert_eq!(post.as_deref(), Some("echo: ok [transformed]"));
 
     let file_blocked = hook
-        .pre_tool_call(&call("write_file", json!({"path": "blocked.txt", "content": "x"})))
+        .pre_tool_call(&call(
+            "write_file",
+            json!({"path": "blocked.txt", "content": "x"}),
+        ))
         .await
         .unwrap();
-    assert!(matches!(file_blocked, HookDecision::Block(_)), "{file_blocked:?}");
+    assert!(
+        matches!(file_blocked, HookDecision::Block(_)),
+        "{file_blocked:?}"
+    );
 }
 
 #[tokio::test]
@@ -160,8 +171,7 @@ async fn hermes_session_hooks_fire_on_create_and_delete() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hermes_echo");
     copy_dir(&fixture, &dest);
 
-    let (_tools, hooks) =
-        hermes::connect_all_with_hooks(&tmp.path().join("plugins/hermes")).await;
+    let (_tools, hooks) = hermes::connect_all_with_hooks(&tmp.path().join("plugins/hermes")).await;
     assert_eq!(hooks.len(), 1, "expected one hook adapter");
     let id = uuid::Uuid::new_v4();
     hooks[0].on_session_start(id).await;

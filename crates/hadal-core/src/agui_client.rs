@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::config::AguiAgentConfig;
@@ -79,7 +79,11 @@ impl Tool for AguiAgentTool {
         } else {
             match self.agents.iter().find(|a| a.id == requested) {
                 Some(a) => a,
-                None => return Ok(ToolOutput::err(format!("unknown AG-UI agent '{requested}'"))),
+                None => {
+                    return Ok(ToolOutput::err(format!(
+                        "unknown AG-UI agent '{requested}'"
+                    )));
+                }
             }
         };
         if agent.url.trim().is_empty() {
@@ -114,13 +118,10 @@ impl Tool for AguiAgentTool {
                 );
             }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HadalError::Provider {
-                provider: agent.id.clone(),
-                message: e.to_string(),
-            })?;
+        let resp = req.send().await.map_err(|e| HadalError::Provider {
+            provider: agent.id.clone(),
+            message: e.to_string(),
+        })?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();

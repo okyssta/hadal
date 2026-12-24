@@ -63,7 +63,7 @@ The preset points at `https://chatgpt.com/backend-api/codex`, uses
 1. Sign in with the Codex client once (`codex login`).
 2. Copy `tokens.access_token` from `~/.codex/auth.json` into an environment
    variable; do not put it in `config.toml`.
-3. Start a chat with `hadal chat --provider openai-codex`.
+3. Start the TUI with `hadal --provider openai-codex`.
 
 ```toml
 [providers.openai-codex]
@@ -86,19 +86,15 @@ chatgpt-account-id = "acc_..."
 Hadal sends `originator: hadal` and `OpenAI-Beta: responses=experimental` on
 `chatgpt.com` endpoints and lets `headers` override them.
 
-### Storing tokens without environment variables
+### Storing a key without environment variables
 
-`hadal auth` writes a token to `<home>/secrets/<provider>.token` with mode `0600`
-and points the provider's `api_key_file` at it. It never prints the token.
+In the TUI, `/connect` stores a provider key in `HADAL_HOME/auth.json` with mode
+`0600`. The field is masked and the key is never echoed, logged or written to the
+database. Environment variables still win over the saved key; clear the variable
+if you want the saved key to be authoritative.
 
-```bash
-hadal auth set openai-codex --token-env CHATGPT_ACCESS_TOKEN
-# or pipe it (stdin is not echoed by Hadal)
-printf '%s\n' "$TOKEN" | hadal auth set claude-oauth
-```
-
-`api_key_env` still wins over `api_key_file`; clear it if you want the file to be
-authoritative. The `secrets/` directory is created with mode `0700`.
+A key file can also be configured directly with `api_key_file`; the
+`secrets/` directory is created with mode `0700`.
 
 **OAuth refresh is generic but opt-in.** If `refresh_url` is set, the provider
 wrapper catches one HTTP 401, exchanges the refresh token, rewrites the access
@@ -127,7 +123,7 @@ header. Create a token with the Claude CLI (`claude setup-token`) and export it:
 
 ```bash
 export ANTHROPIC_OAUTH_TOKEN=sk-ant-oat...
-hadal chat --provider claude-oauth
+hadal --provider claude-oauth
 ```
 
 ```toml
@@ -170,7 +166,7 @@ default_model = "deepseek/deepseek-v4-pro"
 `api_key_header = "authorization"`. `qwen-oauth` accepts a Qwen portal token
 statically; it does not refresh it.
 
-Run `hadal doctor` to see which configured providers have a credential. A
+Run `/doctor` in the TUI to see which configured providers have a credential. A
 provider with no key is reported, not hidden.
 
 ## Choosing a model per session
@@ -211,6 +207,6 @@ enabled = true
 ```
 
 Then route with `agent.default_model = "myhost/my-model"` or
-`hadal chat --provider myhost`. Non-standard auth headers go in
+`hadal --provider myhost`. Non-standard auth headers go in
 `api_key_header` (for a single key header) or `[providers.myhost.headers]`.
 Query-string auth goes in `[providers.myhost.query]`.

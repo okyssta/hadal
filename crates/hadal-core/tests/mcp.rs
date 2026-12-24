@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use hadal_core::config::McpServerConfig;
-use hadal_core::mcp::{connect_all, McpClient};
+use hadal_core::mcp::{McpClient, connect_all};
 
 #[tokio::test]
 async fn roots_are_advertised_to_the_server() {
@@ -79,7 +79,10 @@ async fn mcp_initialize_list_and_call() {
 
     let resource = client.resource_spec().expect("resource tool");
     assert_eq!(resource.name, "mcp__echo__read_resource");
-    assert_eq!(resource.parameters["properties"]["uri"]["enum"][0], "echo://readme");
+    assert_eq!(
+        resource.parameters["properties"]["uri"]["enum"][0],
+        "echo://readme"
+    );
     let body = client.read_resource("echo://readme").await.unwrap();
     assert!(!body.is_error);
     assert_eq!(body.content, "resource body from fixture");
@@ -92,7 +95,10 @@ async fn mcp_initialize_list_and_call() {
         .await
         .unwrap();
     assert!(!rendered.is_error);
-    assert_eq!(rendered.content, "Review a snippet\n\n[user] Review this: fn main() {}");
+    assert_eq!(
+        rendered.content,
+        "Review a snippet\n\n[user] Review this: fn main() {}"
+    );
 }
 
 #[tokio::test]

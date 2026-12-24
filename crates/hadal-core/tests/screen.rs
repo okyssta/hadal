@@ -6,10 +6,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "{prefix}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -31,8 +28,16 @@ fn screen_tools_install_helper_and_specs() {
     let helper = tmp.path().join("runtime/xtest_helper.py");
     assert!(helper.exists(), "helper not written");
     let names = registry.names();
-    for expected in ["screen_capture", "screen_click", "screen_type", "screen_key"] {
-        assert!(names.contains(&expected.to_string()), "missing {expected}: {names:?}");
+    for expected in [
+        "screen_capture",
+        "screen_click",
+        "screen_type",
+        "screen_key",
+    ] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "missing {expected}: {names:?}"
+        );
     }
     #[cfg(unix)]
     {

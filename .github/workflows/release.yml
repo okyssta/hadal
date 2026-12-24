@@ -51,7 +51,11 @@ jobs:
           install -m 755 "target/${{ matrix.target }}/release/hadal" "$dir/hadal"
           install -m 644 README.md LICENSE "$dir/" 2>/dev/null || true
           tar -czf "$dir.tar.gz" "$dir"
-          (cd . && sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256")
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          else
+            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          fi
           echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
       - name: Stage (windows)
         if: runner.os == 'Windows'

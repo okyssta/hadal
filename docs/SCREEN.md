@@ -56,7 +56,7 @@ click that dismissed the xmessage window.
 ## Security
 
 These tools control whatever is on the display, not just Hadal. Only enable them
-when the gateway user owns a dedicated desktop or virtual display. Do not enable
+when the user owns a dedicated desktop or virtual display. Do not enable
 them on an operator's interactive desktop without approval policy and a clear
 scope.
 

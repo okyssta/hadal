@@ -62,7 +62,7 @@ try {
         Write-Host "added $InstallDir to your user PATH (restart your terminal, or it works now in this session)"
     }
     Write-Host "run: hadal            (opens the TUI)"
-    Write-Host "     hadal auth <provider>   (store a key, e.g. deepseek, groq, commandcode)"
+    Write-Host "     inside the TUI, /connect adds a provider key"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

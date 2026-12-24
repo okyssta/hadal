@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{HadalError, Result};
 use crate::model::{ChatOutcome, ChatRequest, ProviderEvent};
-use crate::provider::{build_inner, Provider};
+use crate::provider::{Provider, build_inner};
 
 /// Wraps a provider whose access token can expire. On the first HTTP 401 it
 /// performs one refresh-token exchange, rebuilds the inner provider and retries
@@ -54,17 +54,12 @@ impl RefreshingProvider {
                 self.id
             )));
         }
-        let refresh = self
-            .refresh_token
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| {
-                HadalError::Config(format!(
-                    "provider '{}' returned 401 and no refresh token is configured",
-                    self.id
-                ))
-            })?;
+        let refresh = self.refresh_token.lock().await.clone().ok_or_else(|| {
+            HadalError::Config(format!(
+                "provider '{}' returned 401 and no refresh token is configured",
+                self.id
+            ))
+        })?;
         let mut form = vec![
             ("grant_type".to_string(), "refresh_token".to_string()),
             ("refresh_token".to_string(), refresh),

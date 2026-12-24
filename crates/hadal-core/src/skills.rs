@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::error::Result;
 use crate::model::ToolSpec;
@@ -54,7 +54,9 @@ impl SkillRegistry {
         if self.skills.is_empty() {
             return String::new();
         }
-        let mut out = String::from("\n\n<skills>\nLoad a skill with the skill_view tool before doing a task it covers:\n");
+        let mut out = String::from(
+            "\n\n<skills>\nLoad a skill with the skill_view tool before doing a task it covers:\n",
+        );
         for s in self.skills.iter().take(80) {
             out.push_str(&format!("- {}: {}\n", s.name, s.description));
         }

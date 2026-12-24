@@ -26,8 +26,6 @@ async fn turns_are_idempotent_and_interrupt_on_restart() {
     assert_eq!(turn.status, "interrupted");
     assert!(turn.error.unwrap().contains("restart"));
 
-    let new = store
-        .enqueue_turn(Uuid::new_v4(), "orphan", None)
-        .await;
+    let new = store.enqueue_turn(Uuid::new_v4(), "orphan", None).await;
     assert!(new.is_err(), "foreign session should fail the FK");
 }

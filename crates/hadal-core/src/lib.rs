@@ -5,8 +5,9 @@
 //! - Capability lives in tools/plugins/skills, not in the turn loop.
 //! - Every effect the model can have is a named tool with an auditable event.
 
-pub mod agui_client;
 pub mod agent;
+pub mod agui_client;
+pub mod attachment;
 pub mod cache;
 pub mod config;
 pub mod error;

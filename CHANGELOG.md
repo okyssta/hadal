@@ -3,6 +3,29 @@
 All notable changes to Hadal are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+- TUI-only release: the HTTP/WebSocket gateway, web/PWA client, native desktop
+  client, Android/iOS shells, channels, orchestration and Docker deployment are
+  removed. `hadal` and `hadal tui` open the same Ratatui UI.
+- The splash uses pre-rendered half-block masks built from the reference
+  pufferfish, with no runtime row-dropping or upscaling, plus a block-letter
+  `hadal` fallback on short panes.
+- `/backup` and `/doctor` now run inside the TUI; `/connect` stores provider keys
+  in `HADAL_HOME/auth.json`.
+- Fresh configs omit the legacy `server`, `channels` and `bots` tables; existing
+  files still parse them, and no database tables were dropped.
+
+### Fixed
+- Shell commands that write or run programs (`find -delete`, `env <cmd>`,
+  `git branch -D`, `./ls` and similar) no longer skip approval.
+- The Shell and HTTP switches in `/settings` now turn `shell` and `http_fetch`
+  off.
+- Shell commands that print the environment or read outside the workspace now
+  need approval, and `search_files` no longer reads through symlinks.
+- Smart mode asks before `http_fetch` sends anything but GET or HEAD.
+
 ## [0.1.0] - 2026-12-12
 
 First public release. 🐡

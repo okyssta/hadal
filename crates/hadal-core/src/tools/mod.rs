@@ -1,10 +1,11 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::config::ToolsConfig;
 use crate::error::Result;
 use crate::memory::MemoryAccess;
 use crate::model::ToolSpec;
@@ -104,16 +105,26 @@ pub trait Tool: Send + Sync {
     fn is_mutating_call(&self, _args: &Value) -> bool {
         self.mutating()
     }
+    /// Whether this call waits for approval. Override when the answer depends
+    /// on where the call runs.
+    fn needs_approval(&self, _ctx: &ToolCtx, args: &Value) -> bool {
+        self.is_mutating_call(args)
+    }
     async fn execute(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput>;
 }
 
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    /// Registered tools the user has switched off.
+    disabled: RwLock<Vec<&'static str>>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self { tools: Vec::new() }
+        Self {
+            tools: Vec::new(),
+            disabled: RwLock::new(Vec::new()),
+        }
     }
 
     pub fn register(mut self, tool: Arc<dyn Tool>) -> Self {
@@ -121,11 +132,38 @@ impl ToolRegistry {
         self
     }
 
-    pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|t| t.spec()).collect()
+    /// Apply the `[tools]` Shell and HTTP switches. Takes effect on the next
+    /// model request and tool call, without a restart.
+    pub fn apply_config(&self, cfg: &ToolsConfig) {
+        let mut disabled = self.disabled.write().unwrap_or_else(|e| e.into_inner());
+        disabled.clear();
+        if !cfg.shell_enabled {
+            disabled.push("shell");
+        }
+        if !cfg.http_enabled {
+            disabled.push("http_fetch");
+        }
     }
 
+    fn enabled(&self, name: &str) -> bool {
+        let disabled = self.disabled.read().unwrap_or_else(|e| e.into_inner());
+        !disabled.contains(&name)
+    }
+
+    /// Specs of the enabled tools, as offered to the model.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .map(|t| t.spec())
+            .filter(|s| self.enabled(&s.name))
+            .collect()
+    }
+
+    /// An enabled tool by name. A switched-off tool cannot be called.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if !self.enabled(name) {
+            return None;
+        }
         self.tools.iter().find(|t| t.spec().name == name).cloned()
     }
 
@@ -166,13 +204,37 @@ pub fn default_registry() -> ToolRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_registry, ToolOutput};
+    use super::{ToolOutput, default_registry};
+    use crate::config::ToolsConfig;
+
+    #[test]
+    fn switched_off_tools_are_hidden_and_refused() {
+        let registry = default_registry();
+        let off = ToolsConfig {
+            shell_enabled: false,
+            http_enabled: false,
+            ..Default::default()
+        };
+        registry.apply_config(&off);
+        for name in ["shell", "http_fetch"] {
+            assert!(registry.get(name).is_none(), "{name} is still callable");
+            assert!(!registry.specs().iter().any(|s| s.name == name));
+        }
+        assert!(registry.get("read_file").is_some());
+
+        registry.apply_config(&ToolsConfig::default());
+        for name in ["shell", "http_fetch"] {
+            assert!(registry.get(name).is_some(), "{name} did not come back");
+        }
+    }
 
     #[test]
     fn file_editing_tools_are_registered_as_mutating() {
         let registry = default_registry();
         for name in ["edit_file", "apply_patch"] {
-            let tool = registry.get(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            let tool = registry
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} must be registered"));
             assert!(tool.mutating(), "{name} changes the workspace");
             assert!(registry.specs().iter().any(|s| s.name == name));
         }

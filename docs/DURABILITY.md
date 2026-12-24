@@ -11,7 +11,7 @@ before the agent runs. The ledger is the admission record, not a replay engine.
 | `running` | claimed; the agent loop is executing |
 | `done` | the turn returned successfully |
 | `error` | the turn failed; `error` has the reason |
-| `interrupted` | the gateway restarted before the turn finished |
+| `interrupted` | the process restarted before the turn finished |
 
 A turn is claimed with an atomic `UPDATE ... WHERE status='queued'`, so two
 concurrent deliveries with the same idempotency key cannot start two runs.
@@ -47,7 +47,7 @@ The WebSocket prompt accepts the same optional `idempotency_key` field.
 ## Restart behavior
 
 At startup, `new_state` marks every `queued` or `running` turn as `interrupted`
-with `gateway restarted before this turn finished`. It does **not** replay the
+with `process restarted before this turn finished`. It does **not** replay the
 prompt automatically. This is deliberate: a tool may have already run, and
 replaying would duplicate side effects. The ledger makes the loss visible; a
 client can retry with a new key after inspecting the transcript.

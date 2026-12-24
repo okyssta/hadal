@@ -8,14 +8,14 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::cache::ResponseCache;
-use crate::config::{AgentConfig, ApprovalMode};
+use crate::config::{AgentConfig, ApprovalMode, Config};
 use crate::error::{HadalError, Result};
 use crate::events::AgentEvent;
 use crate::hooks::{HookCall, HookDecision, ToolHook};
 use crate::memory::memory_context;
 use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
 use crate::provider::ProviderRegistry;
-use crate::store::{ConversationStore, ToolAudit};
+use crate::store::{ConversationStore, Session, ToolAudit};
 use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
 
 /// Upper bound for one tool result in the model-facing transcript.
@@ -68,17 +68,43 @@ impl SmartApprover {
 pub fn smart_is_high_risk(name: &str, arguments: &serde_json::Value) -> bool {
     let n = name.to_lowercase();
     let high_names = [
-        "shell", "bash", "exec", "command", "run_command", "terminal", "process",
-        "write_file", "patch", "edit_file", "apply_patch", "delete", "remove_file",
-        "move_file", "web_fetch", "http_request", "browser", "deploy", "publish",
+        "shell",
+        "bash",
+        "exec",
+        "command",
+        "run_command",
+        "terminal",
+        "process",
+        "write_file",
+        "patch",
+        "edit_file",
+        "apply_patch",
+        "delete",
+        "remove_file",
+        "move_file",
+        "web_fetch",
+        "http_request",
+        "browser",
+        "deploy",
+        "publish",
     ];
     if high_names.iter().any(|h| n.contains(h)) {
         return true;
     }
+    // Anything but GET or HEAD can change something on the other end.
+    if n == "http_fetch" {
+        let method = arguments["method"].as_str().unwrap_or("GET");
+        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+            return true;
+        }
+    }
     // Writes outside the workspace are high risk.
     let args_text = arguments.to_string().to_lowercase();
-    if args_text.contains("/etc/") || args_text.contains("~/.ssh") || args_text.contains("/root/")
-        || args_text.contains("..\\") || args_text.contains("../")
+    if args_text.contains("/etc/")
+        || args_text.contains("~/.ssh")
+        || args_text.contains("/root/")
+        || args_text.contains("..\\")
+        || args_text.contains("../")
     {
         return true;
     }
@@ -189,14 +215,33 @@ impl Agent {
         self
     }
 
-    /// (Re)build one provider from config/catalog so a freshly stored
-    /// credential (`hadal auth`, `/connect`) is usable on the next turn.
+    fn turn_ctx(&self, session: &Session) -> ToolCtx {
+        let mut ctx = self.ctx.clone();
+        if !session.directory.trim().is_empty() {
+            let dir = crate::config::expand_tilde(session.directory.trim());
+            if dir.is_dir() {
+                ctx.workspace = dir;
+            }
+        }
+        ctx
+    }
+
+    /// Persist a per-session working directory. Empty clears it.
+    pub async fn set_session_directory(&self, session_id: Uuid, directory: &str) -> Result<()> {
+        self.store
+            .set_session_directory(session_id, directory)
+            .await
+    }
+
+    /// (Re)build one provider from the on-disk config first (custom endpoints
+    /// live there, not in the built-in catalog), then the catalog. A freshly
+    /// stored credential (`/connect`) becomes usable on the next turn.
     pub fn reload_provider(&self, id: &str) -> Result<()> {
-        let pc = crate::provider::catalog::catalog_provider_config_for(id)
-            .ok_or_else(|| HadalError::Config(format!("unknown provider '{id}'")))?;
-        let p = crate::provider::build_provider(id, &pc)?;
-        self.providers.upsert(id, p);
-        Ok(())
+        let cfg = crate::config::Paths::discover()
+            .ok()
+            .and_then(|paths| Config::load(&paths).ok())
+            .unwrap_or_else(|| self.providers.config());
+        self.providers.install_from_config(&cfg, id)
     }
 
     /// Force-compact now (used by `/compact`), regardless of threshold.
@@ -233,6 +278,7 @@ impl Agent {
             temperature: Some(0.1),
             max_tokens: Some(900),
             cache_hint: false,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -261,10 +307,16 @@ impl Agent {
     }
 
     pub async fn create_session(&self, title: &str) -> Result<crate::store::Session> {
-        let session = self
+        let mut session = self
             .store
             .create_session(title, &self.default_route.0, &self.default_route.1)
             .await?;
+        if self.config.effort != crate::model::Effort::Auto {
+            self.store
+                .set_session_effort(session.id, self.config.effort)
+                .await?;
+            session.effort = self.config.effort;
+        }
         self.fire_session_start(session.id).await;
         Ok(session)
     }
@@ -279,6 +331,12 @@ impl Agent {
         allowed_tools: &[String],
     ) -> Result<crate::store::Session> {
         let mut session = self.store.create_session(title, provider, model).await?;
+        if self.config.effort != crate::model::Effort::Auto {
+            self.store
+                .set_session_effort(session.id, self.config.effort)
+                .await?;
+            session.effort = self.config.effort;
+        }
         if !system_extra.trim().is_empty() {
             self.store
                 .set_session_system(session.id, system_extra)
@@ -316,7 +374,7 @@ impl Agent {
         text: String,
         events: broadcast::Sender<AgentEvent>,
     ) -> Result<Uuid> {
-        self.run_turn_inner(session_id, text, events, self.approver.clone(), true)
+        self.run_turn_inner(session_id, text, Vec::new(), events, self.approver.clone(), true)
             .await
     }
 
@@ -328,8 +386,29 @@ impl Agent {
         text: String,
         events: broadcast::Sender<AgentEvent>,
     ) -> Result<Uuid> {
-        self.run_turn_inner(session_id, text, events, self.approver.clone(), false)
+        self.run_turn_inner(session_id, text, Vec::new(), events, self.approver.clone(), false)
             .await
+    }
+
+    /// Run a user turn that carries image attachments. The vision capability is
+    /// checked before any provider request; a model without it refuses loudly
+    /// instead of silently dropping the images.
+    pub async fn run_turn_attached(
+        &self,
+        session_id: Uuid,
+        text: String,
+        attachments: Vec<crate::model::Attachment>,
+        events: broadcast::Sender<AgentEvent>,
+    ) -> Result<Uuid> {
+        self.run_turn_inner(
+            session_id,
+            text,
+            attachments,
+            events,
+            self.approver.clone(),
+            true,
+        )
+        .await
     }
 
     /// Run a turn with an explicit approval policy. Used by trusted protocol
@@ -341,7 +420,7 @@ impl Agent {
         events: broadcast::Sender<AgentEvent>,
         approver: Arc<dyn Approver>,
     ) -> Result<Uuid> {
-        self.run_turn_inner(session_id, text, events, approver, true)
+        self.run_turn_inner(session_id, text, Vec::new(), events, approver, true)
             .await
     }
 
@@ -349,6 +428,7 @@ impl Agent {
         &self,
         session_id: Uuid,
         text: String,
+        attachments: Vec<crate::model::Attachment>,
         events: broadcast::Sender<AgentEvent>,
         approver: Arc<dyn Approver>,
         use_cache: bool,
@@ -382,6 +462,20 @@ impl Agent {
         let provider = self.providers.get(&session.provider).ok_or_else(|| {
             HadalError::Config(format!("provider '{}' is not configured", session.provider))
         })?;
+        let model_meta = self.providers.model_meta(&session.provider, &session.model);
+        if attachments.len() > crate::attachment::MAX_IMAGES_PER_MESSAGE {
+            return Err(HadalError::Config(format!(
+                "{} images per message max",
+                crate::attachment::MAX_IMAGES_PER_MESSAGE
+            )));
+        }
+        if !attachments.is_empty() && model_meta.supports_vision != Some(true) {
+            return Err(HadalError::Config(format!(
+                "model {}/{} cannot receive images. Turn Vision on in /models → Model editor, or switch to a vision model",
+                session.provider, session.model
+            )));
+        }
+        let turn_ctx = self.turn_ctx(&session);
 
         let _ = events.send(AgentEvent::TurnStarted {
             turn_id,
@@ -401,10 +495,7 @@ impl Agent {
             if session.title.trim().is_empty() || session.title == "New chat" {
                 self.store.update_title(session_id, &title).await?;
                 session.title = title.clone();
-                let _ = events.send(AgentEvent::Title {
-                    session_id,
-                    title,
-                });
+                let _ = events.send(AgentEvent::Title { session_id, title });
             }
             let mem = if self.config.memory_enabled {
                 memory_context(self.ctx.memory.clone(), &text).await
@@ -420,12 +511,18 @@ impl Agent {
             } else {
                 String::new()
             };
-            let system = ChatMessage::system(self.system_prompt(&mem, &skills, &session.system_extra));
+            let system = ChatMessage::system(self.system_prompt(
+                &turn_ctx,
+                &mem,
+                &skills,
+                &session.system_extra,
+            ));
             self.store.append_message(session_id, &system).await?;
             history.push(system);
         }
 
-        let user_msg = ChatMessage::user(&text);
+        let mut user_msg = ChatMessage::user(&text);
+        user_msg.attachments = attachments;
         self.store.append_message(session_id, &user_msg).await?;
         history.push(user_msg);
 
@@ -467,8 +564,15 @@ impl Agent {
                 messages: history.clone(),
                 tools: tool_specs,
                 temperature: self.config.temperature,
-                max_tokens: self.config.max_output_tokens,
+                max_tokens: model_meta
+                    .max_output_tokens
+                    .or(self.config.max_output_tokens),
                 cache_hint: true,
+                reasoning_effort: if model_meta.supports_effort == Some(true) {
+                    Some(session.effort)
+                } else {
+                    None
+                },
             };
 
             let cache_key = ResponseCache::key(&req);
@@ -583,15 +687,12 @@ impl Agent {
                         Ok(HookDecision::Allow) => {}
                         Ok(HookDecision::Rewrite(next)) => args = next,
                         Ok(HookDecision::Block(reason)) => {
-                            hook_block = Some(ToolOutput::err(format!(
-                                "blocked by plugin hook: {reason}"
-                            )));
+                            hook_block =
+                                Some(ToolOutput::err(format!("blocked by plugin hook: {reason}")));
                             break;
                         }
                         Err(e) => {
-                            hook_block = Some(ToolOutput::err(format!(
-                                "plugin hook failed: {e}"
-                            )));
+                            hook_block = Some(ToolOutput::err(format!("plugin hook failed: {e}")));
                             break;
                         }
                     }
@@ -604,8 +705,8 @@ impl Agent {
                     continue;
                 }
 
-                let mutating = tool.is_mutating_call(&args);
-                if mutating && self.config.approval_mode == ApprovalMode::Deny {
+                let gated = tool.needs_approval(&turn_ctx, &args);
+                if gated && self.config.approval_mode == ApprovalMode::Deny {
                     let out = ToolOutput::err("refused: this session is read-only");
                     self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
                         .await;
@@ -613,9 +714,12 @@ impl Agent {
                         .await?;
                     continue;
                 }
-                if mutating && self.config.approval_mode == ApprovalMode::Ask {
+                if gated && self.config.approval_mode == ApprovalMode::Ask {
                     let approval_id = Uuid::new_v4().to_string();
-                    let reason = format!("tool '{}' can change files or system state", call.name);
+                    let reason = format!(
+                        "tool '{}' can change state or read beyond the workspace",
+                        call.name
+                    );
                     let _ = events.send(AgentEvent::ApprovalRequest {
                         turn_id,
                         approval_id: approval_id.clone(),
@@ -646,7 +750,7 @@ impl Agent {
                 }
 
                 let t0 = Instant::now();
-                let mut out = match tool.execute(&self.ctx, args.clone()).await {
+                let mut out = match tool.execute(&turn_ctx, args.clone()).await {
                     Ok(o) => o,
                     Err(e) => ToolOutput::err(e.to_string()),
                 };
@@ -854,7 +958,7 @@ impl Agent {
         Ok(())
     }
 
-    fn system_prompt(&self, memory: &str, skills: &str, extra: &str) -> String {
+    fn system_prompt(&self, ctx: &ToolCtx, memory: &str, skills: &str, extra: &str) -> String {
         format!(
             "You are Hadal, a local-first autonomous agent running on the operator's machine or server.\n\
 You act through tools. Never claim a tool succeeded unless its result says so; never invent file contents, command output or API responses.\n\
@@ -866,7 +970,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
 - memory_write only for durable facts, preferences and lessons.\n\
 - skill_view loads a procedure; follow it when it matches.
 {}{}{}{}",
-            self.ctx.workspace.display(),
+            ctx.workspace.display(),
             chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
             self.config.system_extra,
             memory,
@@ -889,7 +993,9 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
         history: Vec<ChatMessage>,
     ) -> Result<Vec<ChatMessage>> {
         let estimate = estimate_tokens(&history);
-        let threshold = (self.config.context_window as f32 * self.config.compress_at) as u64;
+        let meta = self.providers.model_meta(provider.id(), model);
+        let window = meta.context_window.unwrap_or(self.config.context_window);
+        let threshold = (window as f32 * self.config.compress_at) as u64;
         let system_tokens = history
             .iter()
             .find(|m| m.role == Role::System)
@@ -911,10 +1017,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             return Ok(history);
         }
         tracing::info!(estimate, threshold, "compressing session history");
-        let system = history
-            .iter()
-            .find(|m| m.role == Role::System)
-            .cloned();
+        let system = history.iter().find(|m| m.role == Role::System).cloned();
         let keep_from = history.len().saturating_sub(10);
         let (old, keep) = history.split_at(keep_from);
         let mut transcript = String::new();
@@ -937,6 +1040,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             temperature: Some(0.1),
             max_tokens: Some(900),
             cache_hint: false,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -994,6 +1098,7 @@ async fn extract_facts(
         temperature: Some(0.0),
         max_tokens: Some(300),
         cache_hint: false,
+        reasoning_effort: None,
     };
     let (tx, mut rx) = mpsc::channel(64);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1068,7 +1173,10 @@ fn parse_facts(text: &str) -> Vec<String> {
 }
 
 fn derive_title(text: &str) -> String {
-    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("New chat");
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("New chat");
     let cleaned = line.trim().trim_start_matches(['#', '>', '-', '*', ' ']);
     let mut title: String = cleaned.chars().take(64).collect();
     if title.trim().is_empty() {
@@ -1079,14 +1187,18 @@ fn derive_title(text: &str) -> String {
 
 pub fn estimate_tokens(history: &[ChatMessage]) -> u64 {
     let mut chars = 0usize;
+    let mut images = 0u64;
     for m in history {
         chars += m.content.len();
         for t in &m.tool_calls {
             chars += t.name.len() + t.arguments.len();
         }
+        for a in &m.attachments {
+            images += crate::attachment::estimate_tokens(a);
+        }
         chars += 16;
     }
-    (chars / 4) as u64
+    (chars / 4) as u64 + images
 }
 
 fn redact_arguments(args: &serde_json::Value) -> String {
@@ -1096,9 +1208,18 @@ fn redact_arguments(args: &serde_json::Value) -> String {
                 let mut out = serde_json::Map::new();
                 for (key, value) in map {
                     let lower = key.to_ascii_lowercase();
-                    let secret = ["token", "secret", "password", "api_key", "apikey", "authorization", "cookie", "credential"]
-                        .iter()
-                        .any(|needle| lower.contains(needle));
+                    let secret = [
+                        "token",
+                        "secret",
+                        "password",
+                        "api_key",
+                        "apikey",
+                        "authorization",
+                        "cookie",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
                     out.insert(
                         key.clone(),
                         if secret {
@@ -1132,9 +1253,36 @@ mod tests {
     }
 
     #[test]
+    fn smart_mode_asks_before_http_sends_data() {
+        for method in ["POST", "put", "PATCH", "DELETE"] {
+            let args = serde_json::json!({"url": "https://x.test", "method": method});
+            assert!(smart_is_high_risk("http_fetch", &args), "{method}");
+        }
+        for args in [
+            serde_json::json!({"url": "https://x.test"}),
+            serde_json::json!({"url": "https://x.test", "method": "head"}),
+        ] {
+            assert!(!smart_is_high_risk("http_fetch", &args), "{args}");
+        }
+    }
+
+    #[test]
     fn estimates_tokens() {
         let h = vec![ChatMessage::user("a".repeat(400))];
         assert!(estimate_tokens(&h) >= 100);
+        let mut with_image = ChatMessage::user("x");
+        with_image.attachments = vec![crate::model::Attachment {
+            path: "unused.png".into(),
+            filename: "unused.png".into(),
+            mime_type: "image/png".into(),
+            width: 1024,
+            height: 768,
+            bytes: 1000,
+        }];
+        assert!(
+            estimate_tokens(&[with_image]) >= 1048,
+            "image context vanished from the budget"
+        );
     }
 
     #[test]
@@ -1175,7 +1323,10 @@ mod tests {
                 ("third".into(), "m3".into()),
             ]
         );
-        assert_eq!(split_route("openai:gpt-4.1"), Some(("openai".into(), "gpt-4.1".into())));
+        assert_eq!(
+            split_route("openai:gpt-4.1"),
+            Some(("openai".into(), "gpt-4.1".into()))
+        );
         assert!(split_route("gpt-4.1").is_none());
     }
 
