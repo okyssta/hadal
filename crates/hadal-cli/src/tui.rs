@@ -292,6 +292,8 @@ const PUFFER_MASKS: &[&[&str]] = &[
 
 /// Bare command names (no args) so `/` autocomplete and the palette work
 /// exactly like OpenCode: type `/mo`, pick `/models`, it just runs.
+mod delegate;
+
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
     ("/models", "model picker · /models <name> switches directly"),
@@ -733,6 +735,10 @@ enum Dialog {
     Palette,
     /// /goal — edit the session goal (system prompt) as text.
     Goal,
+    /// /delegate — subagent model routes.
+    Delegate,
+    /// A route's name or purpose, typed.
+    RouteText,
 }
 
 /// Persisted picker preferences (favourites and the last five distinct
@@ -840,6 +846,7 @@ struct ModelsCacheKey {
     current: (String, String),
     prefs_rev: u64,
     models_rev: u64,
+    routing: bool,
 }
 
 struct App {
@@ -938,6 +945,10 @@ struct App {
     settings_edit: Option<(String, String)>,
     models_for_default: bool,
     models_for_editor: bool,
+    delegate_view: delegate::View,
+    /// The model picker is choosing for this route: (name, purpose).
+    route_for: Option<(String, String)>,
+    route_field: Option<delegate::Field>,
     editor: EditorState,
     wizard: WizardState,
     wizard_rx: Option<mpsc::Receiver<std::result::Result<Vec<String>, String>>>,
@@ -1068,6 +1079,9 @@ impl App {
             settings_edit: None,
             models_for_default: false,
             models_for_editor: false,
+            delegate_view: Default::default(),
+            route_for: None,
+            route_field: None,
             editor: EditorState::default(),
             wizard: WizardState::default(),
             wizard_rx: None,
@@ -1485,6 +1499,7 @@ impl App {
         self.dialog = Dialog::None;
         self.dialog_query.clear();
         self.connect_target = None;
+        self.route_for = None;
     }
 
     async fn apply_dialog_pick(&mut self) {
@@ -1494,7 +1509,9 @@ impl App {
                 if let Some((provider, model)) =
                     crate::picker::selected_route(&rows, self.dialog_index)
                 {
-                    if self.models_for_editor {
+                    if self.route_for.is_some() {
+                        self.set_route_model(provider, model);
+                    } else if self.models_for_editor {
                         self.models_for_editor = false;
                         self.open_model_editor(provider, model);
                     } else if self.models_for_default {
@@ -1517,7 +1534,10 @@ impl App {
                         self.switch_route(&provider, &model).await;
                     }
                 }
-                self.close_dialog();
+                // A choice may have opened another screen; leave that one up.
+                if self.dialog == Dialog::Models {
+                    self.close_dialog();
+                }
             }
             Dialog::ConnectProvider => {
                 let rows = self.connect_rows();
@@ -1597,6 +1617,7 @@ impl App {
                     }
                 }
             }
+            Dialog::Delegate => self.pick_delegate(),
             Dialog::Palette => {
                 if let Some(action) = self.pending_action.take() {
                     self.close_dialog();
@@ -1645,19 +1666,8 @@ impl App {
                 self.start_dir();
             }
             "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
-            "/providers" => {
-                let mut out = vec!["providers — pick in /connect, switch with /models:".into()];
-                for id in self.agent.providers.ready_ids() {
-                    let mark = if id == self.session.provider {
-                        "●"
-                    } else {
-                        " "
-                    };
-                    out.push(format!("  {mark} {id}"));
-                }
-                self.push("cmd", out.join("\n"));
-            }
-            "/delegate" => self.delegate_command(""),
+            "/providers" => self.open_dialog(Dialog::ConnectProvider, ""),
+            "/delegate" => self.open_delegate(),
             "/goal" => {
                 let cur = self.session.system_extra.clone();
                 self.open_dialog(Dialog::Goal, &cur);
@@ -2542,6 +2552,8 @@ impl App {
                 self.wizard.error = None;
                 self.wizard.step = 1;
                 self.wizard.focus = 0;
+                // No reason to wait for a key press to ask for the models.
+                self.wizard_fetch();
             }
             1 => self.wizard_fetch(),
             3 => self.wizard_save(),
@@ -2685,92 +2697,6 @@ impl App {
         shown
     }
 
-    /// `/delegate`: show or edit the models subagents may run on.
-    fn delegate_command(&mut self, arg: &str) {
-        const USAGE: &str = "/delegate add <name> <provider/model> <what it is for> · \
-/delegate remove <name> · /delegate default <name|none> · /delegate on|off";
-        let mut words = arg.split_whitespace();
-        let verb = words.next().unwrap_or_default();
-        let name = words.next().unwrap_or_default().to_string();
-        let mut next = self.config.delegation.clone();
-        match verb {
-            "" => {
-                let mut out = vec![format!(
-                    "delegation {} · up to {} at once",
-                    if next.enabled { "on" } else { "off" },
-                    next.max_parallel
-                )];
-                for (name, r) in &next.routes {
-                    let default = if *name == next.default_route {
-                        " (default)"
-                    } else {
-                        ""
-                    };
-                    out.push(format!(
-                        "  {name}{default}: {}/{} · {}",
-                        r.provider, r.model, r.description
-                    ));
-                }
-                if next.routes.is_empty() {
-                    out.push("  no routes: subagents use the chat's model".into());
-                }
-                out.push(USAGE.into());
-                self.push("cmd", out.join("\n"));
-                return;
-            }
-            "on" | "off" => next.enabled = verb == "on",
-            "add" => {
-                let target = words.next().unwrap_or_default();
-                let Some((provider, model)) = target.split_once('/') else {
-                    self.push("error", format!("usage: {USAGE}"));
-                    return;
-                };
-                if self.agent.providers.get(provider).is_none()
-                    && self.agent.reload_provider(provider).is_err()
-                {
-                    self.push("error", format!("unknown provider '{provider}'"));
-                    return;
-                }
-                if name.is_empty() || model.is_empty() {
-                    self.push("error", format!("usage: {USAGE}"));
-                    return;
-                }
-                next.routes.insert(
-                    name.clone(),
-                    hadal_core::config::Route {
-                        provider: provider.to_string(),
-                        model: model.to_string(),
-                        description: words.collect::<Vec<_>>().join(" "),
-                    },
-                );
-            }
-            "remove" if next.routes.remove(&name).is_some() => {
-                if next.default_route == name {
-                    next.default_route.clear();
-                }
-            }
-            "default" if name == "none" => next.default_route.clear(),
-            "default" if next.routes.contains_key(&name) => next.default_route = name.clone(),
-            "remove" | "default" => {
-                self.push("error", format!("no route named '{name}'"));
-                return;
-            }
-            _ => {
-                self.push("error", format!("usage: {USAGE}"));
-                return;
-            }
-        }
-        self.config.delegation = next;
-        if let Err(e) = self.config.save(&self.paths) {
-            self.push("error", format!("could not save: {e}"));
-            return;
-        }
-        let mut shared = self.agent.providers.config();
-        shared.delegation = self.config.delegation.clone();
-        self.agent.providers.set_config(shared);
-        self.push("cmd", "delegation saved");
-    }
-
     /// Fetch current model lists in the background. Ids that arrive while a
     /// fetch is running wait for the next one.
     fn refresh_models(&mut self, ids: Vec<String>) {
@@ -2840,7 +2766,13 @@ impl App {
                     self.wizard.fetch_error = None;
                     self.wizard.step = 2;
                     self.wizard.focus = 0;
-                    self.wizard.row = 0;
+                    // A short list is what the server offers: take all of it.
+                    if self.wizard.selected.is_empty() && self.wizard.fetched.len() <= 25 {
+                        self.wizard.selected = self.wizard.fetched.clone();
+                        self.wizard.default_model = self.wizard.selected.first().cloned();
+                    }
+                    // Land on "Review models" once something is selected.
+                    self.wizard.row = usize::from(!self.wizard.selected.is_empty());
                     changed = true;
                 }
                 Ok(Err(e)) => {
@@ -4175,6 +4107,7 @@ impl App {
             current: (self.session.provider.clone(), self.session.model.clone()),
             prefs_rev: self.prefs_rev,
             models_rev: self.models_rev,
+            routing: self.route_for.is_some(),
         };
         if let Some((cached, rows)) = self.models_cache.borrow().as_ref() {
             if cached == &key {
@@ -4200,6 +4133,11 @@ impl App {
                 .map(|e| e.id.to_string()),
         );
         ids.retain(|id| self.config.providers.get(id).is_none_or(|pc| pc.enabled));
+        // A subagent route is only useful on a provider that can answer.
+        let routing = self.route_for.is_some();
+        if routing {
+            ids.retain(|id| ready.contains(id));
+        }
         let mut order: Vec<String> = ids.into_iter().collect();
         order.sort_by_key(|id| (*id != self.session.provider, !ready.contains(id)));
         // (provider, model), each provider's newest models first.
@@ -4216,7 +4154,7 @@ impl App {
                 }
             }
             // The model in use stays listed, even for an endpoint that names none.
-            if *pid == self.session.provider && !models.contains(&self.session.model) {
+            if *pid == self.session.provider && !routing && !models.contains(&self.session.model) {
                 models.insert(0, self.session.model.clone());
             }
             let mut seen = BTreeSet::new();
@@ -4231,6 +4169,9 @@ impl App {
             .strip_suffix('/')
             .filter(|p| order.iter().any(|id| id.eq_ignore_ascii_case(p)));
         let matches = |pid: &str, mid: &str| {
+            if routing && !ready.contains(pid) {
+                return false;
+            }
             if let Some(scope) = scope {
                 return pid.eq_ignore_ascii_case(scope);
             }
@@ -4915,11 +4856,12 @@ impl App {
         // Typed pickers own their own geometry and hit map.
         if matches!(
             self.dialog,
-            Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+            Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts | Dialog::Delegate
         ) {
             let rows = match self.dialog {
                 Dialog::Models => self.model_rows(),
                 Dialog::ConnectProvider => self.connect_rows(),
+                Dialog::Delegate => self.delegate_rows(),
                 _ => self.account_rows(),
             };
             if !rows
@@ -4959,7 +4901,9 @@ impl App {
             };
             let footer: &[&str] = match self.dialog {
                 Dialog::Models => &["ctrl+a connect", "ctrl+f favorite", "enter select"],
-                Dialog::ConnectProvider => &["tab next", "enter choose", "esc back"],
+                Dialog::ConnectProvider | Dialog::Delegate => {
+                    &["tab next", "enter choose", "esc back"]
+                }
                 _ => &["ctrl+r rename", "ctrl+d remove", "enter activate"],
             };
             let models_error = (self.dialog == Dialog::Models)
@@ -4974,7 +4918,11 @@ impl App {
                 Dialog::Models if self.models_rx.is_some() => {
                     ("Select model · updating list…", "Search models")
                 }
+                Dialog::Models if self.route_for.is_some() => {
+                    ("Pick the model for subagents", "Search models")
+                }
                 Dialog::Models => ("Select model", "Search models"),
+                Dialog::Delegate => (self.delegate_title(), "Choose"),
                 Dialog::ConnectProvider => ("Connect an integration", "Search providers"),
                 _ => ("Connected accounts", "Search accounts"),
             };
@@ -5004,6 +4952,7 @@ impl App {
             Dialog::AccountLabel => "Account label",
             Dialog::ConnectKey => "API key",
             Dialog::Goal => "Session goal",
+            Dialog::RouteText => "Route",
             _ => "",
         };
         crate::picker::frame_panel(frame, rect, title);
@@ -5022,6 +4971,22 @@ impl App {
                     Line::from(vec![
                         Span::raw("label for account · "),
                         Span::styled(self.dialog_query.clone(), Style::default()),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter save · Esc cancel",
+                        Style::default().fg(palette::MUTED),
+                    )),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            Dialog::RouteText => {
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw(self.route_text_prompt()),
+                        Span::raw(self.dialog_query.clone()),
                         Span::styled("▌", Style::default().fg(palette::TEXT)),
                     ]),
                     Line::from(""),
@@ -5634,7 +5599,7 @@ impl App {
                     self.push("error", "usage: /update [check]");
                 }
             }
-            "/delegate" => self.delegate_command(arg),
+            "/delegate" => self.open_delegate(),
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -6185,11 +6150,15 @@ async fn run_loop(
                                 }
                             } else if matches!(
                                 app.dialog,
-                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                Dialog::Models
+                                    | Dialog::ConnectProvider
+                                    | Dialog::Accounts
+                                    | Dialog::Delegate
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, 1);
@@ -6202,11 +6171,15 @@ async fn run_loop(
                                 app.settings_row = app.settings_row.saturating_sub(1);
                             } else if matches!(
                                 app.dialog,
-                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                Dialog::Models
+                                    | Dialog::ConnectProvider
+                                    | Dialog::Accounts
+                                    | Dialog::Delegate
                             ) {
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
                                     _ => app.account_rows(),
                                 };
                                 app.dialog_index = crate::picker::step(&rows, app.dialog_index, -1);
@@ -6222,6 +6195,7 @@ async fn run_loop(
                                 && app.dialog != Dialog::Goal
                                 && app.dialog != Dialog::ModelEditor
                                 && app.dialog != Dialog::AccountLabel
+                                && app.dialog != Dialog::RouteText
                             {
                                 if app.dialog == Dialog::Wizard {
                                     let hit = app
@@ -6274,7 +6248,13 @@ async fn run_loop(
                                     }
                                     continue;
                                 }
-                                if matches!(app.dialog, Dialog::Models | Dialog::ConnectProvider) {
+                                if matches!(
+                                    app.dialog,
+                                    Dialog::Models
+                                        | Dialog::ConnectProvider
+                                        | Dialog::Accounts
+                                        | Dialog::Delegate
+                                ) {
                                     let hit = app
                                         .picker_hits
                                         .borrow()
@@ -6497,19 +6477,24 @@ async fn run_loop(
                             Dialog::Models
                             | Dialog::ConnectProvider
                             | Dialog::Accounts
+                            | Dialog::Delegate
                             | Dialog::Palette => {
                                 let typed = matches!(
                                     app.dialog,
-                                    Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                    Dialog::Models
+                                        | Dialog::ConnectProvider
+                                        | Dialog::Accounts
+                                        | Dialog::Delegate
                                 );
                                 let rows = match app.dialog {
                                     Dialog::Models => app.model_rows(),
                                     Dialog::ConnectProvider => app.connect_rows(),
                                     Dialog::Accounts => app.account_rows(),
+                                    Dialog::Delegate => app.delegate_rows(),
                                     _ => Vec::new(),
                                 };
                                 match key.code {
-                                    KeyCode::Esc => app.close_dialog(),
+                                    KeyCode::Esc => app.escape_dialog(),
                                     KeyCode::Up => {
                                         if typed {
                                             app.dialog_index =
@@ -6713,6 +6698,21 @@ async fn run_loop(
                                     _ => {}
                                 }
                             }
+                            Dialog::RouteText => match key.code {
+                                KeyCode::Esc => app.escape_dialog(),
+                                KeyCode::Enter => app.submit_route_text(),
+                                KeyCode::Backspace => {
+                                    app.dialog_query.pop();
+                                }
+                                KeyCode::Char(ch) => {
+                                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                        && !key.modifiers.contains(KeyModifiers::ALT)
+                                    {
+                                        app.dialog_query.push(ch);
+                                    }
+                                }
+                                _ => {}
+                            },
                             Dialog::AccountLabel => match key.code {
                                 KeyCode::Esc => {
                                     app.dialog = Dialog::Accounts;
@@ -7582,6 +7582,16 @@ fn normalize_base_url(raw: &str) -> std::result::Result<String, String> {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
         return Err("Enter a base URL with a host".into());
+    }
+    // `localhost:11434` is enough: add the scheme that host most likely speaks.
+    if !s.contains("://") {
+        let host = s.split(['/', ':']).next().unwrap_or("");
+        let local = host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_unspecified())
+            || !host.contains('.')
+            || host.ends_with(".local");
+        s = format!("{}://{s}", if local { "http" } else { "https" });
     }
     let lower = s.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {

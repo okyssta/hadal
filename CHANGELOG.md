@@ -9,10 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Sign in with a ChatGPT plan or OpenRouter from `/connect` or `hadal auth`,
   and use your own Claude Code login through the `claude-code` provider.
 - Model lists are fetched live from each provider, newest first.
-- `delegate` and `switch_model` tools, with `/delegate` to set model routes.
-- The terminal UI gains session tabs, a `/settings` panel, several accounts per
-  provider, custom endpoints, image attachments, reasoning effort and `/dir`.
-- `/backup` and `/doctor` run inside the TUI.
+- `delegate` and `switch_model` tools, with a `/delegate` screen to set model
+  routes by picking.
 
 ### Changed
 - The splash uses pre-rendered half-block masks built from the reference
@@ -22,6 +20,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The CLI approval prompt shows the whole tool call instead of cutting it off.
 
 ### Fixed
+- Custom endpoints added in the app were saved disabled, so none of their models
+  showed up after the next look at the picker.
+- A base URL without `http://` is accepted, and models are fetched as soon as it
+  is entered.
+- Log warnings no longer print over the TUI; they go to `~/.hadal/hadal.log`.
+- The terminal UI gains session tabs, a `/settings` panel, several accounts per
+  provider, custom endpoints, image attachments, reasoning effort and `/dir`.
+- `/backup` and `/doctor` run inside the TUI.
 - Shell commands that write or run programs (`find -delete`, `env <cmd>`,
   `git branch -D`, `./ls` and similar) no longer skip approval.
 - The Shell and HTTP switches in `/settings` now turn `shell` and `http_fetch`

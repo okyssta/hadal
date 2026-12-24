@@ -66,7 +66,7 @@ pub struct ModelEntry {
     pub overrides: ModelCapabilities,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub kind: ProviderKind,
@@ -125,6 +125,13 @@ pub struct ProviderConfig {
     pub include_usage: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+/// What an empty `[providers.x]` table means: enabled, with usage reported.
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every provider field has a default")
+    }
 }
 
 fn default_true() -> bool {
@@ -632,6 +639,14 @@ impl Config {
         if cfg.providers.is_empty() {
             cfg.providers = crate::provider::catalog::default_providers();
         }
+        // Endpoints added in the app were once saved disabled by mistake, with
+        // usage reporting off too. That pair is how they are recognised.
+        for pc in cfg.providers.values_mut() {
+            if pc.custom && !pc.enabled && !pc.include_usage {
+                pc.enabled = true;
+                pc.include_usage = true;
+            }
+        }
         Ok(cfg)
     }
 
@@ -814,6 +829,12 @@ mod tests {
         let p = expand_tilde("~/x");
         assert!(p.ends_with("x"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn a_provider_built_in_code_is_enabled() {
+        let pc = ProviderConfig::default();
+        assert!(pc.enabled && pc.include_usage);
     }
 
     #[test]

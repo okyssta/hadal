@@ -176,15 +176,29 @@ async fn main() -> Result<()> {
     } else {
         "hadal=info"
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
-        )
-        .init();
-
     let paths = Paths::discover()?;
     paths.ensure()?;
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+    );
+    // The TUI owns the terminal, so its log goes to a file.
+    let log_file = matches!(cli.command, None | Some(Commands::Tui { .. }))
+        .then(|| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(paths.home.join("hadal.log"))
+                .ok()
+        })
+        .flatten();
+    match log_file {
+        Some(file) => logs
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => logs.init(),
+    }
     let mut config = Config::load(&paths)?;
     // `hadal init` writes the file as configured, without the overlay below.
     let saved_config = config.clone();

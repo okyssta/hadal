@@ -56,8 +56,8 @@ skip the startup check.
 Inside the TUI:
 
 - `/connect` adds a provider key (stored in `~/.hadal/auth.json`, 0600), signs in with ChatGPT or OpenRouter, or uses your Claude Code login
-- `/delegate` names the models subagents may run on
-- `/providers` lists providers, `/models` switches model
+- `/delegate` picks the models subagents may run on
+- `/providers` opens the provider picker, `/models` switches model
 - `/goal` sets a session goal, `/thinking` toggles reasoning blocks
 - `/backup` writes a SQLite snapshot, `/doctor` checks config, keys and database
 - `/update` installs the latest release

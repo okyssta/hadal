@@ -78,13 +78,9 @@ chose. `HADAL_MODELS_DEV_URL=off` disables the models.dev request.
 
 The agent has a `delegate` tool: a subagent gets one task, a fresh history, the
 same tools and the same approvals, and returns a report. Several in one reply
-run in parallel. Name the models they may use as routes:
-
-```
-/delegate add fast openrouter/<model-id> cheap lookups and summaries
-/delegate add deep chatgpt/<model-id> hard reasoning and reviews
-/delegate default fast
-```
+run in parallel. Run `/delegate` to name the models they may use: add one by
+picking what it is for, then a model from the list. The same screen edits or
+removes routes, picks the default and turns delegation off. It is saved as:
 
 ```toml
 [delegation]
@@ -100,7 +96,6 @@ description = "cheap lookups and summaries"
 
 With routes set the agent also gets `switch_model`, which moves the rest of one
 reply to another route. It only ever sees route names and descriptions.
-`/delegate off` removes the `delegate` tool.
 
 ## Wire kinds
 
