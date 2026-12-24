@@ -392,7 +392,12 @@ fn extract_binary(archive_path: &Path, archive_name: &str, dest: &Path) -> Resul
             if !entry.is_file() {
                 continue;
             }
-            if Path::new(entry.name()).file_name().and_then(|s| s.to_str()) != Some(bin_name) {
+            let name = entry.name().unwrap_or_default();
+            if Path::new(name.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                != Some(bin_name)
+            {
                 continue;
             }
             let mut out = File::create(dest).context("write update binary")?;
