@@ -51,6 +51,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `edit_file` and `apply_patch` work on files with Windows line endings.
 - The transcript keeps line breaks and indentation; paragraphs, lists and code
   blocks no longer run together.
+- Replies and tool results no longer appear twice after a turn, and errors that
+  stop a turn are always shown.
+- Tool calls read as `shell  echo hi` rather than JSON, results sit under them,
+  and the approval box lays out the whole command or edit.
+- `/help`, `/doctor` and `/providers` are no longer double spaced; the command
+  palette is framed like the other dialogs; menus stay on one row per entry and
+  dialogs clear the input box in small windows; the model picker no longer
+  shows a blank entry for an endpoint with no model list.
+- The release binary is about 11% smaller.
 - Long streaming replies redraw about four times faster, at most 30 times a
   second.
 

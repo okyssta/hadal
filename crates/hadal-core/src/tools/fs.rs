@@ -101,6 +101,15 @@ fn match_endings(text: &str, old: &str, new: &str) -> (String, String) {
     (old, crlf(new))
 }
 
+/// A path as people write it: Windows canonical paths start with `\\?\`.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => rest.to_string(),
+        _ => text,
+    }
+}
+
 pub struct ReadFile;
 
 #[async_trait]
@@ -135,7 +144,7 @@ impl Tool for ReadFile {
         }
         let text = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", shown(&path))))?;
         let total = text.lines().count();
         let body: Vec<String> = text
             .lines()
@@ -187,7 +196,7 @@ impl Tool for WriteFile {
         Ok(ToolOutput::ok(format!(
             "wrote {} bytes to {}",
             content.len(),
-            path.display()
+            shown(&path)
         )))
     }
 }
@@ -225,20 +234,20 @@ impl Tool for EditFile {
         }
         let text = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", shown(&path))))?;
         let (old, new) = match_endings(&text, old, new);
         let (old, new) = (old.as_str(), new.as_str());
         let matches = text.matches(old).count();
         if matches == 0 {
             return Ok(ToolOutput::err(format!(
                 "old_text not found in {}",
-                path.display()
+                shown(&path)
             )));
         }
         if matches > 1 && !replace_all {
             return Ok(ToolOutput::err(format!(
                 "old_text matches {matches} times in {}; add surrounding context or set replace_all",
-                path.display()
+                shown(&path)
             )));
         }
         let updated = if replace_all {
@@ -253,7 +262,7 @@ impl Tool for EditFile {
         Ok(ToolOutput::ok(format!(
             "replaced {matches} occurrence{} in {} ({} -> {} bytes)",
             if matches == 1 { "" } else { "s" },
-            path.display(),
+            shown(&path),
             text.len(),
             updated.len()
         )))
@@ -304,7 +313,7 @@ impl Tool for ApplyPatch {
         }
         let original = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
+            .map_err(|e| HadalError::Tool(format!("read {}: {e}", shown(&path))))?;
         let mut updated = original.clone();
         for (index, edit) in edits.iter().enumerate() {
             let old = edit["old_text"].as_str().unwrap_or_default();
@@ -341,7 +350,7 @@ impl Tool for ApplyPatch {
         Ok(ToolOutput::ok(format!(
             "applied {} edit(s) to {} ({} -> {} bytes)",
             edits.len(),
-            path.display(),
+            shown(&path),
             original.len(),
             updated.len()
         )))
@@ -516,7 +525,7 @@ fn search_dir(dir: &Path, query: &str, max: usize, out: &mut Vec<String>) -> Res
             continue;
         }
         if name.to_lowercase().contains(query) {
-            out.push(format!("{}  (name match)", path.display()));
+            out.push(format!("{}  (name match)", shown(&path)));
         }
         // A linked file may sit outside the workspace, so its content is not read.
         if e.file_type().is_ok_and(|t| t.is_symlink()) {
@@ -531,7 +540,7 @@ fn search_dir(dir: &Path, query: &str, max: usize, out: &mut Vec<String>) -> Res
         };
         for (i, line) in text.lines().enumerate() {
             if line.to_lowercase().contains(query) {
-                out.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+                out.push(format!("{}:{}: {}", shown(&path), i + 1, line.trim()));
                 if out.len() >= max {
                     break;
                 }
@@ -627,7 +636,7 @@ mod tests {
                         path.starts_with(&root),
                         "input {:?} escaped to {}",
                         input,
-                        path.display()
+                        shown(&path)
                     );
                 }
                 Ok(())

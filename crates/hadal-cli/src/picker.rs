@@ -156,6 +156,13 @@ pub struct Geometry {
     pub detail_y: u16,
 }
 
+/// Move a dialog up so that, where there is room, it clears the input box and
+/// status lines at the bottom of the screen.
+pub fn above_editor(area: Rect, y: u16, h: u16) -> u16 {
+    y.min(area.y + area.height.saturating_sub(h + 5))
+        .max(area.y)
+}
+
 pub fn geometry(area: Rect) -> Geometry {
     let w = if area.width < 100 { 60 } else { 88 }
         .min(area.width.saturating_sub(2))
@@ -164,10 +171,7 @@ pub fn geometry(area: Rect) -> Geometry {
         .min(area.height.saturating_sub(1))
         .max(3);
     let x = area.x + area.width.saturating_sub(w) / 2;
-    let mut y = area.y + area.height / 4;
-    if y + h > area.y + area.height {
-        y = area.y + area.height.saturating_sub(h);
-    }
+    let y = above_editor(area, area.y + area.height / 4, h);
     let panel = Rect {
         x,
         y,

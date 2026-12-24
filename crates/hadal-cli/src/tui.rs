@@ -364,7 +364,22 @@ impl TurnLine {
         }
     }
     fn collapsible(&self) -> bool {
-        matches!(self.kind, "thinking" | "tool-result")
+        matches!(self.kind, "thinking" | "tool-result" | "tool-error")
+    }
+
+    /// Whether a blank line separates this entry from the one above. A tool's
+    /// result sits directly under its call.
+    fn spaced(&self) -> bool {
+        !matches!(self.kind, "tool-result" | "tool-error")
+    }
+
+    /// The rows this entry takes on screen, spacing included.
+    fn entry_rows(&self, show_thinking: bool) -> Vec<Line<'static>> {
+        let mut rows = self.rows(show_thinking);
+        if self.spaced() {
+            rows.insert(0, Line::from(""));
+        }
+        rows
     }
     fn header(&self) -> String {
         match self.kind {
@@ -378,15 +393,27 @@ impl TurnLine {
                 let mark = if self.expanded { "▾" } else { "▸" };
                 format!("{mark} thinking · {}", truncate(first, 72))
             }
-            "tool-result" => {
-                let first = self
-                    .text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim();
-                let mark = if self.expanded { "▾" } else { "▸" };
-                format!("{mark} {}", truncate(first, 96))
+            "tool-result" | "tool-error" => {
+                // The first line that says something; a successful command's
+                // exit status and section markers do not.
+                let mut lines = self.text.lines().map(str::trim).filter(|l| {
+                    !l.is_empty()
+                        && *l != "exit_code: 0"
+                        && !l.starts_with("duration_ms:")
+                        && !l.starts_with("---")
+                });
+                let first = lines.next().unwrap_or("done");
+                let more = match lines.count() {
+                    0 => String::new(),
+                    1 => "  +1 line".into(),
+                    n => format!("  +{n} lines"),
+                };
+                let mark = match (self.expanded, self.kind) {
+                    (true, _) => "▾",
+                    (false, "tool-error") => "✗",
+                    _ => "▸",
+                };
+                format!("  {mark} {}{more}", truncate(first, 90))
             }
             _ => self.text.clone(),
         }
@@ -441,25 +468,28 @@ impl TurnLine {
                     ))]
                 }
             }
-            "tool-result" => {
+            "tool-result" | "tool-error" => {
+                let color = if self.kind == "tool-error" {
+                    palette::TEXT
+                } else {
+                    palette::MUTED
+                };
                 if self.expanded {
                     let mut out = vec![Line::from(Span::styled(
                         self.header(),
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
                     ))];
                     for tl in self.text.lines().take(40) {
                         out.push(Line::from(Span::styled(
-                            truncate(&tl.replace('\t', "    "), 200),
-                            Style::default().fg(palette::MUTED),
+                            format!("    {}", truncate(&tl.replace('\t', "    "), 200)),
+                            Style::default().fg(color),
                         )));
                     }
                     out
                 } else {
                     vec![Line::from(Span::styled(
                         self.header(),
-                        Style::default().fg(palette::MUTED),
+                        Style::default().fg(color),
                     ))]
                 }
             }
@@ -492,9 +522,9 @@ fn row_heights(rows: impl Iterator<Item = Line<'static>>, width: u16) -> Vec<u16
     .collect()
 }
 
-/// Rows one transcript entry takes, including its trailing blank row.
+/// Rows one transcript entry takes.
 fn message_height(rows: &[u16]) -> u32 {
-    rows.iter().map(|h| *h as u32).sum::<u32>().max(1) + 1
+    rows.iter().map(|h| *h as u32).sum::<u32>().max(1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -523,7 +553,6 @@ struct TabUi {
     total_cached: u64,
     last_cache_pct: Option<f64>,
     stream_chars: u64,
-    stream_buf: String,
     thinking_buf: String,
     last_tps: f64,
     ctx_chars: u64,
@@ -562,7 +591,7 @@ impl WrapCache {
     }
 
     fn measure(&mut self, line: &TurnLine, width: u16, show_thinking: bool) {
-        let rows = row_heights(line.rows(show_thinking).into_iter(), width);
+        let rows = row_heights(line.entry_rows(show_thinking).into_iter(), width);
         let height = message_height(&rows);
         self.heights.push(height);
         self.rows.push(rows);
@@ -592,7 +621,7 @@ impl WrapCache {
                 } else {
                     0
                 };
-                let rows = lines[i].rows(show_thinking).into_iter().skip(kept);
+                let rows = lines[i].entry_rows(show_thinking).into_iter().skip(kept);
                 self.rows[i].truncate(kept);
                 self.rows[i].extend(row_heights(rows, width));
                 let h = message_height(&self.rows[i]);
@@ -650,7 +679,6 @@ impl TabUi {
             total_cached: 0,
             last_cache_pct: None,
             stream_chars: 0,
-            stream_buf: String::new(),
             thinking_buf: String::new(),
             last_tps: 0.0,
             ctx_chars: 0,
@@ -830,7 +858,6 @@ struct App {
     total_cached: u64,
     last_cache_pct: Option<f64>,
     stream_chars: u64,
-    stream_buf: String,
     thinking_buf: String,
     show_thinking: bool,
     last_tps: f64,
@@ -953,7 +980,6 @@ impl App {
             total_cached: 0,
             last_cache_pct: None,
             stream_chars: 0,
-            stream_buf: String::new(),
             thinking_buf: String::new(),
             show_thinking: false,
             last_tps: 0.0,
@@ -1035,7 +1061,6 @@ impl App {
         std::mem::swap(&mut self.total_cached, &mut t.total_cached);
         std::mem::swap(&mut self.last_cache_pct, &mut t.last_cache_pct);
         std::mem::swap(&mut self.stream_chars, &mut t.stream_chars);
-        std::mem::swap(&mut self.stream_buf, &mut t.stream_buf);
         std::mem::swap(&mut self.thinking_buf, &mut t.thinking_buf);
         std::mem::swap(&mut self.last_tps, &mut t.last_tps);
         std::mem::swap(&mut self.ctx_chars, &mut t.ctx_chars);
@@ -1142,7 +1167,6 @@ impl App {
         self.total_out = 0;
         self.total_cached = 0;
         self.last_cache_pct = None;
-        self.stream_buf.clear();
         self.thinking_buf.clear();
         self.ctx_chars = 0;
         self.queued_images.clear();
@@ -1186,20 +1210,30 @@ impl App {
         }
     }
 
-    async fn finalize_tab(&mut self, sid: Uuid) {
+    /// A turn's task has ended and its events have been applied. The stored
+    /// transcript is only read back when events were dropped; reloading it
+    /// otherwise would lose the turn's closing status lines.
+    async fn finalize_tab(&mut self, sid: Uuid, reload: bool, error: Option<String>) {
         let was_active = sid == self.session.id;
         if !was_active {
             self.enter_hidden_tab(sid);
         }
         if self.session.id == sid {
-            let sess = self.session.clone();
-            let _ = self.load_transcript(&sess).await;
+            if reload {
+                let sess = self.session.clone();
+                let _ = self.load_transcript(&sess).await;
+            }
+            // Some failures, such as a refused image, send no event.
+            if let Some(error) = error {
+                if reload || self.lines.back().is_none_or(|l| l.kind != "error") {
+                    self.push("error", error);
+                }
+            }
             self.busy = false;
             if matches!(self.status.as_str(), "working" | "tool" | "streaming") {
                 self.status = "ready".into();
             }
             self.turn_started = None;
-            self.stream_buf.clear();
             self.thinking_buf.clear();
         }
         if !was_active {
@@ -1483,15 +1517,16 @@ impl App {
             }
             "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/providers" => {
-                self.push("cmd", "providers — pick in /connect, switch with /models:");
+                let mut out = vec!["providers — pick in /connect, switch with /models:".into()];
                 for id in self.agent.providers.ids() {
                     let mark = if id == self.session.provider {
                         "●"
                     } else {
                         " "
                     };
-                    self.push("cmd", format!("  {mark} {id}"));
+                    out.push(format!("  {mark} {id}"));
                 }
+                self.push("cmd", out.join("\n"));
             }
             "/goal" => {
                 let cur = self.session.system_extra.clone();
@@ -1585,49 +1620,41 @@ impl App {
                 }
             }
             "/doctor" => {
-                self.push("cmd", format!("hadal {}", env!("CARGO_PKG_VERSION")));
-                self.push("cmd", format!("home:      {}", self.paths.home.display()));
-                self.push(
-                    "cmd",
-                    format!("config:    {}", self.paths.config_file.display()),
-                );
-                self.push(
-                    "cmd",
-                    format!("db:        {}", self.paths.db_file.display()),
-                );
-                self.push(
-                    "cmd",
-                    format!("workspace: {}", self.agent.ctx.workspace.display()),
-                );
                 let (provider, model) = &self.agent.default_route;
-                self.push("cmd", format!("route:     {provider}/{model}"));
-                self.push(
-                    "cmd",
+                let mut out = vec![
+                    format!("hadal {}", env!("CARGO_PKG_VERSION")),
+                    format!("home:      {}", self.paths.home.display()),
+                    format!("config:    {}", self.paths.config_file.display()),
+                    format!("db:        {}", self.paths.db_file.display()),
+                    format!("workspace: {}", self.agent.ctx.workspace.display()),
+                    format!("route:     {provider}/{model}"),
                     format!("providers: {} registered", self.agent.providers.ids().len()),
-                );
+                ];
                 if let Some(skills) = &self.agent.ctx.skills {
-                    self.push("cmd", format!("skills:    {}", skills.len()));
+                    out.push(format!("skills:    {}", skills.len()));
                 }
+                let mut failed = None;
                 match SqliteStore::open(&self.paths.db_file) {
-                    Ok(store) => self.push(
-                        "cmd",
-                        format!(
-                            "sqlite fts5: {}",
-                            if store.fts_enabled() { "yes" } else { "no" }
-                        ),
-                    ),
-                    Err(e) => self.push("error", format!("database: {e}")),
+                    Ok(store) => out.push(format!(
+                        "sqlite fts5: {}",
+                        if store.fts_enabled() { "yes" } else { "no" }
+                    )),
+                    Err(e) => failed = Some(format!("database: {e}")),
+                }
+                self.push("cmd", out.join("\n"));
+                if let Some(e) = failed {
+                    self.push("error", e);
                 }
             }
             "/quit" | "/exit" => {
                 self.quit = true;
             }
             "/help" => {
-                self.push("cmd", "commands (Ctrl+P opens this list anywhere):");
-                for (c, d) in COMMANDS {
-                    self.push("cmd", format!("  {c:<12} {d}"));
-                }
-                self.push("cmd", "keys: Ctrl+P palette · F2 models · Ctrl+M models · Ctrl+Tab tabs · Ctrl+W close view · Ctrl+Shift+T restore · /effort · ↑↓ scroll");
+                let mut out = vec!["commands (Ctrl+P opens this list anywhere):".into()];
+                out.extend(COMMANDS.iter().map(|(c, d)| format!("  {c:<12} {d}")));
+                out.push("keys: Ctrl+P palette · F2 models · ↑↓ scroll".into());
+                out.push("tabs: Ctrl+Tab next · Ctrl+W close · Ctrl+Shift+T restore".into());
+                self.push("cmd", out.join("\n"));
             }
             other => {
                 self.push("error", format!("unknown command '{other}' — /help"));
@@ -2762,7 +2789,7 @@ impl App {
     fn push(&mut self, kind: &'static str, text: impl Into<String>) {
         let text = text.into();
         match kind {
-            "user" | "assistant" | "tool-result" => {
+            "user" | "assistant" | "tool-result" | "tool-error" => {
                 self.ctx_chars += text.len() as u64;
             }
             _ => {}
@@ -2774,6 +2801,21 @@ impl App {
         }
         // Bottom anchoring is derived from wrapped heights at draw time, so a
         // growing tail stays on screen without touching the manual scroll.
+    }
+
+    /// Show paths inside the workspace relative to it.
+    fn short_paths(&self, text: &str) -> String {
+        let workspace = &self.agent.ctx.workspace;
+        let canonical = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.clone());
+        let mut out = text.to_string();
+        for dir in [&canonical, workspace] {
+            let dir = dir.display().to_string();
+            let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir);
+            out = out.replace(&format!("{dir}{}", std::path::MAIN_SEPARATOR), "");
+        }
+        out
     }
 
     async fn load_transcript(&mut self, session: &Session) -> Result<()> {
@@ -2801,13 +2843,14 @@ impl App {
                         self.push("image", hadal_core::attachment::placeholder(a));
                     }
                     for call in m.tool_calls {
-                        self.push(
-                            "tool",
-                            format!("{} {}", call.name, truncate(&call.arguments, 180)),
-                        );
+                        let args = serde_json::from_str(&call.arguments).unwrap_or_default();
+                        self.push("tool", tool_line(&call.name, &args));
                     }
                 }
-                Role::Tool => self.push("tool-result", m.content),
+                Role::Tool => {
+                    let output = self.short_paths(&m.content);
+                    self.push("tool-result", output);
+                }
                 Role::System => {}
             }
         }
@@ -3402,7 +3445,11 @@ impl App {
         };
         // The transcript pane, never the whole terminal: the 32-column session
         // sidebar is reserved before any wrapping or scroll arithmetic.
-        let pane = widths[0];
+        let mut pane = widths[0];
+        if !self.lines.is_empty() {
+            // Keep the last line off the input box.
+            pane.height = pane.height.saturating_sub(1);
+        }
         self.body_top.set(pane.y);
         self.body_view_rows.set(pane.height);
         if self.lines.is_empty() {
@@ -3459,12 +3506,12 @@ impl App {
                     }
                     if let Some(l) = self.lines.get(i) {
                         if l.collapsible() {
-                            block_rows.push((row.min(u16::MAX as u32) as u16, i));
+                            let header = row + u32::from(l.spaced());
+                            block_rows.push((header.min(u16::MAX as u32) as u16, i));
                         }
                         let skip = if i == start { hidden } else { 0 };
                         text.lines
-                            .extend(l.rows(self.show_thinking).into_iter().skip(skip));
-                        text.lines.push(Line::from(""));
+                            .extend(l.entry_rows(self.show_thinking).into_iter().skip(skip));
                     }
                     row += cache.heights[i];
                     i += 1;
@@ -3669,6 +3716,9 @@ impl App {
                 .map(|(_, d)| *d)
                 .unwrap_or("")
         };
+        let w = 72u16.min(body_area.width.saturating_sub(2));
+        // One row per command: the border and name column take 16 cells.
+        let room = (w as usize).saturating_sub(16);
         let mut text = Text::default();
         for (i, c) in shown.iter().enumerate() {
             let sel = i == self.slash_index;
@@ -3682,11 +3732,13 @@ impl App {
             };
             text.lines.push(Line::from(vec![
                 Span::styled(format!(" {c:<12}"), style),
-                Span::styled(format!(" {}", desc(c)), Style::default().fg(palette::MUTED)),
+                Span::styled(
+                    format!(" {}", crate::picker::truncate(desc(c), room)),
+                    Style::default().fg(palette::MUTED),
+                ),
             ]));
         }
         let h = (shown.len() as u16 + 2).min(10);
-        let w = 58u16.min(body_area.width.saturating_sub(2));
         if body_area.height < h + 1 || w < 20 {
             return;
         }
@@ -3698,13 +3750,11 @@ impl App {
         };
         frame.render_widget(ClearWidget, rect);
         frame.render_widget(
-            Paragraph::new(text)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(palette::ACCENT)),
-                )
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(text).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette::ACCENT)),
+            ),
             rect,
         );
     }
@@ -3712,12 +3762,11 @@ impl App {
     fn draw_completion(&self, _frame: &mut Frame<'_>, _area: Rect) {}
 
     fn dialog_rect(&self, area: Rect) -> Rect {
-        // OpenCode: width 88 (size "large") capped at term_width-2;
-        // top gap = height/4 (not centered vertically).
+        // As wide and tall as the model and provider pickers.
         let w = 88u16.min(area.width.saturating_sub(2)).max(1);
         let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height / 4;
-        let h = area.height.saturating_sub(y + 1).max(1);
+        let h = (area.height / 2 + 1).max(8).min(area.height).max(1);
+        let y = crate::picker::above_editor(area, area.y + area.height / 4, h);
         Rect {
             x,
             y,
@@ -3791,8 +3840,12 @@ impl App {
             if models.is_empty() && !pc.default_model.is_empty() {
                 models.push(pc.default_model.clone());
             }
+            // The model in use stays listed, even for an endpoint that names none.
+            if *pid == self.session.provider && !models.contains(&self.session.model) {
+                models.insert(0, self.session.model.clone());
+            }
             for mid in models {
-                if seen.insert((pid.clone(), mid.clone())) {
+                if !mid.is_empty() && seen.insert((pid.clone(), mid.clone())) {
                     entries.push((pid.clone(), mid, pid.clone()));
                 }
             }
@@ -4150,7 +4203,8 @@ impl App {
             .min(area.height.saturating_sub(2))
             .max(6);
         let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height.saturating_sub(h) / 2;
+        let centred = area.y + area.height.saturating_sub(h) / 2;
+        let y = crate::picker::above_editor(area, centred, h);
         let panel = Rect {
             x,
             y,
@@ -4541,27 +4595,20 @@ impl App {
             *self.picker_hits.borrow_mut() = hits;
             return;
         }
-        // OpenCode backdrop: RGBA(0,0,0,150) — we approximate by blanking
-        // outside cells to black (terminal alpha compositing equivalent).
         let rect = self.dialog_rect(area);
-        let buf = frame.buffer_mut();
-        for yy in area.y..area.y + area.height {
-            for xx in area.x..area.x + area.width {
-                let inside = xx >= rect.x
-                    && xx < rect.x + rect.width
-                    && yy >= rect.y
-                    && yy < rect.y + rect.height;
-                if !inside {
-                    let cell = &mut buf[(xx, yy)];
-                    cell.set_symbol(" ");
-                    cell.set_style(Style::default().bg(Color::Black));
-                }
-            }
-        }
-        // Borderless panel on theme background (black), 1-cell top padding.
-        let panel = Block::default().style(Style::default().bg(Color::Black).fg(palette::MUTED));
         frame.render_widget(ClearWidget, rect);
-        frame.render_widget(panel, rect);
+        frame.render_widget(
+            Block::default().style(Style::default().fg(palette::MUTED)),
+            rect,
+        );
+        let title = match self.dialog {
+            Dialog::Palette => "Commands",
+            Dialog::AccountLabel => "Account label",
+            Dialog::ConnectKey => "API key",
+            Dialog::Goal => "Session goal",
+            _ => "",
+        };
+        crate::picker::frame_panel(frame, rect, title);
         let inner = Rect {
             x: rect.x + 3,
             y: rect.y + 1,
@@ -4629,13 +4676,6 @@ impl App {
         }
         // Header: search input replaces title (new-designs), esc at right.
         let items = self.dialog_items();
-        let title = match self.dialog {
-            Dialog::Models => "Select model",
-            Dialog::ConnectProvider => "Connect a provider",
-            Dialog::Palette => "Commands",
-            _ => "",
-        };
-        let _ = title;
         let limit = (area.height / 2).saturating_sub(6).max(1) as usize;
         let list_h = limit.min(inner.height.saturating_sub(4) as usize).max(1);
         if self.dialog_index >= items.len() && !items.is_empty() {
@@ -4710,6 +4750,9 @@ impl App {
                 } else {
                     Style::default().fg(palette::MUTED)
                 };
+                // One row per entry: cut the description to what is left.
+                let room = (inner.width as usize).saturating_sub(label.chars().count() + 4);
+                let hint = crate::picker::truncate(hint, room);
                 spans.push(Span::styled(format!("  {hint}"), hs));
             }
             text.lines.push(Line::from(spans));
@@ -5043,67 +5086,75 @@ impl App {
     }
 
     fn draw_approval(&self, frame: &mut Frame<'_>, area: Rect, item: &ApprovalItem) {
-        let w = (area.width.saturating_sub(8)).min(92);
-        let h = 9u16;
-        let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height.saturating_sub(h) / 2;
+        let width = area.width.saturating_sub(4).min(92);
+        let inner = width.saturating_sub(4).max(1);
+        let high = hadal_core::agent::smart_is_high_risk(&item.req.name, &item.req.arguments);
+        let muted = Style::default().fg(palette::MUTED);
+        let accent = Style::default()
+            .fg(palette::ACCENT)
+            .add_modifier(Modifier::BOLD);
+        let rows = |line: &Line<'static>| {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner)
+        };
+
+        let head = [
+            Line::from(vec![
+                Span::styled(format!("Allow {}?", item.req.name), accent),
+                Span::styled(if high { "  high risk" } else { "" }, muted),
+            ]),
+            Line::from(""),
+        ];
+        let foot = [
+            Line::from(""),
+            Line::from(Span::styled(item.req.reason.clone(), muted)),
+            Line::from(vec![
+                Span::styled("[y] Allow", accent),
+                Span::raw("   "),
+                Span::styled("[n] Deny", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled("   Enter allows · Esc denies", muted),
+            ]),
+        ];
+        // Everything the call will do, as much of it as the screen can hold.
+        // The keys always stay visible.
+        let fixed: usize = head.iter().chain(&foot).map(&rows).sum();
+        let room = (area.height as usize).saturating_sub(fixed + 2).max(1);
+        let details = call_details(&item.req.arguments);
+        let total: usize = details.iter().map(|l| rows(l)).sum();
+        let mut body = Vec::new();
+        let mut used = 0;
+        for line in details {
+            let n = rows(&line);
+            if used + n > room.saturating_sub(usize::from(total > room)) {
+                break;
+            }
+            used += n;
+            body.push(line);
+        }
+        if total > used {
+            body.push(Line::from(Span::styled(
+                format!("… {} more rows not shown", total - used),
+                accent,
+            )));
+            used += 1;
+        }
+
+        let height = ((fixed + used + 2) as u16).min(area.height);
         let rect = Rect {
-            x,
-            y,
-            width: w,
-            height: h,
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
         };
         frame.render_widget(ClearWidget, rect);
-        let risk = if hadal_core::agent::smart_is_high_risk(&item.req.name, &item.req.arguments) {
-            "high risk"
-        } else {
-            "tool call"
-        };
-        let mut text = Text::default();
-        text.lines.push(Line::from(vec![
-            Span::styled(
-                "Approve? ",
-                Style::default()
-                    .fg(palette::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(risk.to_string(), Style::default().fg(palette::MUTED)),
-        ]));
-        text.lines.push(Line::from(""));
-        text.lines.push(Line::from(format!(
-            "{} {}",
-            item.req.name,
-            truncate(&item.req.arguments.to_string(), 220)
-        )));
-        text.lines.push(Line::from(Span::styled(
-            item.req.reason.clone(),
-            Style::default().fg(palette::MUTED),
-        )));
-        text.lines.push(Line::from(""));
-        text.lines.push(Line::from(vec![
-            Span::styled(
-                "[y] Allow",
-                Style::default()
-                    .fg(palette::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("    "),
-            Span::styled(
-                "[n] Deny",
-                Style::default()
-                    .fg(palette::TEXT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "    · Enter allow · Esc deny",
-                Style::default().fg(palette::MUTED),
-            ),
-        ]));
+        let text: Vec<Line> = head.into_iter().chain(body).chain(foot).collect();
         frame.render_widget(
             Paragraph::new(text)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
+                        .padding(ratatui::widgets::Padding::horizontal(1))
                         .border_style(Style::default().fg(palette::ACCENT)),
                 )
                 .wrap(Wrap { trim: false }),
@@ -5360,6 +5411,7 @@ async fn run_loop(
         tokio::task::JoinHandle<hadal_core::Result<Uuid>>,
     > = std::collections::HashMap::new();
     let mut event_rx = app.bus.subscribe();
+    let mut lagged = false;
     // The branch is a subprocess (~50 ms). Resolve it off the draw path and
     // refresh it every five seconds instead of after every turn.
     let (git_tx, mut git_rx) = mpsc::channel::<Option<String>>(4);
@@ -5444,11 +5496,21 @@ async fn run_loop(
                 Err(_) => break,
             }
         }
+        // Taken before the events are drained: a turn that has ended by now
+        // has sent all of them.
+        let finished: Vec<Uuid> = turn_handles
+            .iter()
+            .filter(|(_, h)| h.is_finished())
+            .map(|(sid, _)| *sid)
+            .collect();
         loop {
             let ev = match event_rx.try_recv() {
                 Ok(ev) => ev,
                 Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    lagged = true;
+                    continue;
+                }
                 Err(broadcast::error::TryRecvError::Closed) => break,
             };
             if let AgentEvent::TurnStarted {
@@ -5479,7 +5541,6 @@ async fn run_loop(
                     app.busy = true;
                     app.status = "streaming".into();
                     app.stream_chars += text.len() as u64;
-                    app.stream_buf.push_str(&text);
                     if matches!(app.lines.back().map(|l| l.kind), Some("assistant-stream")) {
                         if let Some(last) = app.lines.back_mut() {
                             last.text.push_str(&text);
@@ -5520,23 +5581,21 @@ async fn run_loop(
                         app.push("thinking", app.thinking_buf.clone());
                     }
                     app.thinking_buf.clear();
-                    app.push(
-                        "tool",
-                        format!("{} {}", name, truncate(&arguments.to_string(), 360)),
-                    );
+                    app.push("tool", tool_line(&name, &arguments));
                     app.status = "tool".into();
                 }
                 AgentEvent::ToolResult {
-                    name,
-                    output,
-                    is_error,
-                    duration_ms,
-                    ..
+                    output, is_error, ..
                 } => {
                     needs_draw = true;
+                    let output = app.short_paths(&truncate(output.trim(), 2000));
                     app.push(
-                        if is_error { "error" } else { "tool-result" },
-                        format!("{name} ({duration_ms}ms): {}", truncate(output.trim(), 600)),
+                        if is_error {
+                            "tool-error"
+                        } else {
+                            "tool-result"
+                        },
+                        output,
                     );
                 }
                 AgentEvent::Usage { usage, .. } => {
@@ -5562,45 +5621,35 @@ async fn run_loop(
                         app.push("thinking", app.thinking_buf.clone());
                     }
                     app.thinking_buf.clear();
-                    if !app.stream_buf.trim().is_empty() {
-                        if matches!(app.lines.back().map(|l| l.kind), Some("assistant-stream")) {
-                            if let Some(last) = app.lines.back_mut() {
-                                last.kind = "assistant";
-                            }
-                        } else {
-                            app.push("assistant", app.stream_buf.clone());
-                        }
-                    } else {
-                        let sess = app.session.clone();
-                        if let Ok(msgs) = agent.store.list_messages(sess.id).await {
-                            for m in msgs.iter().rev().take(4) {
-                                if m.role == Role::Assistant && !m.content.trim().is_empty() {
-                                    app.push("assistant", m.content.clone());
-                                    break;
-                                }
-                            }
+                    if let Some(last) = app.lines.back_mut() {
+                        if last.kind == "assistant-stream" {
+                            last.kind = "assistant";
                         }
                     }
-                    app.stream_buf.clear();
                     app.busy = false;
                     app.status = "ready".into();
                     if duration_ms > 0 {
                         app.last_tps = usage.output_tokens as f64 / (duration_ms as f64 / 1000.0);
                     }
                     app.turn_started = None;
+                    let s = if steps == 1 { "" } else { "s" };
                     app.push(
                         "system",
                         if app.last_tps > 0.0 {
-                            format!("done · {duration_ms}ms · {steps} steps · {} in / {} out · {:.0} tok/s", usage.input_tokens, usage.output_tokens, app.last_tps)
+                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out · {:.0} tok/s", usage.input_tokens, usage.output_tokens, app.last_tps)
                         } else {
-                            format!("done · {duration_ms}ms · {steps} steps · {} in / {} out", usage.input_tokens, usage.output_tokens)
+                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out", usage.input_tokens, usage.output_tokens)
                         },
                     );
                 }
                 AgentEvent::Error { message, .. } => {
                     needs_draw = true;
                     app.busy = false;
-                    app.status = "error".into();
+                    app.status = match app.status.as_str() {
+                        "stopping" => "stopped",
+                        _ => "error",
+                    }
+                    .into();
                     app.turn_started = None;
                     app.push("error", message);
                 }
@@ -5616,6 +5665,20 @@ async fn run_loop(
                 }
             }
             app.exit_hidden_tab();
+        }
+        for sid in finished {
+            if let Some(h) = turn_handles.remove(&sid) {
+                let error = match h.await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(format!("turn crashed: {e}")),
+                };
+                app.finalize_tab(sid, lagged, error).await;
+                needs_draw = true;
+            }
+        }
+        if turn_handles.is_empty() {
+            lagged = false;
         }
 
         if needs_draw && (typed || !app.busy || last_draw.elapsed() >= Duration::from_millis(33)) {
@@ -5915,7 +5978,9 @@ async fn run_loop(
                                 let scroll = app.chat_scroll.get();
                                 for (trow, li) in rows_snapshot {
                                     let screen_row = body_top + trow.saturating_sub(scroll);
-                                    if row == screen_row && col < area_now.width.saturating_sub(34)
+                                    if trow >= scroll
+                                        && row == screen_row
+                                        && col < area_now.width.saturating_sub(34)
                                     {
                                         if let Some(line) = app.lines.get_mut(li) {
                                             if line.collapsible() {
@@ -6933,7 +6998,6 @@ async fn run_loop(
                                 for a in &attachments {
                                     app.push("image", hadal_core::attachment::placeholder(a));
                                 }
-                                app.stream_buf.clear();
                                 app.stream_chars = 0;
                                 app.busy = true;
                                 app.status = "working".into();
@@ -7050,18 +7114,6 @@ async fn run_loop(
                 }
                 _ => {}
             }
-        }
-        let finished: Vec<Uuid> = turn_handles
-            .iter()
-            .filter(|(_, h)| h.is_finished())
-            .map(|(sid, _)| *sid)
-            .collect();
-        for sid in finished {
-            if let Some(h) = turn_handles.remove(&sid) {
-                let _ = h.await;
-            }
-            app.finalize_tab(sid).await;
-            needs_draw = true;
         }
     }
     for (_, h) in turn_handles {
@@ -7393,6 +7445,90 @@ fn draw_splash(frame: &mut Frame<'_>, area: Rect) {
             )));
         }
         frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), hints);
+    }
+}
+
+/// One transcript line for a tool call: its name and what it acts on.
+fn tool_line(name: &str, args: &serde_json::Value) -> String {
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let subject = match (text("command"), text("url"), text("query"), text("path")) {
+        (Some(command), ..) => command.to_string(),
+        (_, Some(url), ..) => url.to_string(),
+        (_, _, Some(query), path) => {
+            format!(
+                "{query}{}",
+                path.map(|p| format!(" in {p}")).unwrap_or_default()
+            )
+        }
+        (.., Some(path)) => path.to_string(),
+        _ if args.as_object().is_none_or(|o| o.is_empty()) => String::new(),
+        _ => args.to_string(),
+    };
+    format!("{name}  {}", truncate(subject.trim(), 360))
+}
+
+/// Every argument of a tool call, laid out to be read before approving it.
+fn call_details(args: &serde_json::Value) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    add_details(&mut out, args, "");
+    out
+}
+
+fn add_details(out: &mut Vec<Line<'static>>, value: &serde_json::Value, indent: &str) {
+    let Some(object) = value.as_object() else {
+        out.extend(split_rows(&format!("{indent}{value}"), Style::default()));
+        return;
+    };
+    // The command or target first, then whatever goes into it.
+    let lead = ["command", "path", "method", "url", "old_text"];
+    let first = lead.iter().filter_map(|k| object.get_key_value(*k));
+    let rest = object.iter().filter(|(k, _)| !lead.contains(&k.as_str()));
+    for (key, value) in first.chain(rest) {
+        let sign = match key.as_str() {
+            "old_text" => Some("- "),
+            "new_text" => Some("+ "),
+            _ => None,
+        };
+        match (value, sign) {
+            (serde_json::Value::String(text), Some(sign)) => {
+                for line in text.lines() {
+                    let style = Style::default().fg(palette::MUTED);
+                    let style = if sign == "+ " {
+                        Style::default()
+                    } else {
+                        style
+                    };
+                    out.extend(split_rows(&format!("{indent}{sign}{line}"), style));
+                }
+            }
+            (serde_json::Value::String(text), None) if key == "command" => {
+                out.extend(split_rows(&format!("{indent}$ {text}"), Style::default()));
+            }
+            (serde_json::Value::String(text), None) if text.contains('\n') => {
+                out.extend(split_rows(&format!("{indent}{key}:"), Style::default()));
+                let body = text.lines().map(|l| format!("{indent}  {l}"));
+                out.extend(split_rows(
+                    &body.collect::<Vec<_>>().join("\n"),
+                    Style::default(),
+                ));
+            }
+            (serde_json::Value::String(text), None) => {
+                out.extend(split_rows(
+                    &format!("{indent}{key}: {text}"),
+                    Style::default(),
+                ));
+            }
+            (serde_json::Value::Array(items), _) => {
+                out.extend(split_rows(&format!("{indent}{key}:"), Style::default()));
+                for item in items {
+                    add_details(out, item, &format!("{indent}  "));
+                }
+            }
+            _ => out.extend(split_rows(
+                &format!("{indent}{key}: {value}"),
+                Style::default(),
+            )),
+        }
     }
 }
 
@@ -7760,6 +7896,51 @@ mod tests {
         (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    #[test]
+    fn a_result_sits_under_its_call_and_says_something() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("tool", "shell  echo hi");
+        app.push(
+            "tool-result",
+            "exit_code: 0\nduration_ms: 3\n--- stdout ---\nhi\n",
+        );
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows = screen(&terminal);
+        let call = rows
+            .iter()
+            .position(|r| r.contains("shell  echo hi"))
+            .unwrap();
+        assert!(rows[call + 1].contains("▸ hi"), "{}", rows[call + 1]);
+    }
+
+    #[test]
+    fn tool_calls_read_as_text_not_json() {
+        let args = serde_json::json!({"command": "echo hi"});
+        assert_eq!(tool_line("shell", &args), "shell  echo hi");
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_text": "one", "new_text": "two"}],
+        });
+        assert_eq!(tool_line("apply_patch", &args), "apply_patch  a.txt");
+        let shown: Vec<String> = call_details(&args).iter().map(|l| l.to_string()).collect();
+        assert_eq!(shown, ["path: a.txt", "edits:", "  - one", "  + two"]);
+    }
+
+    #[test]
+    fn finishing_a_turn_keeps_what_its_events_put_on_screen() {
+        let (mut app, _) = test_app();
+        app.lines.clear();
+        app.push("assistant", "the reply");
+        app.push("system", "done · 5ms");
+        let sid = app.session.id;
+        let rt = test_runtime();
+        rt.block_on(app.finalize_tab(sid, false, None));
+        rt.block_on(app.finalize_tab(sid, false, Some("boom".into())));
+        let lines: Vec<_> = app.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ["the reply", "done · 5ms", "boom"]);
     }
 
     #[test]
