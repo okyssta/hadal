@@ -3,35 +3,33 @@
 ## Workflows
 
 - `.github/workflows/ci.yml` runs on pushes to `main`, pull requests and manual
-  dispatch. It runs `cargo test --workspace --locked` and a release build of
-  `hadal-cli`.
-- `.github/workflows/release.yml` runs on tags matching `v*` and manual
-  dispatch. It builds the CLI matrix (Linux x86_64/ARM64, macOS Intel/Apple
-  Silicon, Windows x86_64), stages a tarball or zip with `hadal`, `README.md`
-  and `LICENSE`, publishes SHA-256 files, and attaches them to the GitHub
-  release.
+  dispatch. It runs `cargo test --workspace`, builds the release binary, stages
+  the tarball and runs `scripts/smoke-release.sh`.
+- `.github/workflows/release.yml` runs on `v*` tags and manual dispatch. It
+  builds the `hadal` CLI for Linux x86_64/ARM64, macOS Intel/Apple Silicon and
+  Windows x86_64, writes a SHA-256 file per archive, and publishes them to the
+  GitHub release.
 
 ## One-line install
 
+The public repository needs no token and no `sudo`:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+curl -fsSL https://www.hadal.run/install.sh | sh
 ```
 
-```powershell
-irm https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.ps1 | iex
-```
-
-The installers select the asset for the current OS/architecture, verify the
-published SHA-256, and put `hadal` on `PATH`. `scripts/install-remote.sh` is the
-same flow for a private repository with `GH_TOKEN`.
+It selects the latest release asset for your OS/architecture, verifies the
+published SHA-256, and installs `hadal` into `~/.local/bin` (override with
+`HADAL_INSTALL_DIR`). Pin a release with `HADAL_VERSION=v0.1.0`. On Windows,
+use `scripts/install.ps1` instead.
 
 ## Manual build
 
 ```bash
+# Release binary (what the release workflow ships)
+cargo build --release --locked -p hadal-cli
+
+# Versioned tarball with docs, then a fresh-extraction smoke test
 ./scripts/package.sh
 ./scripts/smoke-release.sh
 ```
-
-`package.sh` builds `hadal-cli`, stages the binary with the docs, and writes
-`dist/hadal-<version>-<host>.tar.gz` plus its SHA-256. Only the CLI matrix is
-packaged; there is no server, desktop or mobile artifact.

@@ -1,6 +1,6 @@
 # Hadal one-line installer for Windows (PowerShell).
 #
-#   irm https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.ps1 | iex
+#   irm https://www.hadal.run/install.ps1 | iex
 #
 # Downloads the latest GitHub release zip for Windows x86_64, verifies its
 # SHA-256, extracts `hadal.exe`, and installs it to

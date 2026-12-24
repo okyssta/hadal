@@ -21,6 +21,7 @@ body:
       label: Surface
       options:
         - Terminal UI
+        - CLI commands
         - Providers / models
         - Tools / plugins / MCP
         - Sessions / storage

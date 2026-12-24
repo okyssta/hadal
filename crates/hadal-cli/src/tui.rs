@@ -321,6 +321,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/status", "tokens · cache · TPS · context"),
     ("/backup", "write a SQLite snapshot of sessions and memory"),
     ("/doctor", "check config, providers, database and skills"),
+    (
+        "/update",
+        "check for updates and install the latest release",
+    ),
     ("/quit", "exit"),
 ];
 const COMMAND_SUFFIX: &[&str] = &[
@@ -343,6 +347,7 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/status",
     "/backup",
     "/doctor",
+    "/update",
     "/quit",
 ];
 
@@ -643,6 +648,13 @@ impl TabUi {
     }
 }
 
+enum UpdateEvent {
+    /// A background startup check found a newer release.
+    Notice(String),
+    /// A `/update` check or install finished.
+    Result(std::result::Result<crate::update::UpdateRun, String>),
+}
+
 /// Centered modal dialogs, OpenCode-style. Only one is open at a time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialog {
@@ -875,6 +887,11 @@ struct App {
     pending_action: Option<String>,
     /// Images attached for the next message in the active tab.
     queued_images: Vec<Attachment>,
+    // self-update checks and installs
+    update_tx: mpsc::UnboundedSender<UpdateEvent>,
+    update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
+    update_available: Option<String>,
+    update_in_flight: bool,
 }
 
 impl App {
@@ -898,6 +915,7 @@ impl App {
         if !tabs.iter().any(|s| s.id == session.id) {
             tabs.push(session.clone());
         }
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
         Self {
             agent,
             paths,
@@ -988,6 +1006,76 @@ impl App {
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
             queued_images: Vec::new(),
+            update_tx,
+            update_rx,
+            update_available: None,
+            update_in_flight: false,
+        }
+    }
+
+    fn start_update(&mut self, check_only: bool) {
+        if self.update_in_flight {
+            self.push("cmd", "an update check is already running");
+            return;
+        }
+        self.update_in_flight = true;
+        self.push(
+            "cmd",
+            if check_only {
+                "checking for updates…"
+            } else {
+                "checking for updates and installing…"
+            },
+        );
+        let tx = self.update_tx.clone();
+        tokio::spawn(async move {
+            let res = crate::update::run_update(check_only, false)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateEvent::Result(res));
+        });
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Notice(version) => {
+                if self.update_available.as_deref() != Some(version.as_str()) {
+                    self.push(
+                        "system",
+                        format!("update available: hadal {version} · run /update to install"),
+                    );
+                    self.update_available = Some(version);
+                }
+            }
+            UpdateEvent::Result(res) => {
+                self.update_in_flight = false;
+                match res {
+                    Ok(crate::update::UpdateRun::UpToDate { version }) => {
+                        self.update_available = None;
+                        self.push("cmd", format!("hadal {version} is up to date"));
+                    }
+                    Ok(crate::update::UpdateRun::Available { current, latest }) => {
+                        self.push(
+                            "system",
+                            format!(
+                                "update available: hadal {current} -> {latest} · run /update to install"
+                            ),
+                        );
+                        self.update_available = Some(latest);
+                    }
+                    Ok(crate::update::UpdateRun::Updated { from, to, path }) => {
+                        self.update_available = None;
+                        self.push(
+                            "system",
+                            format!(
+                                "updated hadal {from} -> {to} ({}) · restart hadal to use the new version",
+                                path.display()
+                            ),
+                        );
+                    }
+                    Err(e) => self.push("error", format!("update failed: {e}")),
+                }
+            }
         }
     }
 
@@ -1355,7 +1443,7 @@ impl App {
                     if provider == "__custom__" {
                         self.start_custom_endpoint();
                     } else {
-                        let ready = self.agent.providers.get(&provider).is_some();
+                        let ready = self.agent.providers.ready_ids().contains(&provider);
                         self.connect_target = Some(provider.clone());
                         self.connect_add = !ready;
                         self.dialog_query.clear();
@@ -1459,7 +1547,7 @@ impl App {
             "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/providers" => {
                 self.push("cmd", "providers — pick in /connect, switch with /models:");
-                for id in self.agent.providers.ids() {
+                for id in self.agent.providers.ready_ids() {
                     let mark = if id == self.session.provider {
                         "●"
                     } else {
@@ -1578,7 +1666,10 @@ impl App {
                 self.push("cmd", format!("route:     {provider}/{model}"));
                 self.push(
                     "cmd",
-                    format!("providers: {} registered", self.agent.providers.ids().len()),
+                    format!(
+                        "providers: {} connected",
+                        self.agent.providers.ready_ids().len()
+                    ),
                 );
                 if let Some(skills) = &self.agent.ctx.skills {
                     self.push("cmd", format!("skills:    {}", skills.len()));
@@ -1594,6 +1685,7 @@ impl App {
                     Err(e) => self.push("error", format!("database: {e}")),
                 }
             }
+            "/update" => self.start_update(false),
             "/quit" | "/exit" => {
                 self.quit = true;
             }
@@ -3134,6 +3226,12 @@ impl App {
                 Style::default().fg(palette::MUTED),
             ));
         }
+        if let Some(version) = &self.update_available {
+            left_spans.push(Span::styled(
+                format!("  ↑ {version} · /update"),
+                Style::default().fg(palette::ACCENT),
+            ));
+        }
         frame.render_widget(Paragraph::new(Line::from(left_spans)), chunks[0]);
         frame.render_widget(
             Paragraph::new(Span::styled(right, Style::default().fg(palette::MUTED)))
@@ -3925,7 +4023,7 @@ impl App {
         use crate::picker::Row;
         use std::collections::BTreeSet;
         let q = self.dialog_query.trim().to_lowercase();
-        let ready: BTreeSet<String> = self.agent.providers.ids().into_iter().collect();
+        let ready: BTreeSet<String> = self.agent.providers.ready_ids().into_iter().collect();
         let matches = |id: &str| q.is_empty() || id.to_lowercase().contains(&q);
         let mut out = Vec::new();
         // Pinned custom endpoint.
@@ -5138,6 +5236,15 @@ impl App {
             "/compact" => self.run_action("/compact").await,
             "/connect" => self.run_action("/connect").await,
             "/help" => self.run_action("/help").await,
+            "/update" => {
+                if arg.is_empty() {
+                    self.run_action("/update").await;
+                } else if arg.eq_ignore_ascii_case("check") {
+                    self.start_update(true);
+                } else {
+                    self.push("error", "usage: /update [check]");
+                }
+            }
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -5294,6 +5401,17 @@ pub async fn run_tui_with_rx(
     app.refresh_context_window();
     app.load_transcript(&app.session.clone()).await?;
 
+    if update_checks_enabled() {
+        let tx = app.update_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(crate::update::CheckOutcome::Available(release)) =
+                crate::update::check_latest().await
+            {
+                let _ = tx.send(UpdateEvent::Notice(release.version));
+            }
+        });
+    }
+
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
     execute!(stdout, EnterAlternateScreen, Hide, EnableMouseCapture)?;
@@ -5310,6 +5428,13 @@ pub async fn run_tui_with_rx(
     .ok();
     let _ = terminal.clear();
     result
+}
+
+fn update_checks_enabled() -> bool {
+    !matches!(
+        std::env::var("HADAL_NO_UPDATE_CHECK").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
 }
 
 async fn run_loop(
@@ -5357,6 +5482,10 @@ async fn run_loop(
                 app.git_branch = branch;
                 needs_draw = true;
             }
+        }
+        while let Ok(ev) = app.update_rx.try_recv() {
+            app.handle_update_event(ev);
+            needs_draw = true;
         }
         if app.pending_reload {
             app.pending_reload = false;
@@ -8746,7 +8875,7 @@ mod tests {
         };
         pc.enabled = true;
         let provider = hadal_core::provider::build_provider("desk", &pc).unwrap();
-        app.agent.providers.upsert("desk", provider);
+        app.agent.providers.upsert("desk", provider, true);
         assert_eq!(
             app.agent
                 .providers

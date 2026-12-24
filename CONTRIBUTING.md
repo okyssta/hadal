@@ -2,13 +2,13 @@
 
 Thanks for helping with Hadal. The project is a three-crate Rust workspace:
 `hadal-core` (agent loop, providers, tools), `hadal-store` (SQLite) and
-`hadal-cli` (the `hadal` binary and its Ratatui TUI).
+`hadal-cli` (the `hadal` binary: a Ratatui terminal UI and CLI).
 
 ## Before opening a pull request
 
 ```bash
 cargo test --workspace
-./scripts/smoke-release.sh   # when packaging changed
+./scripts/package.sh && ./scripts/smoke-release.sh   # when packaging changed
 ```
 
 For TUI changes, include a TestBackend check and, for layout work, a real
