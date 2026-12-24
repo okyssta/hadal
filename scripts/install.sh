@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Hadal one-line installer for Linux and macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+#   curl -fsSL https://www.hadal.run/install.sh | sh
 #
 # Downloads the latest GitHub release tarball for this OS/architecture,
 # verifies its SHA-256, extracts the `hadal` binary, and installs it to

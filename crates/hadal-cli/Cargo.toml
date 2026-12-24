@@ -3,6 +3,8 @@ name = "hadal-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "hadal"
@@ -14,12 +16,17 @@ futures-util.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+flate2.workspace = true
 hadal-core = { path = "../hadal-core" }
 hadal-store = { path = "../hadal-store" }
 ratatui.workspace = true
 serde.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zip.workspace = true

@@ -5,23 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- The terminal UI gains session tabs, a `/settings` panel, several accounts per
+  provider, custom endpoints, image attachments, reasoning effort and `/dir`.
+- `/backup` and `/doctor` run inside the TUI.
+
 ### Changed
-- TUI-only release: the HTTP/WebSocket gateway, web/PWA client, native desktop
-  client, Android/iOS shells, channels, orchestration and Docker deployment are
-  removed. `hadal` and `hadal tui` open the same Ratatui UI.
 - The splash uses pre-rendered half-block masks built from the reference
   pufferfish, with no runtime row-dropping or upscaling, plus a block-letter
   `hadal` fallback on short panes.
-- `/backup` and `/doctor` now run inside the TUI; `/connect` stores provider keys
-  in `HADAL_HOME/auth.json`.
-- Fresh configs omit the legacy `server`, `channels` and `bots` tables; existing
-  files still parse them, and no database tables were dropped.
+- `hadal auth` keeps the other saved accounts and makes the new key active.
+- The CLI approval prompt shows the whole tool call instead of cutting it off.
 
 ### Fixed
 - Shell commands that write or run programs (`find -delete`, `env <cmd>`,
   `git branch -D`, `./ls` and similar) no longer skip approval.
 - The Shell and HTTP switches in `/settings` now turn `shell` and `http_fetch`
-  off.
+  off, in the CLI too.
 - Shell commands that print the environment or read outside the workspace now
   need approval, and `search_files` no longer reads through symlinks.
 - Smart mode asks before `http_fetch` sends anything but GET or HEAD.
@@ -34,62 +34,64 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The response cache no longer replays tool calls, and tells apart providers,
   effort levels and attached images.
 
+## [0.2.0] - 2026-12-15
+
+### Added
+- Self-update: `hadal update` checks the latest GitHub release, verifies its
+  published SHA-256 checksum, extracts the platform archive, and atomically
+  replaces the executable. `hadal update --check` only reports, and `--force`
+  reinstalls the latest release.
+- The TUI checks for a newer release at startup in the background and shows a
+  notice plus a status-bar badge. `/update` installs the update and `/update
+  check` only checks. Set `HADAL_NO_UPDATE_CHECK=1` to disable startup checks.
+
+### Changed
+- Hadal now ships as a terminal UI and CLI only. Removed the gateway server,
+  embedded web/PWA app, native desktop client, Android/iOS shells, messaging
+  channels, Docker images, systemd installer and their tests and documentation.
+- Removed the `hadal serve` command and the gateway crate; the CLI talks to the
+  agent core directly.
+- Configuration no longer carries server or channel sections.
+
+### Fixed
+- `HADAL_HOME` governs the credential store, workspace, TUI status bar and
+  database paths.
+- `/connect` saves keys under the provider id and shows real preset model counts.
+- `providers` and `doctor` mark only providers with usable credentials.
+- `--provider` works for catalog-only providers and fails fast when the named
+  provider is missing instead of routing to `ai-gateway`.
+- Release tarball stage directories are `0755` regardless of the builder umask.
 ## [0.1.0] - 2026-12-12
 
 First public release. 🐡
 
 ### Added
 - Ratatui TUI (`hadal` / `hadal tui`) with pufferfish splash, streaming,
-  collapsible thinking/tool blocks, slash autocomplete, `/models` +
+  collapsible thinking/tool blocks, slash autocomplete, `/models` and
   `/connect` dialogs, Ctrl+P palette, live tokens/cache/TPS/context ring,
   and clickable approval modes (Smart / Full Access / Always Ask).
 - Generated provider catalog: 313 providers / 3,544 models (models.dev),
   activated on demand by credentials in env vars or `~/.hadal/auth.json`.
-- `hadal providers` listing, `hadal auth <provider>` (0600 store),
-  live provider reload after `/connect`.
+- `hadal providers` listing, `hadal auth <provider>` (0600 credential store),
+  and live provider reload after `/connect`.
 - One-line installers: `scripts/install.sh` (Linux/macOS) and
-  `scripts/install.ps1` (Windows PowerShell); tag-driven
-  `.github/workflows/release.yml` builds CLI binaries for
-  Linux x86_64/ARM64, macOS Intel/Apple Silicon, Windows x86_64.
-- Gateway (`hadal serve`): HTTP/WebSocket, web/PWA client, MCP host,
-  skills, memory, orchestration, audit trail, session search/export/fork.
-
-# Changelog
-
-All notable changes are recorded here. Releases are built by GitHub Actions;
-the `v0.1.0` tag is the first packaged release.
-
-## v0.1.0 — first packaged release
-
-### Added
-
-- Rust agent daemon with provider streaming, tool calls, approval gates,
+  `scripts/install.ps1` (Windows PowerShell). The tag-driven
+  `.github/workflows/release.yml` builds CLI archives for Linux x86_64/ARM64,
+  macOS Intel/Apple Silicon and Windows x86_64, with published SHA-256 files.
+- Agent loop with provider streaming, tool calls, approval gates,
   per-session cancellation and automatic context compaction.
-- SQLite WAL persistence: sessions, messages, usage, memory FTS5, device tokens,
-  turn ledger and tool audit.
-- REST + WebSocket gateway with pairing, hashed device tokens, origin checks,
-  security headers and a one-time pairing-code rotation.
-- Web app/PWA with streaming chat, approval cards, artifacts, knowledge,
-  audit/profile panels, session search/export, attachments, automations and
-  bot management.
-- Pure-Rust egui desktop client with pairing, streaming, approvals, Stop,
-  provider/model route picker, title filter, delete and reconnect.
-- Android WebView shell, built as a signed sideload APK.
+- SQLite WAL persistence: sessions, messages, usage, memory FTS5, tool audit.
 - MCP stdio/HTTP tools, resources, prompts and OAuth refresh; Hermes and
   OpenClaw plugin sidecars with tool hooks.
-- Telegram, Slack, Discord, WhatsApp and generic webhook channels.
-- Docker (prebuilt and multi-stage), systemd installer, Caddyfile and a
-  fresh-release smoke test.
+- `hadal chat`, `hadal orchestrate`, `hadal backup`, `hadal doctor`.
 
-### Verification at release
-
-- 113 workspace Rust tests, 1 desktop test, 18 web E2E tests (20 with pairing),
-  13 messaging tests.
-- Both Docker images built and health-checked.
-- systemd install and Caddy HTTPS/WSS proxy exercised locally.
+### Verification
+- All workspace Rust tests run with local fixtures and loopback servers only;
+  none requires a provider key or external network.
+- Provider wire formats are covered for every curated preset, plus 10,000
+  generated adversarial inputs per run.
+- The packaged release is exercised by `scripts/smoke-release.sh`.
 
 ### Known limits
-
-- Real provider credentials and public TLS are not part of CI.
-- Android APK has not been run on a device or emulator.
-- iOS is source-only; macOS/Windows desktop binaries are not built yet.
+- Real provider credentials are not exercised in CI by design.
+- Desktop, web, mobile and gateway surfaces were removed in the TUI/CLI cut.

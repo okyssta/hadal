@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,15 +45,21 @@ pub struct ProviderRegistry {
     /// metadata and custom endpoints survive a provider reload and so the TUI
     /// can resolve budgets without a second config read.
     config: std::sync::RwLock<Config>,
+    /// Providers that actually hold credentials (or need none). Built
+    /// providers stay in the registry without a key so `/models` can list
+    /// them, but the UI must not call those "connected".
+    ready: std::sync::RwLock<BTreeSet<String>>,
 }
 
 impl ProviderRegistry {
     pub fn from_providers(
         providers: std::collections::BTreeMap<String, Arc<dyn Provider>>,
     ) -> Self {
+        let ready = providers.keys().cloned().collect();
         Self {
             providers: std::sync::RwLock::new(providers),
             config: std::sync::RwLock::new(Config::default()),
+            ready: std::sync::RwLock::new(ready),
         }
     }
 
@@ -71,15 +77,26 @@ impl ProviderRegistry {
 
     /// Insert or replace one provider (e.g. after `hadal auth` writes a new
     /// credential). Takes effect on the next turn without a restart.
-    pub fn upsert(&self, id: &str, provider: Arc<dyn Provider>) {
+    /// `ready` says whether it currently has usable credentials.
+    pub fn upsert(&self, id: &str, provider: Arc<dyn Provider>, ready: bool) {
         self.providers
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), provider);
+        let mut r = self.ready.write().unwrap_or_else(|e| e.into_inner());
+        if ready {
+            r.insert(id.to_string());
+        } else {
+            r.remove(id);
+        }
     }
 
     pub fn remove(&self, id: &str) {
         self.providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.ready
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
@@ -90,6 +107,7 @@ impl ProviderRegistry {
         // Read the private credential store once per registry load. Probing it
         // per provider cost hundreds of file reads on a cold start.
         let auth = crate::provider::load_auth_keys();
+        let mut ready = BTreeSet::new();
         for (id, pc) in &cfg.providers {
             if !pc.enabled {
                 continue;
@@ -101,6 +119,9 @@ impl ProviderRegistry {
                 }
             }
             let p = build_provider(id, &pc)?;
+            if usable(id, &pc) {
+                ready.insert(id.clone());
+            }
             providers.insert(id.clone(), p);
         }
         // Catalog providers (models.dev / OpenCode + CommandCode + Pi sets)
@@ -123,16 +144,13 @@ impl ProviderRegistry {
             }
             if let Ok(p) = build_provider(entry.id, &pc) {
                 providers.insert(entry.id.to_string(), p);
+                ready.insert(entry.id.to_string());
             }
-        }
-        if providers.is_empty() {
-            return Err(HadalError::Config(
-                "no enabled providers; add one to config.toml".into(),
-            ));
         }
         Ok(Self {
             providers: std::sync::RwLock::new(providers),
             config: std::sync::RwLock::new(cfg.clone()),
+            ready: std::sync::RwLock::new(ready),
         })
     }
 
@@ -149,6 +167,17 @@ impl ProviderRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Ids whose credentials resolve right now. This is what the UI shows as
+    /// "connected"; `ids()` includes keyless catalog entries for listing.
+    pub fn ready_ids(&self) -> Vec<String> {
+        self.ready
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
             .cloned()
             .collect()
     }
@@ -228,7 +257,8 @@ impl ProviderRegistry {
             }
         }
         let p = build_provider(id, &pc)?;
-        self.upsert(id, p);
+        let ready = usable(id, &pc);
+        self.upsert(id, p, ready);
         self.set_config(cfg.clone());
         Ok(())
     }
@@ -339,6 +369,32 @@ pub(crate) fn api_key_for(provider_id: &str, pc: &ProviderConfig) -> Option<Stri
         return Some(v);
     }
     auth_json_key(provider_id)
+}
+
+/// Whether a provider can make a request now: key present (env, config,
+/// key file, auth.json), local server, or a refreshable OAuth token.
+pub fn provider_ready(id: &str, pc: &ProviderConfig) -> bool {
+    api_key_for(id, pc).is_some() || usable(id, pc)
+}
+
+/// `provider_ready` for a config whose stored key has already been filled in,
+/// so loading the registry does not read the credential store once per entry.
+fn usable(id: &str, pc: &ProviderConfig) -> bool {
+    if catalog::is_local(id) || api_key(pc).is_some() {
+        return true;
+    }
+    if !pc.refresh_url.trim().is_empty() {
+        let env_ok = !pc.refresh_token_env.is_empty()
+            && std::env::var(&pc.refresh_token_env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+        let file_ok = !pc.refresh_token_file.trim().is_empty()
+            && crate::config::expand_tilde(&pc.refresh_token_file).exists();
+        if env_ok || file_ok {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn api_key(pc: &ProviderConfig) -> Option<String> {
@@ -501,6 +557,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         println!("registry load: old {old:.2} ms, new {new:.2} ms over {iterations} runs");
         assert!(new < old, "registry load did not get faster");
+    }
+
+    #[test]
+    fn readiness_requires_credentials() {
+        let keyless = ProviderConfig::default();
+        assert!(!provider_ready("hadal-test-keyless-provider", &keyless));
+        let keyed = ProviderConfig {
+            api_key: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(provider_ready("hadal-test-keyed-provider", &keyed));
+        assert!(
+            provider_ready("ollama", &keyless),
+            "local servers need no key"
+        );
     }
 
     #[test]
