@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -20,6 +22,8 @@ use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
 
 /// Upper bound for one tool result in the model-facing transcript.
 const MAX_TOOL_RESULT_BYTES: usize = 32_000;
+const INTERRUPTED: &str = "tool call was interrupted before it returned a result";
+const CANCELLED: &str = "cancelled by the user before it finished";
 
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
@@ -163,6 +167,15 @@ impl CancelFlag {
     fn reset(&self) {
         self.set.store(false, std::sync::atomic::Ordering::SeqCst);
     }
+    /// Resolves once `cancel` has been called, even if that happened first.
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_set() {
+            notified.await;
+        }
+    }
 }
 
 impl Agent {
@@ -258,16 +271,11 @@ impl Agent {
         if history.len() < 4 {
             return Ok("nothing to compact yet".to_string());
         }
-        let system = history.iter().find(|m| m.role == Role::System).cloned();
-        let keep_from = history.len().saturating_sub(6);
-        let (old, keep) = history.split_at(keep_from);
-        let mut transcript = String::new();
-        for m in old {
-            if m.role == Role::System {
-                continue;
-            }
-            transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content));
+        let split = split_for_compaction(&history, 6);
+        if split.transcript.is_empty() {
+            return Ok("nothing to compact yet".to_string());
         }
+        let transcript = &split.transcript;
         let prompt = ChatMessage::user(format!(
             "Summarize this conversation for another agent that will continue it. Keep decisions, facts, file paths, commands, unresolved tasks and user preferences. Be compact.\n\n{transcript}"
         ));
@@ -276,7 +284,7 @@ impl Agent {
             messages: vec![prompt],
             tools: vec![],
             temperature: Some(0.1),
-            max_tokens: Some(900),
+            max_tokens: Some(4096),
             cache_hint: false,
             reasoning_effort: None,
         };
@@ -288,20 +296,13 @@ impl Agent {
         if summary.trim().is_empty() {
             return Ok("compaction produced an empty summary; history kept".to_string());
         }
-        let non_system_keep: Vec<ChatMessage> = keep
-            .iter()
-            .filter(|m| m.role != Role::System)
-            .cloned()
-            .collect();
         let mut kept = Vec::new();
-        if let Some(sys) = system.clone() {
-            kept.push(sys);
-        }
-        kept.extend(non_system_keep);
+        kept.extend(split.prompt);
+        kept.extend(split.keep);
         self.store.compact(session_id, &summary, &kept).await?;
         Ok(format!(
             "compacted {} messages into a summary ({} chars kept)",
-            old.len(),
+            split.summarised,
             summary.len()
         ))
     }
@@ -496,7 +497,7 @@ impl Agent {
             session_id,
         });
 
-        let mut history = self.store.list_messages(session_id).await?;
+        let mut history = repair_tool_history(self.store.list_messages(session_id).await?);
         let attempts = route_attempts(
             &session.provider,
             &session.model,
@@ -589,8 +590,8 @@ impl Agent {
                 },
             };
 
-            let cache_key = ResponseCache::key(&req);
-            let outcome = if let Some(hit) = if use_cache {
+            let cache_key = ResponseCache::key(&session.provider, &req);
+            let mut outcome = if let Some(mut hit) = if use_cache {
                 self.cache.get(&cache_key)
             } else {
                 None
@@ -601,6 +602,8 @@ impl Agent {
                         text: hit.content.clone(),
                     });
                 }
+                // Nothing was sent to the provider, so nothing was used.
+                hit.usage = Usage::default();
                 hit
             } else {
                 let (outcome, used_fallback) = self
@@ -613,7 +616,8 @@ impl Agent {
                         });
                         e
                     })?;
-                if use_cache && !used_fallback {
+                // Replaying a cached tool call would repeat its side effects.
+                if use_cache && !used_fallback && outcome.tool_calls.is_empty() {
                     self.cache.put(cache_key, outcome.clone());
                 }
                 outcome
@@ -625,8 +629,15 @@ impl Agent {
                 usage: outcome.usage.clone(),
             });
 
+            assign_call_ids(&mut outcome.tool_calls, &history);
             let mut assistant = ChatMessage::assistant(outcome.content.clone());
             assistant.tool_calls = outcome.tool_calls.clone();
+            // Providers reject a history that replays malformed arguments.
+            for call in &mut assistant.tool_calls {
+                if call.parsed_args().is_err() {
+                    call.arguments = "{}".into();
+                }
+            }
             final_message_id = assistant.id;
             self.store.append_message(session_id, &assistant).await?;
             history.push(assistant);
@@ -640,24 +651,28 @@ impl Agent {
                 break;
             }
 
+            let truncated = matches!(outcome.finish_reason.as_str(), "length" | "max_tokens");
             for call in &outcome.tool_calls {
+                // Every call still needs a result after a stop.
+                if cancel.is_set() {
+                    let out = ToolOutput::err(CANCELLED);
+                    self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                        .await?;
+                    continue;
+                }
                 let mut args = match call.parsed_args() {
                     Ok(v) => v,
                     Err(e) => {
-                        let msg = ChatMessage::tool(&call.id, &call.name, e.to_string());
-                        self.store.append_message(session_id, &msg).await?;
-                        history.push(msg);
-                        let out = ToolOutput::err(e.to_string());
+                        let hint = if truncated {
+                            "\nThe reply hit the output token limit, which cut the arguments off. Send a smaller call."
+                        } else {
+                            ""
+                        };
+                        let out = ToolOutput::err(format!("{e}{hint}"));
                         self.audit_tool(session_id, turn_id, call, "invalid", &out, 0)
                             .await;
-                        let _ = events.send(AgentEvent::ToolResult {
-                            turn_id,
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: out.content,
-                            is_error: true,
-                            duration_ms: 0,
-                        });
+                        self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                            .await?;
                         continue;
                     }
                 };
@@ -742,19 +757,25 @@ impl Agent {
                         arguments: args.clone(),
                         reason: reason.clone(),
                     });
-                    let decision = approver
-                        .approve(ApprovalRequest {
-                            session_id,
-                            turn_id,
-                            approval_id,
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: args.clone(),
-                            reason,
-                        })
-                        .await?;
+                    let request = ApprovalRequest {
+                        session_id,
+                        turn_id,
+                        approval_id,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: args.clone(),
+                        reason,
+                    };
+                    let decision = tokio::select! {
+                        decision = approver.approve(request) => decision?,
+                        _ = cancel.cancelled() => ApprovalDecision::Deny,
+                    };
                     if decision == ApprovalDecision::Deny {
-                        let out = ToolOutput::err("user denied this tool call");
+                        let out = ToolOutput::err(if cancel.is_set() {
+                            CANCELLED
+                        } else {
+                            "user denied this tool call"
+                        });
                         self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
                             .await;
                         self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
@@ -764,9 +785,15 @@ impl Agent {
                 }
 
                 let t0 = Instant::now();
-                let mut out = match tool.execute(&turn_ctx, args.clone()).await {
-                    Ok(o) => o,
-                    Err(e) => ToolOutput::err(e.to_string()),
+                let run = AssertUnwindSafe(tool.execute(&turn_ctx, args.clone())).catch_unwind();
+                // Stopping drops the tool's future, which ends its work.
+                let mut out = tokio::select! {
+                    result = run => match result {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(e)) => ToolOutput::err(e.to_string()),
+                        Err(_) => ToolOutput::err(format!("tool '{}' crashed", call.name)),
+                    },
+                    _ = cancel.cancelled() => ToolOutput::err(CANCELLED),
                 };
                 let ms = t0.elapsed().as_millis() as u64;
                 self.audit_tool(session_id, turn_id, call, "allowed", &out, ms)
@@ -917,7 +944,7 @@ impl Agent {
             });
             let result = tokio::select! {
                 result = provider.stream_chat(req, ptx) => result,
-                _ = cancel.notify.notified() => {
+                _ = cancel.cancelled() => {
                     let _ = forward.await;
                     return Err(HadalError::Other("turn cancelled".into()));
                 }
@@ -1031,18 +1058,14 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             return Ok(history);
         }
         tracing::info!(estimate, threshold, "compressing session history");
-        let system = history.iter().find(|m| m.role == Role::System).cloned();
-        let keep_from = history.len().saturating_sub(10);
-        let (old, keep) = history.split_at(keep_from);
-        let mut transcript = String::new();
-        for m in old {
-            if m.role == Role::System {
-                continue;
-            }
-            transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content));
-            for t in &m.tool_calls {
-                transcript.push_str(&format!("  tool_call {} {}\n", t.name, t.arguments));
-            }
+        let CompactionSplit {
+            prompt: system,
+            transcript,
+            keep: non_system_keep,
+            ..
+        } = split_for_compaction(&history, 10);
+        if transcript.is_empty() {
+            return Ok(history);
         }
         let prompt = ChatMessage::user(format!(
             "Summarize this conversation for another agent that will continue it. Keep decisions, facts, file paths, commands, unresolved tasks and user preferences. Be compact.\n\n{transcript}"
@@ -1052,7 +1075,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             messages: vec![prompt],
             tools: vec![],
             temperature: Some(0.1),
-            max_tokens: Some(900),
+            max_tokens: Some(4096),
             cache_hint: false,
             reasoning_effort: None,
         };
@@ -1071,11 +1094,6 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             return Ok(history);
         }
         self.store.set_summary(session_id, &summary).await?;
-        let non_system_keep: Vec<ChatMessage> = keep
-            .iter()
-            .filter(|m| m.role != Role::System)
-            .cloned()
-            .collect();
         let mut kept = Vec::new();
         if let Some(s) = system.clone() {
             kept.push(s);
@@ -1091,6 +1109,101 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
         )));
         rebuilt.extend(non_system_keep);
         Ok(rebuilt)
+    }
+}
+
+/// Providers reject a history where a tool call and its result are not paired,
+/// or where two calls share an id. A crash, a quit or an old session can leave
+/// either behind, which would break every later request of that session.
+fn repair_tool_history(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    fn close(open: &mut Vec<(String, ToolCall)>, out: &mut Vec<ChatMessage>) {
+        for (_, call) in open.drain(..) {
+            out.push(ChatMessage::tool(call.id, call.name, INTERRUPTED));
+        }
+    }
+    let mut out = Vec::with_capacity(history.len());
+    // Calls still waiting for a result, keyed by the id the result will carry.
+    let mut open: Vec<(String, ToolCall)> = Vec::new();
+    let mut seen = HashSet::new();
+    for mut m in history {
+        if m.role == Role::Tool {
+            let found = open
+                .iter()
+                .position(|(id, _)| Some(id.as_str()) == m.tool_call_id.as_deref());
+            // A result with no call is dropped.
+            if let Some(i) = found {
+                m.tool_call_id = Some(open.remove(i).1.id);
+                out.push(m);
+            }
+            continue;
+        }
+        close(&mut open, &mut out);
+        for call in &mut m.tool_calls {
+            let original = call.id.clone();
+            if call.id.is_empty() || !seen.insert(call.id.clone()) {
+                call.id = new_call_id();
+            }
+            open.push((original, call.clone()));
+        }
+        out.push(m);
+    }
+    close(&mut open, &mut out);
+    out
+}
+
+fn new_call_id() -> String {
+    format!("call_{}", Uuid::new_v4().simple())
+}
+
+/// Some providers number calls per reply (`call_0`), or send no id. Results are
+/// matched by id, so each one must be unique within the session.
+fn assign_call_ids(calls: &mut [ToolCall], history: &[ChatMessage]) {
+    let mut seen: HashSet<String> = history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+        .collect();
+    for call in calls {
+        if call.id.is_empty() || !seen.insert(call.id.clone()) {
+            call.id = new_call_id();
+        }
+    }
+}
+
+struct CompactionSplit {
+    /// The system prompt, which is kept as it is.
+    prompt: Option<ChatMessage>,
+    transcript: String,
+    summarised: usize,
+    keep: Vec<ChatMessage>,
+}
+
+/// Split history into what gets summarised and what stays word for word: about
+/// the last `keep_last` messages, never starting on a tool result.
+fn split_for_compaction(history: &[ChatMessage], keep_last: usize) -> CompactionSplit {
+    // Only the first system message is the prompt. Later ones are earlier
+    // summaries, which have to survive into the next one.
+    let prompt = history.iter().find(|m| m.role == Role::System).cloned();
+    let is_prompt = |m: &ChatMessage| prompt.as_ref().is_some_and(|p| p.id == m.id);
+    let mut keep_from = history.len().saturating_sub(keep_last);
+    while keep_from > 0 && history[keep_from].role == Role::Tool {
+        keep_from -= 1;
+    }
+    let (old, keep) = history.split_at(keep_from);
+    let mut transcript = String::new();
+    let mut summarised = 0;
+    for m in old.iter().filter(|m| !is_prompt(m)) {
+        summarised += 1;
+        transcript.push_str(&format!("{}: {}\n", m.role.as_str(), m.content));
+        for t in &m.tool_calls {
+            transcript.push_str(&format!("  tool_call {} {}\n", t.name, t.arguments));
+        }
+    }
+    let keep = keep.iter().filter(|m| !is_prompt(m)).cloned().collect();
+    CompactionSplit {
+        prompt,
+        transcript,
+        summarised,
+        keep,
     }
 }
 
@@ -1110,7 +1223,7 @@ async fn extract_facts(
         messages: vec![ChatMessage::user(prompt)],
         tools: vec![],
         temperature: Some(0.0),
-        max_tokens: Some(300),
+        max_tokens: Some(2048),
         cache_hint: false,
         reasoning_effort: None,
     };

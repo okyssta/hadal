@@ -25,6 +25,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Shell commands that print the environment or read outside the workspace now
   need approval, and `search_files` no longer reads through symlinks.
 - Smart mode asks before `http_fetch` sends anything but GET or HEAD.
+- A tool call interrupted by a crash or quit no longer breaks its session, and
+  tool call ids are unique even when a provider repeats them.
+- Stop (Esc / Ctrl+C) now ends a running tool and skips the remaining calls.
+- A tool that crashes reports an error instead of hanging the turn.
+- Compaction no longer separates a tool result from its call or drops the
+  previous summary, and leaves thinking models room to write one.
+- The response cache no longer replays tool calls, and tells apart providers,
+  effort levels and attached images.
 
 ## [0.1.0] - 2026-12-12
 
