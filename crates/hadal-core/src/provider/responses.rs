@@ -233,20 +233,39 @@ impl super::Provider for ResponsesProvider {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        if !content_type.contains("text/event-stream") {
+        if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(HadalError::Upstream {
-                    status: status.as_u16(),
-                    body: truncate(&text, 3000),
-                });
-            }
-            let v: Value = serde_json::from_str(&text)?;
-            return parse_full(v, &self.id);
+            return Err(HadalError::Upstream {
+                status: status.as_u16(),
+                body: truncate(&text, 3000),
+            });
         }
 
-        let mut decoder = SseDecoder::new();
+        let broken = |e: reqwest::Error| HadalError::Provider {
+            provider: self.id.clone(),
+            message: e.to_string(),
+        };
         let mut stream = resp.bytes_stream();
+        // A stream was asked for, but ChatGPT does not always label it as one,
+        // so the body decides: a whole JSON reply starts with `{`.
+        let mut start: Vec<u8> = Vec::new();
+        while start.trim_ascii_start().is_empty() {
+            let Some(chunk) = stream.next().await else {
+                break;
+            };
+            start.extend_from_slice(&chunk.map_err(broken)?);
+        }
+        if start.trim_ascii_start().starts_with(b"{") {
+            while let Some(chunk) = stream.next().await {
+                start.extend_from_slice(&chunk.map_err(broken)?);
+            }
+            return parse_full(serde_json::from_slice(&start)?, &self.id);
+        }
+        let preview = truncate(&String::from_utf8_lossy(&start), 300);
+        let mut start = Some(start);
+        let mut recognised = false;
+
+        let mut decoder = SseDecoder::new();
         let mut out = ChatOutcome {
             model: req.model.clone(),
             ..Default::default()
@@ -256,14 +275,12 @@ impl super::Provider for ResponsesProvider {
 
         let mut finished = false;
         loop {
-            let events = match stream.next().await {
-                Some(chunk) => {
-                    let chunk = chunk.map_err(|e| HadalError::Provider {
-                        provider: self.id.clone(),
-                        message: e.to_string(),
-                    })?;
-                    decoder.push(&chunk)
-                }
+            let next = match start.take() {
+                Some(bytes) => Some(Ok(bytes.into())),
+                None => stream.next().await,
+            };
+            let events = match next {
+                Some(chunk) => decoder.push(&chunk.map_err(broken)?),
                 None => {
                     finished = true;
                     decoder.finish().into_iter().collect()
@@ -278,6 +295,7 @@ impl super::Provider for ResponsesProvider {
                     continue;
                 };
                 let event = v.get("type").and_then(Value::as_str).unwrap_or("");
+                recognised |= event == "error" || event.starts_with("response.");
                 match event {
                     "response.output_text.delta" => {
                         if let Some(delta) = v.get("delta").and_then(Value::as_str) {
@@ -408,6 +426,13 @@ impl super::Provider for ResponsesProvider {
             }
         }
 
+        // Say what came back rather than show an empty reply.
+        if !recognised {
+            return Err(HadalError::Provider {
+                provider: self.id.clone(),
+                message: format!("unexpected reply ({content_type}): {preview}"),
+            });
+        }
         out.tool_calls = tools
             .into_iter()
             .filter(|t| !t.name.is_empty())

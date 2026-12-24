@@ -59,6 +59,14 @@ async fn serve(kind: ProviderKind) -> (String, tokio::task::JoinHandle<Captured>
 }
 
 async fn serve_payload(payload: String) -> (String, tokio::task::JoinHandle<Captured>) {
+    serve_as("content-type: text/event-stream\r\n", payload).await
+}
+
+/// Answer one request with `payload`, under the given content-type header line.
+async fn serve_as(
+    content_type: &'static str,
+    payload: String,
+) -> (String, tokio::task::JoinHandle<Captured>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -87,7 +95,7 @@ async fn serve_payload(payload: String) -> (String, tokio::task::JoinHandle<Capt
         }
         let body = String::from_utf8_lossy(&buf).to_string();
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\n{content_type}content-length: {}\r\nconnection: close\r\n\r\n{}",
             payload.len(),
             payload
         );
@@ -409,4 +417,37 @@ async fn image_attachments_use_each_wire_format() {
         eprintln!("{kind:?} image shape: {shape}");
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// ChatGPT streams its reply without calling it `text/event-stream`.
+#[tokio::test]
+async fn responses_stream_is_read_whatever_its_content_type() {
+    let presets = catalog::default_providers();
+    for header in ["", "content-type: application/json\r\n"] {
+        let mut pc = presets["openai-responses"].clone();
+        pc.api_key = Some("test-key".into());
+        pc.api_key_env = String::new();
+        let (url, server) = serve_as(header, sse(ProviderKind::Responses).to_string()).await;
+        pc.base_url = url;
+        let provider = build_provider("openai-responses", &pc).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let out = provider
+            .stream_chat(
+                ChatRequest {
+                    model: "test-model".into(),
+                    messages: vec![ChatMessage::user("hello")],
+                    tools: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    cache_hint: false,
+                    reasoning_effort: None,
+                    local_agent: None,
+                },
+                tx,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{header:?}: {e}"));
+        assert_eq!(out.content, "ok", "{header:?}");
+        server.await.unwrap();
+    }
 }
