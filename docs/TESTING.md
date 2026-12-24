@@ -3,16 +3,16 @@
 ## Run
 
 ```bash
-cargo test --workspace --locked
-cargo build --release --locked -p hadal-cli
+cargo test --workspace
 ```
 
-Tests use local fixtures and loopback servers only; none requires a provider key
+The workspace contains only `hadal-core`, `hadal-store` and `hadal-cli`. Tests
+use local fixtures and loopback mock servers only; none requires a provider key
 or external network.
 
 ## What is covered
 
-- Provider wire formats: all catalog presets are constructed, sent to a local
+- Provider wire formats: every curated preset is constructed, sent to a local
   capture server, checked for path, auth header and body, and parsed from that
   provider's own SSE format (`tests/provider_contract.rs`).
 - SSE decoding: multiline data, every byte split point of a multi-event UTF-8
@@ -21,9 +21,9 @@ or external network.
   idempotent turns, autolearn bounds and per-bot tool allowlists.
 - Store: SQLite CRUD, FTS5 search, compaction, schema migration and allowed-tools
   storage.
-- TUI: splash masks at 80×24, 100×30, 120×40 and 200×60; the block wordmark
-  fallback; centring; resize refits; and a pane-boundary check against the
-  sidebar and editor using Ratatui's `TestBackend`.
+- CLI: bot route resolution, orchestration synthesis prompts and self-update
+  (version ordering, mock release feed, checksum mismatch rejection, in-place
+  binary replacement), plus the packaged release smoke test.
 - Plugins: MCP stdio and HTTP fixtures, Hermes sidecar tools/hooks, OpenClaw
   sidecar tools/hooks, and the AG-UI client against a local contract server.
 - Tools: path sandbox, symlink escape, shell policy, output caps, screen capture
@@ -44,14 +44,20 @@ These complement, not replace, the provider matrix.
 ## Release smoke test
 
 `scripts/smoke-release.sh [tarball]` unpacks the packaged release into a temp
-directory, finds the `hadal` binary, runs `--version`, and checks the output.
-This catches packaging regressions that unit tests cannot see.
+directory and checks the binary works from a clean `HADAL_HOME`: `init`,
+`version`, `providers --filter deepseek`, `doctor`, and `--help`. It also asserts
+the removed `serve` command no longer appears. This catches packaging and CLI
+regressions that unit tests cannot see.
+
+## Optional TUI check
+
+The TUI is exercised manually in a real terminal (for example tmux): bare
+`hadal`, `/help`, `/connect` key save, `/models`, `/quit`. Automated tests do
+not drive the terminal UI.
 
 ## What is not measured
 
-- No line-coverage tool is installed; coverage gates are not enforced.
-- No 24-hour soak test runs in the default suite.
+- No line-coverage tool is installed; coverage targets are not enforced by a gate.
+- No 24-hour soak or multi-host load test runs in the default suite.
 - No provider is exercised with real credentials; contract tests use local
   capture servers.
-- TUI layout is checked with `TestBackend`; screenshots are manual, on Windows
-  Terminal and Linux terminals.

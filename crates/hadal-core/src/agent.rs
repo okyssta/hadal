@@ -473,9 +473,20 @@ impl Agent {
             .get_session(session_id)
             .await?
             .ok_or_else(|| HadalError::SessionNotFound(session_id.to_string()))?;
-        let provider = self.providers.get(&session.provider).ok_or_else(|| {
-            HadalError::Config(format!("provider '{}' is not configured", session.provider))
-        })?;
+        let provider = match self.providers.get(&session.provider) {
+            Some(p) => p,
+            None => {
+                // Emit an error event as well as returning: callers such as the
+                // one-shot CLI wait on the event bus, so a silent early return
+                // would leave them hanging.
+                let message = format!("provider '{}' is not configured", session.provider);
+                let _ = events.send(AgentEvent::Error {
+                    turn_id,
+                    message: message.clone(),
+                });
+                return Err(HadalError::Config(message));
+            }
+        };
         let model_meta = self.providers.model_meta(&session.provider, &session.model);
         if attachments.len() > crate::attachment::MAX_IMAGES_PER_MESSAGE {
             return Err(HadalError::Config(format!(
