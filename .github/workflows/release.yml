@@ -71,7 +71,7 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLower()
           "$hash  $dir.zip" | Set-Content -Encoding ascii "$dir.zip.sha256"
           echo "ASSET=$dir.zip" >> $env:GITHUB_ENV
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: |
