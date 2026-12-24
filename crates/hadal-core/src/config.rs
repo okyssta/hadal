@@ -701,9 +701,10 @@ impl Config {
     pub fn resolve_model(&self, requested: &str) -> Result<(String, String)> {
         if let Some((provider, model)) = requested.split_once('/') {
             // Accept catalog providers that have no config.toml entry: they
-            // activate on demand from auth.json or an env var.
+            // activate on demand from auth.json, an env var or a sign-in.
             if self.providers.contains_key(provider)
                 || crate::provider::catalog::catalog_entry(provider).is_some()
+                || crate::provider::ACCOUNT_PROVIDERS.contains(&provider)
             {
                 return Ok((provider.to_string(), model.to_string()));
             }
@@ -845,6 +846,15 @@ mod tests {
         let p = expand_tilde("~/x");
         assert!(p.ends_with("x"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn sign_in_providers_resolve_in_a_config_written_before_them() {
+        let cfg: Config = toml::from_str("[providers.openai]\ndefault_model = \"gpt\"").unwrap();
+        for id in crate::provider::ACCOUNT_PROVIDERS {
+            let route = cfg.resolve_model(&format!("{id}/some-model")).unwrap();
+            assert_eq!(route, (id.to_string(), "some-model".to_string()));
+        }
     }
 
     #[test]
