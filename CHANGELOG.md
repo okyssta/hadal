@@ -43,6 +43,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Long streams are no longer cut off after ten minutes, and the Gemini key stays
   out of request URLs.
 - Anthropic conversations are prompt-cached, not just the system prompt.
+- The `shell` tool works on Windows outside Git Bash, using Git's `sh`.
+- A command that times out or is stopped takes its child processes with it, and
+  endless output no longer fills memory.
+- Long tool results keep their end, where errors usually are.
+- `http_fetch` no longer crashes on large non-ASCII pages.
+- `edit_file` and `apply_patch` work on files with Windows line endings.
 
 ## [0.1.0] - 2026-12-12
 

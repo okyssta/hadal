@@ -1,7 +1,12 @@
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::error::Result;
@@ -68,52 +73,129 @@ impl Tool for ShellTool {
             .unwrap_or(ctx.command_timeout.as_secs())
             .clamp(1, 600);
 
-        let mut cmd = Command::new("sh");
+        let mut cmd = Command::new(posix_shell());
         cmd.arg("-c")
             .arg(&command)
             .current_dir(&cwd)
             .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
 
         let started = std::time::Instant::now();
-        let child = cmd
-            .spawn()
-            .map_err(|e| crate::error::HadalError::Tool(format!("spawn shell: {e}")))?;
-        let output = match tokio::time::timeout(
-            std::time::Duration::from_secs(secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(res) => res?,
-            Err(_) => return Ok(ToolOutput::err(format!("command timed out after {secs}s"))),
+        let mut child = cmd.spawn().map_err(|e| {
+            let hint = if cfg!(windows) {
+                " (install Git for Windows, which provides `sh`)"
+            } else {
+                ""
+            };
+            crate::error::HadalError::Tool(format!("spawn shell: {e}{hint}"))
+        })?;
+        // Dropped on a timeout or a stop, taking the command's children with it.
+        let mut tree = KillTree(child.id());
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let finished = tokio::time::timeout(Duration::from_secs(secs), async {
+            tokio::join!(
+                read_capped(stdout, ctx.output_cap),
+                read_capped(stderr, ctx.output_cap),
+                child.wait()
+            )
+        })
+        .await;
+        let Ok((stdout, stderr, status)) = finished else {
+            return Ok(ToolOutput::err(format!("command timed out after {secs}s")));
         };
-        let elapsed = started.elapsed().as_millis();
+        let status = status?;
+        tree.0 = None;
         let mut text = format!(
             "exit_code: {}\nduration_ms: {}\n",
-            output.status.code().unwrap_or(-1),
-            elapsed
+            status.code().unwrap_or(-1),
+            started.elapsed().as_millis()
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
         if !stdout.trim().is_empty() {
             text.push_str("--- stdout ---\n");
-            text.push_str(&truncate_middle(&stdout, ctx.output_cap));
+            text.push_str(&stdout);
             text.push('\n');
         }
         if !stderr.trim().is_empty() {
             text.push_str("--- stderr ---\n");
-            text.push_str(&truncate_middle(&stderr, ctx.output_cap));
+            text.push_str(&stderr);
         }
         Ok(ToolOutput {
             content: text,
-            is_error: !output.status.success(),
+            is_error: !status.success(),
         })
     }
+}
+
+/// The POSIX shell. On Windows it is rarely on `PATH`, but Git ships one.
+fn posix_shell() -> &'static Path {
+    static SHELL: OnceLock<PathBuf> = OnceLock::new();
+    SHELL.get_or_init(|| {
+        std::env::var_os("PATH")
+            .filter(|_| cfg!(windows))
+            .and_then(|path| find_windows_shell(&std::env::split_paths(&path).collect::<Vec<_>>()))
+            .unwrap_or_else(|| PathBuf::from("sh"))
+    })
+}
+
+fn find_windows_shell(path: &[PathBuf]) -> Option<PathBuf> {
+    let on_path = path.iter().map(|dir| dir.join("sh.exe"));
+    // `git.exe` sits in `<Git>\cmd` or `<Git>\bin`; the shell is `<Git>\bin\sh.exe`.
+    let beside_git = path
+        .iter()
+        .filter(|dir| dir.join("git.exe").is_file())
+        .filter_map(|dir| Some(dir.parent()?.join("bin").join("sh.exe")));
+    on_path.chain(beside_git).find(|shell| shell.is_file())
+}
+
+/// Kills a process and everything it started, unless disarmed. Killing only the
+/// shell leaves its children running and holding the output pipes.
+struct KillTree(Option<u32>);
+
+impl Drop for KillTree {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.take() else {
+            return;
+        };
+        let mut kill = if cfg!(windows) {
+            let mut kill = std::process::Command::new("taskkill");
+            kill.args(["/T", "/F", "/PID", &pid.to_string()]);
+            kill
+        } else {
+            // A negative pid is the process group, which the shell leads.
+            let mut kill = std::process::Command::new("kill");
+            kill.args(["-KILL", "--", &format!("-{pid}")]);
+            kill
+        };
+        let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+/// Read a stream to its end, keeping only the first and last `cap / 2` bytes so
+/// that a command like `yes` cannot exhaust memory.
+async fn read_capped(mut from: impl AsyncRead + Unpin, cap: usize) -> String {
+    let half = cap / 2;
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut omitted = 0usize;
+    let mut chunk = [0u8; 8192];
+    while let Ok(n @ 1..) = from.read(&mut chunk).await {
+        let into_head = n.min(half.saturating_sub(head.len()));
+        head.extend_from_slice(&chunk[..into_head]);
+        tail.extend(&chunk[into_head..n]);
+        let excess = tail.len().saturating_sub(half);
+        tail.drain(..excess);
+        omitted += excess;
+    }
+    if omitted > 0 {
+        head.extend_from_slice(format!("\n… [{omitted} bytes omitted] …\n").as_bytes());
+    }
+    head.extend(tail);
+    String::from_utf8_lossy(&head).into_owned()
 }
 
 fn working_dir(ctx: &ToolCtx, args: &Value) -> Result<PathBuf> {
@@ -197,28 +279,6 @@ fn glob_inside(ctx: &ToolCtx, cwd: &Path, arg: &str) -> bool {
     entries
         .flatten()
         .all(|e| !e.file_type().is_ok_and(|t| t.is_symlink()) || inside(ctx, &e.path()))
-}
-
-fn truncate_middle(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let head = cap / 2;
-    let tail = cap / 2;
-    let mut h = head;
-    while !s.is_char_boundary(h) {
-        h -= 1;
-    }
-    let mut t = s.len() - tail;
-    while !s.is_char_boundary(t) {
-        t += 1;
-    }
-    format!(
-        "{}\n… [{} bytes omitted] …\n{}",
-        &s[..h],
-        s.len() - h - (s.len() - t),
-        &s[t..]
-    )
 }
 
 /// Conservative allowlist: a command is read-only only if it is a single,
@@ -585,6 +645,53 @@ mod tests {
         for command in ["cat src/out/key", "cat src/*", "wc -l src/*", "ls src/out"] {
             let args = serde_json::json!({"command": command});
             assert!(asks(&ctx, args), "read without approval: {command}");
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_finds_the_shell_git_ships() {
+        let (root, _) = sandbox();
+        for dir in ["Git/cmd", "Git/bin"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Git/cmd/git.exe"), "").unwrap();
+        std::fs::write(root.join("Git/bin/sh.exe"), "").unwrap();
+        assert_eq!(
+            find_windows_shell(&[root.join("Git/cmd")]),
+            Some(root.join("Git").join("bin").join("sh.exe"))
+        );
+        assert_eq!(find_windows_shell(&[root.join("src")]), None);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_timeout_also_kills_what_the_command_started() {
+        let (root, ctx) = sandbox();
+        let args = serde_json::json!({
+            "command": "(sleep 4; echo late > late.txt) & sleep 20",
+            "timeout_secs": 1,
+        });
+        let started = std::time::Instant::now();
+        let out = ShellTool.execute(&ctx, args).await.unwrap();
+        assert!(out.content.contains("timed out"), "{}", out.content);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!ctx.workspace.join("late.txt").exists(), "child survived");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_bounded_and_keeps_both_ends() {
+        let (root, ctx) = sandbox();
+        let command = "echo first; yes | head -c 3000000; echo; echo last";
+        let out = ShellTool
+            .execute(&ctx, serde_json::json!({ "command": command }))
+            .await
+            .unwrap();
+        assert!(out.content.len() < ctx.output_cap + 500);
+        for part in ["first", "bytes omitted", "last"] {
+            assert!(out.content.contains(part), "missing {part}");
         }
         std::fs::remove_dir_all(root).ok();
     }

@@ -6,6 +6,8 @@ use crate::model::ToolSpec;
 
 use super::{Tool, ToolCtx, ToolOutput};
 
+const MAX_BODY: usize = 256 * 1024;
+
 pub struct HttpFetch;
 
 #[async_trait]
@@ -65,15 +67,26 @@ impl Tool for HttpFetch {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = match resp.text().await {
-            Ok(t) => t,
-            Err(e) => return Ok(ToolOutput::err(format!("read body: {e}"))),
-        };
-        let body = if body.len() > 256 * 1024 {
-            format!("{}… [truncated]", &body[..256 * 1024])
-        } else {
-            body
-        };
+        // Stop downloading at the cap instead of buffering a whole large file.
+        let mut resp = resp;
+        let mut body = Vec::new();
+        let mut cut = false;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(e) => return Ok(ToolOutput::err(format!("read body: {e}"))),
+            }
+            if body.len() > MAX_BODY {
+                body.truncate(MAX_BODY);
+                cut = true;
+                break;
+            }
+        }
+        let mut body = String::from_utf8_lossy(&body).into_owned();
+        if cut {
+            body.push_str("… [truncated]");
+        }
         Ok(ToolOutput {
             content: format!(
                 "status: {}\ncontent-type: {}\n\n{}",

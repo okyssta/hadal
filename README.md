@@ -30,7 +30,9 @@ curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.
 irm https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.ps1 | iex
 ```
 
-The installer downloads the latest GitHub release for your OS/architecture, verifies its SHA-256, and puts `hadal` on your `PATH`. Prefer building from source?
+The installer downloads the latest GitHub release for your OS/architecture, verifies its SHA-256, and puts `hadal` on your `PATH`. On Windows the `shell` tool needs `sh`, which [Git for Windows](https://git-scm.com/download/win) provides.
+
+Prefer building from source?
 
 ```bash
 git clone https://github.com/okyssta/hadal.git

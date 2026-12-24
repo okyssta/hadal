@@ -39,20 +39,21 @@ impl ToolOutput {
 
     /// Bound what one tool can put into the model's context. Shell output is
     /// already capped by the tool; this catches read_file, MCP and plugin
-    /// results, including a hook's transformed result.
+    /// results, including a hook's transformed result. The end is kept too,
+    /// which is where a long output usually says what went wrong.
     pub fn capped(mut self, max_bytes: usize) -> Self {
         if self.content.len() <= max_bytes {
             return self;
         }
-        let mut end = max_bytes;
-        while end > 0 && !self.content.is_char_boundary(end) {
-            end -= 1;
-        }
-        let omitted = self.content.len() - end;
-        self.content.truncate(end);
-        self.content.push_str(&format!(
-            "\n… [tool result truncated: {omitted} bytes omitted; narrow the request]"
-        ));
+        let head = self.content.floor_char_boundary(max_bytes / 4 * 3);
+        let tail = self
+            .content
+            .ceil_char_boundary(self.content.len() - max_bytes / 4);
+        let note = format!(
+            "\n… [tool result truncated: {} bytes omitted; narrow the request] …\n",
+            tail - head
+        );
+        self.content.replace_range(head..tail, &note);
         self
     }
 }
@@ -245,9 +246,10 @@ mod tests {
         let short = ToolOutput::ok("ok").capped(16);
         assert_eq!(short.content, "ok");
 
-        let long = ToolOutput::ok("é".repeat(20)).capped(21);
-        assert!(long.content.starts_with("éééééééééé"));
+        let long = ToolOutput::ok(format!("start{}the end", "é".repeat(200))).capped(41);
+        assert!(long.content.starts_with("start"), "{}", long.content);
+        assert!(long.content.ends_with("the end"), "{}", long.content);
         assert!(long.content.contains("bytes omitted"), "{}", long.content);
-        assert!(long.content.len() < 21 + 80);
+        assert!(long.content.len() < 41 + 90);
     }
 }

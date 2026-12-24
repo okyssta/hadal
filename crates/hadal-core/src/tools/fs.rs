@@ -36,9 +36,12 @@ pub fn resolve_path(ctx: &ToolCtx, input: &str) -> Result<PathBuf> {
 
 fn shellexpand(input: &str) -> String {
     if let Some(rest) = input.strip_prefix("~/") {
+        // Windows outside Git Bash has no HOME.
         format!(
             "{}/{}",
-            std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".into()),
             rest
         )
     } else {
@@ -81,6 +84,21 @@ pub fn canonicalize_lenient(p: &Path) -> PathBuf {
         base.push(part);
     }
     base
+}
+
+/// Models write `\n`, and `read_file` hides the `\r` of a Windows checkout, so
+/// an edit has to take on the line endings of the file it changes.
+fn match_endings(text: &str, old: &str, new: &str) -> (String, String) {
+    if !text.contains("\r\n") {
+        return (old.into(), new.into());
+    }
+    let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+    let old = if text.contains(old) {
+        old.into()
+    } else {
+        crlf(old)
+    };
+    (old, crlf(new))
 }
 
 pub struct ReadFile;
@@ -208,6 +226,8 @@ impl Tool for EditFile {
         let text = tokio::fs::read_to_string(&path)
             .await
             .map_err(|e| HadalError::Tool(format!("read {}: {e}", path.display())))?;
+        let (old, new) = match_endings(&text, old, new);
+        let (old, new) = (old.as_str(), new.as_str());
         let matches = text.matches(old).count();
         if matches == 0 {
             return Ok(ToolOutput::err(format!(
@@ -295,6 +315,8 @@ impl Tool for ApplyPatch {
                     "edit {index}: old_text must not be empty"
                 )));
             }
+            let (old, new) = match_endings(&updated, old, new);
+            let (old, new) = (old.as_str(), new.as_str());
             let matches = updated.matches(old).count();
             if matches == 0 {
                 return Ok(ToolOutput::err(format!(
@@ -346,8 +368,14 @@ impl Tool for ListDir {
     async fn execute(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput> {
         let root = resolve_path(ctx, args["path"].as_str().unwrap_or("."))?;
         let depth = args["depth"].as_u64().unwrap_or(2).clamp(1, 5) as usize;
-        let mut lines = Vec::new();
-        walk(&root, "", depth, &mut lines, ctx.output_cap)?;
+        let cap = ctx.output_cap;
+        // Directory walks block, so keep them off the async workers.
+        let lines = blocking(move || {
+            let mut lines = Vec::new();
+            walk(&root, "", depth, &mut lines, &mut 0, cap)?;
+            Ok(lines)
+        })
+        .await?;
         if lines.is_empty() {
             return Ok(ToolOutput::ok("(empty directory)"));
         }
@@ -355,8 +383,23 @@ impl Tool for ListDir {
     }
 }
 
-fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>, cap: usize) -> Result<()> {
-    if out.len() > 2000 {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| HadalError::Tool(format!("file task: {e}")))?
+}
+
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+    bytes: &mut usize,
+    cap: usize,
+) -> Result<()> {
+    if out.len() > 2000 || *bytes > cap {
         return Ok(());
     }
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
@@ -386,12 +429,14 @@ fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>, cap: usiz
                 format!("  ({size})")
             }
         ));
-        if out.join("\n").len() > cap {
+        *bytes += out.last().map_or(0, |line| line.len() + 1);
+        if *bytes > cap {
             out.push("… output truncated".into());
             return Ok(());
         }
         if is_dir && depth > 1 {
-            walk(&e.path(), &format!("{prefix}{name}/"), depth - 1, out, cap)?;
+            let prefix = format!("{prefix}{name}/");
+            walk(&e.path(), &prefix, depth - 1, out, bytes, cap)?;
         }
     }
     Ok(())
@@ -433,8 +478,13 @@ impl Tool for SearchFiles {
         }
         let root = resolve_path(ctx, args["path"].as_str().unwrap_or("."))?;
         let max = args["max_results"].as_u64().unwrap_or(60).clamp(1, 200) as usize;
-        let mut hits = Vec::new();
-        search_dir(&root, &query, max, &mut hits)?;
+        let needle = query.clone();
+        let hits = blocking(move || {
+            let mut hits = Vec::new();
+            search_dir(&root, &needle, max, &mut hits)?;
+            Ok(hits)
+        })
+        .await?;
         if hits.is_empty() {
             return Ok(ToolOutput::ok(format!("no matches for '{query}'")));
         }
@@ -514,6 +564,22 @@ mod tests {
         assert!(resolve_path(&c, "../etc/passwd").is_err());
         assert!(resolve_path(&c, "/etc/passwd").is_err());
         assert!(resolve_path(&c, "a.txt").is_ok());
+        std::fs::remove_dir_all(tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn edits_apply_to_files_with_windows_line_endings() {
+        let tmp = std::env::temp_dir().join(format!("hadal-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("a.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        let edit = json!({"path": "a.txt", "old_text": "one\ntwo", "new_text": "1\n2"});
+        let out = EditFile.execute(&ctx(&tmp), edit).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let patch = json!({"path": "a.txt", "edits": [{"old_text": "three", "new_text": "3\n4"}]});
+        let out = ApplyPatch.execute(&ctx(&tmp), patch).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let text = std::fs::read_to_string(tmp.join("a.txt")).unwrap();
+        assert_eq!(text, "1\r\n2\r\n3\r\n4\r\n");
         std::fs::remove_dir_all(tmp).ok();
     }
 
