@@ -17,8 +17,9 @@ a Phase 0 project; older tags are not maintained.
 
 ## Trust boundaries
 
-- The TUI runs as your user and has the same file, shell and network access as
-  your account. It is not a sandbox.
+- Hadal runs as your user and has the same file, shell and network access as
+  your account. It is not a sandbox. It has no server or network listener;
+  provider calls go outbound only.
 - Approval mode `full` is an operator decision to let the agent act without a
   prompt. Use `ask` for tools that can write or execute.
 - MCP servers, Hermes Python plugins and OpenClaw Node plugins run as child
@@ -28,3 +29,5 @@ a Phase 0 project; older tags are not maintained.
   or chat history by Hadal.
 - Outbound AG-UI agents are disabled unless configured; treat their responses as
   untrusted.
+- Screen tools can read and control the X11 display; enable them only on a
+  dedicated display you are willing for the agent to drive.

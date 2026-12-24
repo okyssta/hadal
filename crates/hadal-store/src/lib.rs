@@ -462,7 +462,7 @@ impl SqliteStore {
         self.with_conn(move |c| {
             let changed = c.execute(
                 "UPDATE turns SET status='interrupted', finished_at=?1,
-                    error='gateway restarted before this turn finished'
+                    error='Hadal restarted before this turn finished'
                  WHERE status IN ('queued','running')",
                 params![Utc::now().to_rfc3339()],
             )?;

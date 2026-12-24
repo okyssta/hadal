@@ -22,12 +22,12 @@ One line per platform. Binaries are built by CI for every release: Linux (x86_64
 
 **Linux / macOS**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.sh | sh
+curl -fsSL https://www.hadal.run/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/okyssta/hadal/main/scripts/install.ps1 | iex
+irm https://www.hadal.run/install.ps1 | iex
 ```
 
 The installer downloads the latest GitHub release for your OS/architecture, verifies its SHA-256, and puts `hadal` on your `PATH`. On Windows the `shell` tool needs `sh`, which [Git for Windows](https://git-scm.com/download/win) provides.
@@ -42,9 +42,16 @@ cd hadal && cargo build --release
 ## Quick start
 
 ```bash
-hadal            # opens the TUI and creates ~/.hadal on first run
-hadal --version  # print the version
+hadal                  # bare `hadal` opens the TUI and creates ~/.hadal on first run
+hadal auth deepseek    # store a key once (~/.hadal/auth.json, 0600)
+hadal providers        # every known provider; ● = ready
+hadal doctor           # check config, keys, database, workspace
+hadal update           # install the latest release in place (also /update in the TUI)
 ```
+
+The TUI checks for a newer release at startup and shows a notice; `/update`
+installs it, and `/update check` only checks. Set `HADAL_NO_UPDATE_CHECK=1` to
+skip the startup check.
 
 Inside the TUI:
 
@@ -52,6 +59,7 @@ Inside the TUI:
 - `/providers` lists providers, `/models` switches model
 - `/goal` sets a session goal, `/thinking` toggles reasoning blocks
 - `/backup` writes a SQLite snapshot, `/doctor` checks config, keys and database
+- `/update` installs the latest release
 - Ctrl+P opens the command palette; click the approval dropdown to switch Smart / Full Access / Always Ask
 
 ## Providers: any subscription, any model
@@ -59,6 +67,13 @@ Inside the TUI:
 Hadal ships a **generated catalog of 313 providers and 3,544 models** (from [models.dev](https://models.dev), the same catalog OpenCode uses), covering OpenCode's, CommandCode's, and Pi's provider sets in one registry. Providers activate **on demand** the moment you have credentials, with no config editing.
 
 Credential resolution: environment variable → `~/.hadal/auth.json` → token file → inline config. Wire formats: OpenAI-compatible chat completions, Anthropic Messages, Google Gemini, OpenAI Responses (ChatGPT/Codex subscriptions), plus 51 curated presets (OAuth refresh, local Ollama/vLLM/LM Studio, …). Switch live in the TUI with `/models` and `/providers`, no restart.
+
+Without the TUI:
+
+```bash
+hadal chat --provider commandcode --model deepseek/deepseek-v4.1-flash --query "fix the flaky test"
+hadal orchestrate --prompt "review the open PR" --synthesize
+```
 
 ## Why it's fast
 
@@ -75,6 +90,8 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 ## Features
 
 - **TUI** (bare `hadal`): Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, model/provider/connect dialogs, command palette, live TPS + cache + context ring, clickable approval modes, and a pufferfish splash that scales cleanly from 80×24 to wide terminals
+- **CLI**: `hadal chat`, `orchestrate`, `auth`, `providers`, `doctor`, `backup`, `update`
+- **Self-update**: checks the latest GitHub release, verifies its SHA-256 checksum, and replaces the binary in place
 - **Tools**: shell, read/write/edit files, patch, search, HTTP fetch, web search, memory, skills (`SKILL.md` compatible), screen control (opt-in)
 - **MCP host**: stdio + Streamable HTTP servers exposed as `mcp__<server>__<tool>`; Hermes and OpenClaw plugin sidecars
 - **Memory & skills**: SQLite (WAL + FTS5), durable facts, autolearn, skill registry
@@ -86,10 +103,10 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 |---|---|
 | `crates/hadal-core` | Agent loop, providers (313-provider catalog), tools, skills, MCP |
 | `crates/hadal-store` | SQLite persistence |
-| `crates/hadal-cli` | `hadal` binary: the TUI |
+| `crates/hadal-cli` | `hadal` binary: TUI and CLI commands |
 | `tools/gen_catalog.py` | Regenerates the provider catalog from models.dev |
-| `scripts/` | `install.sh` / `install.ps1` (one-line), `install-remote.sh`, `package.sh` (release tarballs) |
-| `docs/` | Providers, MCP, backups, testing, release process |
+| `scripts/` | `install.sh` / `install.ps1` (one-line), `package.sh` (release tarballs) |
+| `docs/` | Architecture, providers, MCP, orchestration, backups, testing, release process |
 
 ## Contributing
 

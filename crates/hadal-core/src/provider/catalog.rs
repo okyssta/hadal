@@ -690,10 +690,6 @@ fn kind_of_str(k: &str) -> ProviderKind {
 /// ~/.hadal/auth.json (written by `hadal auth <provider>`), then a per-
 /// provider token file under ~/.hadal/secrets.
 pub fn catalog_provider_config(e: &crate::provider::catalog_data::CatalogEntry) -> ProviderConfig {
-    let auth_path = crate::config::hadal_home()
-        .join("auth.json")
-        .to_string_lossy()
-        .to_string();
     let mut pc = ProviderConfig {
         kind: kind_of_str(e.kind),
         base_url: e.base_url.to_string(),
@@ -711,7 +707,8 @@ pub fn catalog_provider_config(e: &crate::provider::catalog_data::CatalogEntry) 
     if pc.kind == ProviderKind::Anthropic {
         pc.api_key_header = "x-api-key".into();
     }
-    pc.api_key_file = auth_path;
+    let auth_path = crate::config::hadal_home().join("auth.json");
+    pc.api_key_file = auth_path.to_string_lossy().into_owned();
     pc
 }
 
