@@ -380,7 +380,10 @@ pub fn provider_ready(id: &str, pc: &ProviderConfig) -> bool {
 /// `provider_ready` for a config whose stored key has already been filled in,
 /// so loading the registry does not read the credential store once per entry.
 fn usable(id: &str, pc: &ProviderConfig) -> bool {
-    if catalog::is_local(id) || api_key(pc).is_some() {
+    if catalog::is_local(id)
+        || pc.auth_mode == crate::config::AuthMode::None
+        || api_key(pc).is_some()
+    {
         return true;
     }
     if !pc.refresh_url.trim().is_empty() {
@@ -583,6 +586,11 @@ mod tests {
             provider_ready("ollama", &keyless),
             "local servers need no key"
         );
+        let open = ProviderConfig {
+            auth_mode: crate::config::AuthMode::None,
+            ..Default::default()
+        };
+        assert!(provider_ready("hadal-test-open-endpoint", &open));
     }
 
     #[test]
