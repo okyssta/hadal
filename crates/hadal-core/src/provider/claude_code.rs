@@ -152,16 +152,17 @@ impl super::Provider for ClaudeCodeProvider {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| self.error(format!("could not start claude: {e}")))?;
-        let prompt = prompt_from(&req.messages);
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(prompt.as_bytes()).await?;
-        }
         let mut stderr = child.stderr.take().expect("piped stderr");
         let errors = tokio::spawn(async move {
             let mut text = String::new();
             let _ = stderr.read_to_string(&mut text).await;
             text
         });
+        let prompt = prompt_from(&req.messages);
+        if let Some(mut stdin) = child.stdin.take() {
+            // If claude quits early, its own message says more than a broken pipe.
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+        }
 
         let mut out = ChatOutcome {
             model: req.model.clone(),
@@ -181,18 +182,25 @@ impl super::Provider for ClaudeCodeProvider {
             }
             match event["type"].as_str() {
                 Some("stream_event") => {
-                    let delta = &event["event"]["delta"];
-                    if let Some(text) = delta["text"].as_str() {
-                        // Separate the text of successive steps.
-                        if event["event"]["index"] == 0
-                            && !out.content.is_empty()
-                            && !out.content.ends_with('\n')
-                        {
-                            out.content.push_str("\n\n");
-                            let _ = tx.send(ProviderEvent::TextDelta("\n\n".into())).await;
-                        }
+                    let inner = &event["event"];
+                    // Keep the text of successive steps apart.
+                    if inner["type"] == "content_block_start"
+                        && inner["content_block"]["type"] == "text"
+                        && !out.content.is_empty()
+                        && !out.content.ends_with('\n')
+                    {
+                        out.content.push_str("\n\n");
+                        let _ = tx.send(ProviderEvent::TextDelta("\n\n".into())).await;
+                    }
+                    if let Some(text) = inner["delta"]["text"].as_str() {
                         out.content.push_str(text);
                         let _ = tx.send(ProviderEvent::TextDelta(text.to_string())).await;
+                    }
+                    if let Some(text) = inner["delta"]["thinking"].as_str() {
+                        out.reasoning.push_str(text);
+                        let _ = tx
+                            .send(ProviderEvent::ReasoningDelta(text.to_string()))
+                            .await;
                     }
                 }
                 Some("assistant") => {

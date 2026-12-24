@@ -180,13 +180,13 @@ async fn begin_at(account: Account, base: &str) -> Result<Login> {
             (redirect, url)
         }
         Account::OpenRouter => {
-            // OpenRouter echoes query parameters of the callback URL.
+            // OpenRouter hands `state` back on the callback.
             let redirect = format!("http://localhost:{port}/auth/callback");
-            let callback = format!("{redirect}?state={state}");
             let url = Url::parse_with_params(
                 &format!("{base}/auth"),
                 &[
-                    ("callback_url", callback.as_str()),
+                    ("callback_url", redirect.as_str()),
+                    ("state", state.as_str()),
                     ("code_challenge", challenge.as_str()),
                     ("code_challenge_method", "S256"),
                     ("key_label", "Hadal"),
@@ -450,16 +450,19 @@ mod tests {
 
         let login = begin_at(Account::OpenRouter, &base).await.unwrap();
         let url = Url::parse(&login.url).unwrap();
-        let callback = url
-            .query_pairs()
-            .find(|(k, _)| k == "callback_url")
-            .unwrap()
-            .1
-            .replace("localhost", "127.0.0.1");
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let redirect = param("callback_url").replace("localhost", "127.0.0.1");
+        let callback = format!("{redirect}?state={}", param("state"));
         let browser = tokio::spawn(async move {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             // A request without our state is ignored.
-            let stray = callback.split('?').next().unwrap().to_string() + "?code=evil";
+            let stray = format!("{redirect}?code=evil");
             assert_eq!(client.get(stray).send().await.unwrap().status(), 404);
             client
                 .get(format!("{callback}&code=abc"))
