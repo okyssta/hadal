@@ -44,6 +44,9 @@ pub enum AgentEvent {
     Usage {
         turn_id: Uuid,
         usage: Usage,
+        /// How long the model call took.
+        #[serde(default)]
+        duration_ms: u64,
     },
     TurnFinished {
         turn_id: Uuid,

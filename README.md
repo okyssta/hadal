@@ -84,14 +84,14 @@ Speed in an agent harness is mostly *wasted tokens and wasted turns*. Hadal atta
 - **A ~2k-token system prompt**, among the leanest of any mainstream harness. Every turn starts cheaper, and the prefix stays stable so provider prompt caches hit.
 - **Append-only conversation prefix**: history is never rewritten mid-session except at explicit compaction, keeping cache hits high turn after turn.
 - **Exact-match response cache**: identical requests (retries, repeated steps) return instantly with zero tokens.
-- **Live telemetry in the TUI**: tokens in/out, cache-hit %, tok/s, and a context ring (used / window / compress-at %), so you can *see* waste the moment it happens.
+- **Live telemetry in the TUI**: tok/s and cache-hit % over the last 10 calls, and a context bar (used / window / compact-at %), so you can *see* waste the moment it happens.
 - **Lean single binary**: one statically linked Rust binary, no runtime, no GC pauses. Cold start to an interactive TUI is sub-second.
 
 > Honest claim: "fastest" here means fastest *loop*, fewest tokens and turns per solved task for a given model, not a universal benchmark crown. Benchmarks vary by model and task; measure on your own workload.
 
 ## Features
 
-- **TUI** (bare `hadal`): Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, model/provider/connect dialogs, command palette, live TPS + cache + context ring, clickable approval modes, and a pufferfish splash that scales cleanly from 80×24 to wide terminals
+- **TUI** (bare `hadal`): Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, model/provider/connect dialogs, command palette, live TPS + cache + context bar, clickable approval modes, and a pufferfish splash that scales cleanly from 80×24 to wide terminals
 - **CLI**: `hadal chat`, `orchestrate`, `auth`, `providers`, `doctor`, `backup`, `update`
 - **Self-update**: checks the latest GitHub release, verifies its SHA-256 checksum, and replaces the binary in place
 - **Tools**: shell, read/write/edit files, patch, search, HTTP fetch, web search, memory, skills (`SKILL.md` compatible), screen control (opt-in)

@@ -220,7 +220,7 @@ impl super::Provider for ClaudeCodeProvider {
                             + count("cache_read_input_tokens")
                             + count("cache_creation_input_tokens"),
                         output_tokens: count("output_tokens"),
-                        ..Default::default()
+                        cached_tokens: count("cache_read_input_tokens"),
                     };
                     let text = event["result"].as_str().unwrap_or_default().to_string();
                     if event["is_error"] == true {
