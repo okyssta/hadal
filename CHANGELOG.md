@@ -3,6 +3,66 @@
 All notable changes to Hadal are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- The terminal UI gains session tabs, a `/settings` panel, several accounts per
+  provider, custom endpoints, image attachments, reasoning effort and `/dir`.
+- `/backup` and `/doctor` run inside the TUI.
+
+### Changed
+- The splash uses pre-rendered half-block masks built from the reference
+  pufferfish, with no runtime row-dropping or upscaling, plus a block-letter
+  `hadal` fallback on short panes.
+- `hadal auth` keeps the other saved accounts and makes the new key active.
+- The CLI approval prompt shows the whole tool call instead of cutting it off.
+
+### Fixed
+- Shell commands that write or run programs (`find -delete`, `env <cmd>`,
+  `git branch -D`, `./ls` and similar) no longer skip approval.
+- The Shell and HTTP switches in `/settings` now turn `shell` and `http_fetch`
+  off, in the CLI too.
+- Shell commands that print the environment or read outside the workspace now
+  need approval, and `search_files` no longer reads through symlinks.
+- Smart mode asks before `http_fetch` sends anything but GET or HEAD.
+- A tool call interrupted by a crash or quit no longer breaks its session, and
+  tool call ids are unique even when a provider repeats them.
+- Stop (Esc / Ctrl+C) now ends a running tool and skips the remaining calls.
+- A tool that crashes reports an error instead of hanging the turn.
+- Compaction no longer separates a tool result from its call or drops the
+  previous summary, and leaves thinking models room to write one.
+- The response cache no longer replays tool calls, and tells apart providers,
+  effort levels and attached images.
+- Reasoning effort works on current Claude models (they rejected the thinking
+  budget and `temperature`), and tool loops send signed thinking back.
+- Gemini tool calls return their thought signatures, and tool schemas with
+  `additionalProperties` are accepted.
+- DeepSeek and Kimi get their reasoning back, so tool use works past the first
+  step; servers that omit tool call indexes no longer merge calls.
+- OpenAI reasoning models are no longer sent `temperature` or `max_tokens`.
+- Long streams are no longer cut off after ten minutes, and the Gemini key stays
+  out of request URLs.
+- Anthropic conversations are prompt-cached, not just the system prompt.
+- The `shell` tool works on Windows outside Git Bash, using Git's `sh`.
+- A command that times out or is stopped takes its child processes with it, and
+  endless output no longer fills memory.
+- Long tool results keep their end, where errors usually are.
+- `http_fetch` no longer crashes on large non-ASCII pages.
+- `edit_file` and `apply_patch` work on files with Windows line endings.
+- The transcript keeps line breaks and indentation; paragraphs, lists and code
+  blocks no longer run together.
+- Replies and tool results no longer appear twice after a turn, and errors that
+  stop a turn are always shown.
+- Tool calls read as `shell  echo hi` rather than JSON, results sit under them,
+  and the approval box lays out the whole command or edit.
+- `/help`, `/doctor` and `/providers` are no longer double spaced; the command
+  palette is framed like the other dialogs; menus stay on one row per entry and
+  dialogs clear the input box in small windows; the model picker no longer
+  shows a blank entry for an endpoint with no model list.
+- The release binary is about 11% smaller.
+- Long streaming replies redraw about four times faster, at most 30 times a
+  second.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
@@ -30,7 +90,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--provider` works for catalog-only providers and fails fast when the named
   provider is missing instead of routing to `ai-gateway`.
 - Release tarball stage directories are `0755` regardless of the builder umask.
-
 ## [0.1.0] - 2026-12-12
 
 First public release. 🐡

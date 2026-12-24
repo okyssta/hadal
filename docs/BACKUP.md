@@ -4,12 +4,11 @@ Hadal stores sessions, messages, memory and settings in one SQLite database
 (`$HADAL_HOME/hadal.db`). The CLI writes a consistent snapshot with SQLite's
 `VACUUM INTO`, which is safe while the TUI or another Hadal process is running.
 
-```bash
-hadal backup
-# backup: /root/.hadal/backups/hadal-1762524000.db
-# size:   245760 bytes
+Use `/backup` in the TUI:
 
-hadal backup --out /srv/backups/hadal-before-upgrade.db
+```
+/backup
+backup: /home/you/.hadal/backups/hadal-1762524000.db
 ```
 
 - Default destination: `$HADAL_HOME/backups/hadal-<unix-seconds>.db`.

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
@@ -62,7 +62,10 @@ impl OpenClawHost {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| {
-            HadalError::Tool(format!("spawn OpenClaw plugin host for {}: {e}", dir.display()))
+            HadalError::Tool(format!(
+                "spawn OpenClaw plugin host for {}: {e}",
+                dir.display()
+            ))
         })?;
         let stdin = child
             .stdin
@@ -74,11 +77,7 @@ impl OpenClawHost {
             .ok_or_else(|| HadalError::Tool("OpenClaw host stdout unavailable".into()))?;
 
         let inner = Arc::new(Inner {
-            plugin: sanitize(
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("plugin"),
-            ),
+            plugin: sanitize(dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin")),
             stdin: tokio::sync::Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -270,10 +269,7 @@ impl OpenClawHost {
             other => other.to_string(),
         };
         if result.get("ok").and_then(Value::as_bool) == Some(false) {
-            let reason = result
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or(&text);
+            let reason = result.get("error").and_then(Value::as_str).unwrap_or(&text);
             return Ok(ToolOutput::err(reason.to_string()));
         }
         Ok(ToolOutput::ok(text))
@@ -324,7 +320,12 @@ pub struct OpenClawTool {
 }
 
 impl OpenClawTool {
-    fn new(host: Arc<OpenClawHost>, spec: ToolSpec, remote_name: String, declared: Option<bool>) -> Self {
+    fn new(
+        host: Arc<OpenClawHost>,
+        spec: ToolSpec,
+        remote_name: String,
+        declared: Option<bool>,
+    ) -> Self {
         let n = remote_name.to_lowercase();
         let mutating = declared.unwrap_or_else(|| {
             !(n.starts_with("read")
@@ -434,11 +435,7 @@ impl ToolHook for OpenClawHooks {
             "agentId": "hadal",
             "runId": call.turn_id.to_string(),
         });
-        if let Err(e) = self
-            .host
-            .call_hook("after_tool_call", event, ctx)
-            .await
-        {
+        if let Err(e) = self.host.call_hook("after_tool_call", event, ctx).await {
             tracing::warn!(plugin = %self.host.inner.plugin, "after_tool_call failed: {e}");
         }
         None
@@ -455,9 +452,7 @@ pub async fn connect_all(dir: &Path) -> Vec<Arc<dyn Tool>> {
     connect_all_with_hooks(dir).await.0
 }
 
-pub async fn connect_all_with_hooks(
-    dir: &Path,
-) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn ToolHook>>) {
+pub async fn connect_all_with_hooks(dir: &Path) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn ToolHook>>) {
     let empty = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return empty;
@@ -520,7 +515,13 @@ pub async fn connect_all_with_hooks(
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

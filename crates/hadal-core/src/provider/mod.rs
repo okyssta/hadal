@@ -41,6 +41,10 @@ pub trait Provider: Send + Sync {
 
 pub struct ProviderRegistry {
     providers: std::sync::RwLock<BTreeMap<String, Arc<dyn Provider>>>,
+    /// The effective config this registry was built from. Kept so per-model
+    /// metadata and custom endpoints survive a provider reload and so the TUI
+    /// can resolve budgets without a second config read.
+    config: std::sync::RwLock<Config>,
     /// Providers that actually hold credentials (or need none). Built
     /// providers stay in the registry without a key so `/models` can list
     /// them, but the UI must not call those "connected".
@@ -54,8 +58,21 @@ impl ProviderRegistry {
         let ready = providers.keys().cloned().collect();
         Self {
             providers: std::sync::RwLock::new(providers),
+            config: std::sync::RwLock::new(Config::default()),
             ready: std::sync::RwLock::new(ready),
         }
+    }
+
+    /// Replace the stored config (after the wizard saves a custom endpoint).
+    pub fn set_config(&self, cfg: Config) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Insert or replace one provider (e.g. after `hadal auth` writes a new
@@ -87,28 +104,43 @@ impl ProviderRegistry {
 
     pub fn from_config(cfg: &Config) -> Result<Self> {
         let mut providers = BTreeMap::new();
+        // Read the private credential store once per registry load. Probing it
+        // per provider cost hundreds of file reads on a cold start.
+        let auth = crate::provider::load_auth_keys();
         let mut ready = BTreeSet::new();
         for (id, pc) in &cfg.providers {
             if !pc.enabled {
                 continue;
             }
-            let p = build_provider(id, pc)?;
-            if provider_ready(id, pc) {
+            let mut pc = pc.clone();
+            if pc.api_key.is_none() {
+                if let Some(key) = resolved_key(id, &pc, &auth) {
+                    pc.api_key = Some(key);
+                }
+            }
+            let p = build_provider(id, &pc)?;
+            if usable(id, &pc) {
                 ready.insert(id.clone());
             }
             providers.insert(id.clone(), p);
         }
         // Catalog providers (models.dev / OpenCode + CommandCode + Pi sets)
         // are added on demand: any catalog entry the user has credentials
-        // for becomes usable without editing config.toml.
+        // for becomes usable without editing config.toml. Check credentials
+        // before allocating its model list.
         for entry in catalog_data::CATALOG {
             if providers.contains_key(entry.id) {
                 continue;
             }
-            let pc = catalog::catalog_provider_config(entry);
-            if crate::provider::api_key_for(entry.id, &pc).is_none() && !catalog::is_local(entry.id)
-            {
+            let local = catalog::is_local(entry.id);
+            if !local && !env_ready(entry.key_env) && !auth.contains_key(entry.id) {
                 continue;
+            }
+            let mut pc = catalog::catalog_provider_config(entry);
+            if pc.api_key.is_none() {
+                if let Some(key) = resolved_key(entry.id, &pc, &auth) {
+                    pc.api_key = Some(key);
+                }
             }
             if let Ok(p) = build_provider(entry.id, &pc) {
                 providers.insert(entry.id.to_string(), p);
@@ -117,6 +149,7 @@ impl ProviderRegistry {
         }
         Ok(Self {
             providers: std::sync::RwLock::new(providers),
+            config: std::sync::RwLock::new(cfg.clone()),
             ready: std::sync::RwLock::new(ready),
         })
     }
@@ -153,26 +186,102 @@ impl ProviderRegistry {
         let mut out = Vec::new();
         let guard = self.providers.read().unwrap_or_else(|e| e.into_inner());
         for (id, p) in guard.iter() {
-            let cat = catalog::catalog_entry(id);
-            for (i, m) in p.models().iter().enumerate() {
-                let cw = cat
-                    .and_then(|e| e.context_windows.get(i).copied())
-                    .filter(|c| *c > 0);
+            for m in p.models() {
+                let meta = self.model_meta(id, &m);
                 out.push(ModelInfo {
-                    id: m.clone(),
+                    id: m,
                     provider: id.clone(),
-                    context_window: cw,
-                    supports_tools: true,
-                    supports_vision: false,
+                    context_window: meta.context_window,
+                    supports_tools: meta.supports_tools.unwrap_or(true),
+                    supports_vision: meta.supports_vision.unwrap_or(false),
                 });
             }
         }
         out
     }
 
+    /// Resolve one model's capabilities: the user's override wins, then cached
+    /// detected metadata, then the catalog's context window. Unknown stays
+    /// `None`; callers decide the labelled default.
+    pub fn model_meta(&self, provider: &str, model: &str) -> ResolvedModel {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let entry = cfg
+            .providers
+            .get(provider)
+            .and_then(|pc| pc.model_map.get(model));
+        let (detected, overrides) = match entry {
+            Some(e) => (e.detected.clone(), e.overrides.clone()),
+            None => (Default::default(), Default::default()),
+        };
+        let catalog_window = catalog::catalog_entry(provider)
+            .and_then(|e| {
+                e.models
+                    .iter()
+                    .position(|m| *m == model)
+                    .and_then(|i| e.context_windows.get(i).copied())
+            })
+            .filter(|w| *w > 0);
+        let pick = |o: Option<u64>, d: Option<u64>, fallback: Option<u64>| o.or(d).or(fallback);
+        ResolvedModel {
+            context_window: pick(
+                overrides.context_window,
+                detected.context_window,
+                catalog_window,
+            ),
+            max_output_tokens: pick_u32(overrides.max_output_tokens, detected.max_output_tokens),
+            supports_tools: overrides.supports_tools.or(detected.supports_tools),
+            supports_vision: overrides.supports_vision.or(detected.supports_vision),
+            supports_effort: overrides.supports_effort.or(detected.supports_effort),
+            detected,
+            overrides,
+        }
+    }
+
     pub fn default_for(&self, provider: &str) -> Option<Arc<dyn Provider>> {
         self.get(provider)
     }
+
+    /// Build one provider from `cfg` (custom entries included) and install it.
+    pub fn install_from_config(&self, cfg: &Config, id: &str) -> Result<()> {
+        let pc = cfg
+            .providers
+            .get(id)
+            .cloned()
+            .or_else(|| catalog::catalog_provider_config_for(id))
+            .ok_or_else(|| HadalError::Config(format!("unknown provider '{id}'")))?;
+        let auth = load_auth_keys();
+        let mut pc = pc;
+        if pc.api_key.is_none() {
+            if let Some(key) = resolved_key(id, &pc, &auth) {
+                pc.api_key = Some(key);
+            }
+        }
+        let p = build_provider(id, &pc)?;
+        let ready = usable(id, &pc);
+        self.upsert(id, p, ready);
+        self.set_config(cfg.clone());
+        Ok(())
+    }
+}
+
+/// One model's resolved capabilities. `detected` and `overrides` are kept for
+/// the shared model editor ("512k · Set by you" with "Detected 128k").
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedModel {
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_effort: Option<bool>,
+    pub detected: crate::config::ModelCapabilities,
+    pub overrides: crate::config::ModelCapabilities,
+}
+
+fn pick_u32(override_v: Option<u64>, detected: Option<u64>) -> Option<u32> {
+    override_v
+        .or(detected)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .filter(|v| *v > 0)
 }
 
 pub fn build_provider(id: &str, pc: &ProviderConfig) -> Result<Arc<dyn Provider>> {
@@ -200,25 +309,59 @@ pub(crate) fn build_inner(id: &str, pc: &ProviderConfig, base: &str) -> Result<A
     }
 }
 
-/// OpenCode/Pi-style credential store: `$HADAL_HOME/auth.json` (normally
-/// `~/.hadal/auth.json`) maps provider id to {"key": "..."} (or a bare
-/// string). Written by `hadal auth <provider>` and the TUI's `/connect`.
-pub(crate) fn auth_json_key(provider_id: &str) -> Option<String> {
+/// Load the whole credential store once: provider id -> key. The file is
+/// `<HADAL_HOME>/auth.json`; both `{"key": "..."}` entries and bare strings
+/// are accepted, matching the old format.
+pub(crate) fn load_auth_keys() -> BTreeMap<String, String> {
     let path = crate::config::hadal_home().join("auth.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let entry = v.get(provider_id)?;
-    if let Some(k) = entry.get("key").and_then(|k| k.as_str()) {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_string());
+    let Some(text) = std::fs::read_to_string(path).ok() else {
+        return BTreeMap::new();
+    };
+    let Some(value) = serde_json::from_str::<serde_json::Value>(&text).ok() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    if let Some(obj) = value.as_object() {
+        for (id, entry) in obj {
+            let key = entry
+                .get("accounts")
+                .and_then(|a| a.as_array())
+                .and_then(|accounts| {
+                    let active = entry.get("active").and_then(|v| v.as_str());
+                    accounts.iter().find(|a| {
+                        active
+                            .map(|id| a.get("id").and_then(|v| v.as_str()) == Some(id))
+                            .unwrap_or(false)
+                    })
+                })
+                .and_then(|a| a.get("key"))
+                .and_then(|k| k.as_str())
+                .or_else(|| entry.get("key").and_then(|k| k.as_str()))
+                .or_else(|| entry.as_str())
+                .map(str::trim)
+                .filter(|k| !k.is_empty());
+            if let Some(key) = key {
+                out.insert(id.clone(), key.to_string());
+            }
         }
     }
-    if let Some(k) = entry.as_str() {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_string());
-        }
-    }
-    None
+    out
+}
+
+fn env_ready(name: &str) -> bool {
+    !name.is_empty()
+        && std::env::var(name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+}
+
+/// Credential precedence: environment/config first, then the saved store.
+fn resolved_key(id: &str, pc: &ProviderConfig, auth: &BTreeMap<String, String>) -> Option<String> {
+    api_key(pc).or_else(|| auth.get(id).cloned())
+}
+
+pub(crate) fn auth_json_key(provider_id: &str) -> Option<String> {
+    load_auth_keys().remove(provider_id)
 }
 
 pub(crate) fn api_key_for(provider_id: &str, pc: &ProviderConfig) -> Option<String> {
@@ -231,7 +374,16 @@ pub(crate) fn api_key_for(provider_id: &str, pc: &ProviderConfig) -> Option<Stri
 /// Whether a provider can make a request now: key present (env, config,
 /// key file, auth.json), local server, or a refreshable OAuth token.
 pub fn provider_ready(id: &str, pc: &ProviderConfig) -> bool {
-    if catalog::is_local(id) || api_key_for(id, pc).is_some() {
+    api_key_for(id, pc).is_some() || usable(id, pc)
+}
+
+/// `provider_ready` for a config whose stored key has already been filled in,
+/// so loading the registry does not read the credential store once per entry.
+fn usable(id: &str, pc: &ProviderConfig) -> bool {
+    if catalog::is_local(id)
+        || pc.auth_mode == crate::config::AuthMode::None
+        || api_key(pc).is_some()
+    {
         return true;
     }
     if !pc.refresh_url.trim().is_empty() {
@@ -263,9 +415,7 @@ pub(crate) fn api_key(pc: &ProviderConfig) -> Option<String> {
     }
     if !pc.api_key_file.trim().is_empty() {
         let expanded = if let Some(rest) = pc.api_key_file.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(rest))
-                .unwrap_or_else(|_| std::path::PathBuf::from(&pc.api_key_file))
+            crate::config::home_dir().join(rest)
         } else {
             std::path::PathBuf::from(&pc.api_key_file)
         };
@@ -287,13 +437,24 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
         .pool_max_idle_per_host(16)
         .tcp_keepalive(std::time::Duration::from_secs(45))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
+        // Per read, not for the whole reply: a long stream stays open.
+        .read_timeout(std::time::Duration::from_secs(300))
         .user_agent(concat!("hadal/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| HadalError::Config(format!("http client: {e}")))
 }
 
 /// Retry only before any stream bytes are consumed.
+/// OpenAI's reasoning models reject `temperature`, and on Chat Completions
+/// `max_tokens`.
+pub(crate) fn is_openai_reasoning(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    ["gpt-5", "o1", "o3", "o4"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+        && !id.contains("chat")
+}
+
 pub(crate) async fn send_with_retry<F>(build: F, provider: &str) -> Result<reqwest::Response>
 where
     F: Fn() -> Result<reqwest::RequestBuilder>,
@@ -368,6 +529,51 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual timing probe"]
+    fn registry_load_cost() {
+        let dir =
+            std::env::temp_dir().join(format!("hadal-registry-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_home = std::env::var_os("HADAL_HOME");
+        // SAFETY: this test runs with --test-threads=1 and restores the value.
+        unsafe {
+            std::env::set_var("HADAL_HOME", &dir);
+        }
+        let cfg = Config::default();
+        let iterations = 20;
+
+        // Warm up both paths.
+        let _ = ProviderRegistry::from_config(&cfg);
+        for entry in catalog_data::CATALOG {
+            let pc = catalog::catalog_provider_config(entry);
+            let _ = crate::provider::api_key_for(entry.id, &pc);
+        }
+
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            for entry in catalog_data::CATALOG {
+                let pc = catalog::catalog_provider_config(entry);
+                let _ = crate::provider::api_key_for(entry.id, &pc);
+            }
+        }
+        let old = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = ProviderRegistry::from_config(&cfg);
+        }
+        let new = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("HADAL_HOME", v) },
+            None => unsafe { std::env::remove_var("HADAL_HOME") },
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        println!("registry load: old {old:.2} ms, new {new:.2} ms over {iterations} runs");
+        assert!(new < old, "registry load did not get faster");
+    }
+
+    #[test]
     fn readiness_requires_credentials() {
         let keyless = ProviderConfig::default();
         assert!(!provider_ready("hadal-test-keyless-provider", &keyless));
@@ -380,6 +586,11 @@ mod tests {
             provider_ready("ollama", &keyless),
             "local servers need no key"
         );
+        let open = ProviderConfig {
+            auth_mode: crate::config::AuthMode::None,
+            ..Default::default()
+        };
+        assert!(provider_ready("hadal-test-open-endpoint", &open));
     }
 
     #[test]
@@ -438,5 +649,61 @@ mod tests {
             retry_delay(&headers, Duration::from_millis(400)),
             Duration::from_millis(400)
         );
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use crate::config::{ModelCapabilities, ModelEntry};
+
+    #[test]
+    fn overrides_win_over_detected_and_catalog() {
+        let mut cfg = Config::default();
+        let mut pc = ProviderConfig {
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            ..Default::default()
+        };
+        pc.model_map.insert(
+            "lab/code.1".into(),
+            ModelEntry {
+                manual: true,
+                detected: ModelCapabilities {
+                    context_window: Some(128_000),
+                    supports_tools: Some(true),
+                    ..Default::default()
+                },
+                overrides: ModelCapabilities {
+                    context_window: Some(512_000),
+                    supports_effort: Some(true),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.insert("desk".into(), pc.clone());
+        let reg = ProviderRegistry::from_config(&cfg).unwrap();
+        let meta = reg.model_meta("desk", "lab/code.1");
+        assert_eq!(meta.context_window, Some(512_000));
+        assert_eq!(meta.detected.context_window, Some(128_000));
+        assert_eq!(meta.supports_tools, Some(true));
+        assert_eq!(meta.supports_effort, Some(true));
+        assert_eq!(meta.supports_vision, None);
+    }
+
+    #[test]
+    fn unknown_stays_unknown() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "desk".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                ..Default::default()
+            },
+        );
+        let reg = ProviderRegistry::from_config(&cfg).unwrap();
+        let meta = reg.model_meta("desk", "mystery-model");
+        assert_eq!(meta.context_window, None);
+        assert_eq!(meta.supports_effort, None);
+        assert_eq!(meta.supports_tools, None);
     }
 }

@@ -39,8 +39,7 @@ cases each, so every `cargo test --workspace` run generates 10,000 inputs:
 | `generated_paths_never_escape_the_workspace` | 5,000 random relative paths from `[A-Za-z0-9_./ -]` | any path that resolves must stay under the workspace root |
 | `generated_metacharacter_commands_are_never_read_only` | 5,000 commands containing a shell control character (`;`, `&`, pipe, redirect, backtick, `$`, newline) | the read-only classifier must never return true |
 
-These complement, not replace, the provider matrix. The manual runner fixes the
-case count at 5,000 per test; change the `Config` in the test if you need more.
+These complement, not replace, the provider matrix.
 
 ## Release smoke test
 

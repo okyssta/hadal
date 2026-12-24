@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not include API keys or auth tokens. For security issues, use the
-        private reporting link in SECURITY.md instead.
+        Do not include API keys or tokens. For security
+        issues, use the private reporting link in SECURITY.md instead.
   - type: input
     id: version
     attributes:
@@ -20,10 +20,11 @@ body:
     attributes:
       label: Surface
       options:
-        - TUI
-        - CLI (chat / orchestrate / auth / providers / doctor)
-        - Tools / plugins / MCP
+        - Terminal UI
+        - CLI commands
         - Providers / models
+        - Tools / plugins / MCP
+        - Sessions / storage
         - Packaging / installer
     validations:
       required: true
@@ -31,7 +32,7 @@ body:
     id: steps
     attributes:
       label: Reproduction
-      description: Exact commands or keys pressed, and what happened.
+      description: Exact commands or clicks, and what happened.
     validations:
       required: true
   - type: textarea
@@ -44,4 +45,4 @@ body:
     id: evidence
     attributes:
       label: Logs or screenshots
-      description: Redact provider keys and auth tokens.
+      description: Redact tokens, pairing codes and provider keys.

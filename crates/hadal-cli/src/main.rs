@@ -17,11 +17,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod creds;
+mod palette;
+mod picker;
 mod tui;
 mod update;
-
-static TUI_APPROVAL_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<tui::ApprovalItem>> =
-    std::sync::OnceLock::new();
 
 #[derive(Default)]
 struct EventBus {
@@ -168,7 +168,7 @@ fn apply_route_override(config: &mut Config, provider: Option<String>, model: Op
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let filter = if cli.verbose {
-        "hadal=debug,tower_http=debug"
+        "hadal=debug"
     } else {
         "hadal=info"
     };
@@ -182,6 +182,23 @@ async fn main() -> Result<()> {
     let paths = Paths::discover()?;
     paths.ensure()?;
     let mut config = Config::load(&paths)?;
+    // `hadal init` writes the file as configured, without the overlay below.
+    let saved_config = config.clone();
+    // Sparse UI overlay wins over built-in defaults for new sessions.
+    if let Some(effort) = config
+        .ui
+        .overrides
+        .effort
+        .as_deref()
+        .and_then(hadal_core::model::Effort::parse)
+    {
+        config.agent.effort = effort;
+    }
+    if let Some(model) = config.ui.overrides.default_model.clone()
+        && !model.trim().is_empty()
+    {
+        config.agent.default_model = model;
+    }
 
     match cli.command.unwrap_or(Commands::Tui {
         session: None,
@@ -215,38 +232,24 @@ async fn main() -> Result<()> {
                     "provider '{provider}' is unknown — try `hadal providers` to list all"
                 );
             }
-            // OpenCode-style credential store: ~/.hadal/auth.json
-            {
-                let auth_path = paths.home.join("auth.json");
-                let mut store: serde_json::Value = std::fs::read_to_string(&auth_path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_else(|| serde_json::json!({}));
-                if let Some(obj) = store.as_object_mut() {
-                    obj.insert(
-                        provider.clone(),
-                        serde_json::json!({ "type": "api", "key": token }),
-                    );
-                }
-                let text = serde_json::to_string_pretty(&store)?;
-                std::fs::write(&auth_path, text)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &auth_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                println!(
-                    "stored credential for '{provider}' in {}",
-                    auth_path.display()
-                );
-                return Ok(());
+            // Same store as `/connect`: saved accounts are kept, and this key
+            // becomes the active one.
+            let existing = creds::accounts(&provider)
+                .into_iter()
+                .find(|account| account.key == token);
+            match existing {
+                Some(account) => creds::set_active(&provider, &account.id),
+                None => creds::add_account(&provider, "CLI", token).map(|_| ()),
             }
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "stored credential for '{provider}' in {}",
+                creds::store_path().display()
+            );
+            return Ok(());
         }
         Commands::Init => {
-            config.save(&paths)?;
+            saved_config.save(&paths)?;
             println!("Hadal home: {}", paths.home.display());
             println!("Config:     {}", paths.config_file.display());
             println!("Skills:     {}", paths.skills_dir.display());
@@ -382,7 +385,6 @@ async fn main() -> Result<()> {
         } => {
             apply_route_override(&mut config, provider, model);
             let (approval_tx, approval_rx) = tokio::sync::mpsc::channel::<tui::ApprovalItem>(16);
-            let _ = TUI_APPROVAL_TX.set(approval_tx.clone());
             let (tui_approver, mode_handle) = tui::approver_with_mode(approval_tx);
             let approver: Arc<dyn Approver> = if yes {
                 Arc::new(AutoApprover)
@@ -390,15 +392,16 @@ async fn main() -> Result<()> {
                 tui_approver
             };
             let state = build_state(config.clone(), &paths, approver).await?;
-            let agent = state.agent.clone();
             let sid = match session {
-                Some(s) => Uuid::parse_str(&s).context("invalid session id")?,
-                None => agent.create_session("New chat").await?.id,
+                Some(s) => Some(Uuid::parse_str(&s).context("invalid session id")?),
+                None => None,
             };
+            let (bus, _) = broadcast::channel::<AgentEvent>(512);
             tui::run_tui_with_rx(
-                agent,
-                state.bus.sender(sid),
-                Some(sid),
+                state.agent,
+                paths.clone(),
+                bus,
+                sid,
                 approval_rx,
                 mode_handle,
             )
@@ -532,6 +535,8 @@ async fn build_state(
             registry = registry.register(tool);
         }
         plugin_hooks.extend(openclaw_hooks);
+        // The Shell and HTTP toggles remove their tools.
+        registry.apply_config(&config.tools);
         (Arc::new(registry), plugin_hooks)
     };
     let (tools, plugin_hooks) = tools;
@@ -829,9 +834,7 @@ impl Approver for CliApprover {
     async fn approve(&self, req: ApprovalRequest) -> hadal_core::Result<ApprovalDecision> {
         println!(
             "\n\x1b[33mapprove?\x1b[0m {} {}\n  {} [y/N] ",
-            req.name,
-            truncate(&req.arguments.to_string(), 400),
-            req.reason
+            req.name, req.arguments, req.reason
         );
         use std::io::Write;
         std::io::stdout().flush().ok();

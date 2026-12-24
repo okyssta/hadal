@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use hadal_core::error::{HadalError, Result};
@@ -75,7 +75,10 @@ impl SqliteStore {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| HadalError::Store("db lock".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HadalError::Store("db lock".into()))?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -89,7 +92,9 @@ impl SqliteStore {
                 total_input_tokens INTEGER NOT NULL DEFAULT 0,
                 total_output_tokens INTEGER NOT NULL DEFAULT 0,
                 system_extra TEXT NOT NULL DEFAULT '',
-                allowed_tools TEXT NOT NULL DEFAULT '[]'
+                allowed_tools TEXT NOT NULL DEFAULT '[]',
+                effort TEXT NOT NULL DEFAULT 'auto',
+                directory TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS messages (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,6 +105,7 @@ impl SqliteStore {
                 tool_calls TEXT NOT NULL DEFAULT '[]',
                 tool_call_id TEXT,
                 name TEXT,
+                attachments TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
@@ -208,6 +214,61 @@ impl SqliteStore {
             )
             .map_err(|e| HadalError::Store(format!("add sessions.allowed_tools: {e}")))?;
         }
+        let has_effort = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(sessions)")
+                .map_err(|e| HadalError::Store(format!("sessions schema: {e}")))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HadalError::Store(format!("sessions schema: {e}")))?;
+            cols.filter_map(|c| c.ok()).any(|c| c == "effort")
+        };
+        if !has_effort {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT 'auto'",
+                [],
+            )
+            .map_err(|e| HadalError::Store(format!("add sessions.effort: {e}")))?;
+        }
+        let has_directory = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(sessions)")
+                .map_err(|e| HadalError::Store(format!("sessions schema: {e}")))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HadalError::Store(format!("sessions schema: {e}")))?;
+            cols.filter_map(|c| c.ok()).any(|c| c == "directory")
+        };
+        if !has_directory {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN directory TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| HadalError::Store(format!("add sessions.directory: {e}")))?;
+        }
+        let has_attachments = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(messages)")
+                .map_err(|e| HadalError::Store(format!("messages schema: {e}")))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HadalError::Store(format!("messages schema: {e}")))?;
+            cols.filter_map(|c| c.ok()).any(|c| c == "attachments")
+        };
+        if !has_attachments {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| HadalError::Store(format!("add messages.attachments: {e}")))?;
+        }
+        let has_reasoning = conn
+            .prepare("SELECT reasoning FROM messages LIMIT 0")
+            .is_ok();
+        if !has_reasoning {
+            conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])
+                .map_err(|e| HadalError::Store(format!("add messages.reasoning: {e}")))?;
+        }
 
         let fts = conn
             .execute_batch(
@@ -260,8 +321,12 @@ impl SqliteStore {
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
         let key = key.to_string();
         self.with_conn(move |c| {
-            Ok(c.query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| r.get(0))
-                .optional()?)
+            Ok(
+                c.query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            )
         })
         .await
     }
@@ -363,23 +428,13 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn finish_turn(
-        &self,
-        id: Uuid,
-        status: &str,
-        error: Option<&str>,
-    ) -> Result<()> {
+    pub async fn finish_turn(&self, id: Uuid, status: &str, error: Option<&str>) -> Result<()> {
         let status = status.to_string();
         let error = error.map(str::to_string);
         self.with_conn(move |c| {
             c.execute(
                 "UPDATE turns SET status=?2, finished_at=?3, error=?4 WHERE id=?1",
-                params![
-                    id.to_string(),
-                    status,
-                    Utc::now().to_rfc3339(),
-                    error
-                ],
+                params![id.to_string(), status, Utc::now().to_rfc3339(), error],
             )?;
             Ok(())
         })
@@ -578,6 +633,8 @@ impl ConversationStore for SqliteStore {
             total_output_tokens: 0,
             system_extra: String::new(),
             allowed_tools: Vec::new(),
+            effort: hadal_core::model::Effort::Auto,
+            directory: String::new(),
         };
         let s2 = s.clone();
         self.with_conn(move |c| {
@@ -604,7 +661,7 @@ impl ConversationStore for SqliteStore {
             let s = c
                 .query_row(
                     "SELECT id,title,provider,model,created_at,updated_at,summary,
-                            total_input_tokens,total_output_tokens,system_extra,allowed_tools
+                            total_input_tokens,total_output_tokens,system_extra,allowed_tools,effort,directory
                      FROM sessions WHERE id=?1",
                     params![id.to_string()],
                     row_to_session,
@@ -619,7 +676,7 @@ impl ConversationStore for SqliteStore {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
                 "SELECT id,title,provider,model,created_at,updated_at,summary,
-                        total_input_tokens,total_output_tokens,system_extra,allowed_tools
+                        total_input_tokens,total_output_tokens,system_extra,allowed_tools,effort,directory
                  FROM sessions ORDER BY updated_at DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -634,7 +691,7 @@ impl ConversationStore for SqliteStore {
     async fn list_messages(&self, session: Uuid) -> Result<Vec<ChatMessage>> {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
-                "SELECT id,role,content,tool_calls,tool_call_id,name,created_at
+                "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning
                  FROM messages WHERE session_id=?1 ORDER BY seq ASC",
             )?;
             let rows = stmt
@@ -646,13 +703,18 @@ impl ConversationStore for SqliteStore {
                     let tool_call_id: Option<String> = r.get(4)?;
                     let name: Option<String> = r.get(5)?;
                     let created: String = r.get(6)?;
+                    let attachments: String = r.get(7).unwrap_or_else(|_| "[]".into());
                     Ok(ChatMessage {
                         id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
                         role: parse_role(&role),
                         content,
-                        tool_calls: serde_json::from_str::<Vec<ToolCall>>(&calls).unwrap_or_default(),
+                        tool_calls: serde_json::from_str::<Vec<ToolCall>>(&calls)
+                            .unwrap_or_default(),
                         tool_call_id,
                         name,
+                        attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+                        reasoning: r.get(8)?,
+                        replay: None,
                         created_at: ts(&created),
                     })
                 })?
@@ -927,7 +989,7 @@ impl ConversationStore for SqliteStore {
                 };
                 let rows: Vec<ChatMessage> = {
                     let mut stmt = c.prepare(
-                        "SELECT id,role,content,tool_calls,tool_call_id,name,created_at
+                        "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning
                          FROM messages WHERE session_id=?1 AND seq<=?2 ORDER BY seq ASC",
                     )?;
                     let mapped = stmt.query_map(params![source_id, cutoff], |r| {
@@ -942,6 +1004,12 @@ impl ConversationStore for SqliteStore {
                             .unwrap_or_default(),
                             tool_call_id: r.get(4)?,
                             name: r.get(5)?,
+                            attachments: serde_json::from_str::<Vec<hadal_core::model::Attachment>>(
+                                &r.get::<_, String>(7).unwrap_or_else(|_| "[]".into()),
+                            )
+                            .unwrap_or_default(),
+                            reasoning: r.get(8)?,
+                            replay: None,
                             created_at: ts(&r.get::<_, String>(6)?),
                         })
                     })?;
@@ -975,8 +1043,8 @@ impl ConversationStore for SqliteStore {
                         message.tool_call_id = Some(calls.get(&old).cloned().unwrap_or(old));
                     }
                     tx.execute(
-                        "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                        "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             message.id.to_string(),
                             new_id.to_string(),
@@ -985,7 +1053,9 @@ impl ConversationStore for SqliteStore {
                             serde_json::to_string(&message.tool_calls)?,
                             message.tool_call_id,
                             message.name,
-                            message.created_at.to_rfc3339()
+                            message.created_at.to_rfc3339(),
+                            serde_json::to_string(&message.attachments)?,
+                            message.reasoning
                         ],
                     )?;
                     tx.execute(
@@ -1011,8 +1081,8 @@ impl ConversationStore for SqliteStore {
         self.with_conn(move |c| {
             let tx = c.transaction()?;
             tx.execute(
-                "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     m.id.to_string(),
                     sid,
@@ -1021,7 +1091,9 @@ impl ConversationStore for SqliteStore {
                     serde_json::to_string(&m.tool_calls)?,
                     m.tool_call_id,
                     m.name,
-                    m.created_at.to_rfc3339()
+                    m.created_at.to_rfc3339(),
+                    serde_json::to_string(&m.attachments)?,
+                        m.reasoning
                 ],
             )?;
             tx.execute(
@@ -1056,11 +1128,35 @@ impl ConversationStore for SqliteStore {
         self.with_conn(move |c| {
             c.execute(
                 "UPDATE sessions SET system_extra=?2, updated_at=?3 WHERE id=?1",
-                params![
-                    session.to_string(),
-                    system_extra,
-                    Utc::now().to_rfc3339()
-                ],
+                params![session.to_string(), system_extra, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_session_effort(
+        &self,
+        session: Uuid,
+        effort: hadal_core::model::Effort,
+    ) -> Result<()> {
+        let effort = effort.key().to_string();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE sessions SET effort=?2, updated_at=?3 WHERE id=?1",
+                params![session.to_string(), effort, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_session_directory(&self, session: Uuid, directory: &str) -> Result<()> {
+        let directory = directory.to_string();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE sessions SET directory=?2, updated_at=?3 WHERE id=?1",
+                params![session.to_string(), directory, Utc::now().to_rfc3339()],
             )?;
             Ok(())
         })
@@ -1097,7 +1193,11 @@ impl ConversationStore for SqliteStore {
             c.execute(
                 "UPDATE sessions SET total_input_tokens=total_input_tokens+?2,
                         total_output_tokens=total_output_tokens+?3 WHERE id=?1",
-                params![session.to_string(), u.input_tokens as i64, u.output_tokens as i64],
+                params![
+                    session.to_string(),
+                    u.input_tokens as i64,
+                    u.output_tokens as i64
+                ],
             )?;
             Ok(())
         })
@@ -1159,13 +1259,22 @@ impl ConversationStore for SqliteStore {
                 params![session.to_string()],
             )
             .ok();
-            tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.to_string()])?;
+            tx.execute(
+                "DELETE FROM messages WHERE session_id=?1",
+                params![session.to_string()],
+            )?;
             tx.execute(
                 "DELETE FROM tool_audit WHERE session_id=?1",
                 params![session.to_string()],
             )?;
-            tx.execute("DELETE FROM turns WHERE session_id=?1", params![session.to_string()])?;
-            tx.execute("DELETE FROM sessions WHERE id=?1", params![session.to_string()])?;
+            tx.execute(
+                "DELETE FROM turns WHERE session_id=?1",
+                params![session.to_string()],
+            )?;
+            tx.execute(
+                "DELETE FROM sessions WHERE id=?1",
+                params![session.to_string()],
+            )?;
             tx.commit()?;
             Ok(())
         })
@@ -1197,8 +1306,8 @@ impl ConversationStore for SqliteStore {
             ));
             for m in system.iter().chain(std::iter::once(&summary_message)).chain(rest.iter()) {
                 tx.execute(
-                    "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![
                         m.id.to_string(),
                         session.to_string(),
@@ -1207,7 +1316,9 @@ impl ConversationStore for SqliteStore {
                         serde_json::to_string(&m.tool_calls)?,
                         m.tool_call_id,
                         m.name,
-                        m.created_at.to_rfc3339()
+                        m.created_at.to_rfc3339(),
+                        serde_json::to_string(&m.attachments)?,
+                        m.reasoning
                     ],
                 )?;
                 tx.execute(
@@ -1240,6 +1351,12 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
+        effort: r
+            .get::<_, String>(11)
+            .ok()
+            .and_then(|s| hadal_core::model::Effort::parse(&s))
+            .unwrap_or(hadal_core::model::Effort::Auto),
+        directory: r.get::<_, String>(12).unwrap_or_default(),
     })
 }
 
@@ -1279,7 +1396,8 @@ impl MemoryAccess for SqliteStore {
                             Ok(MemoryHit {
                                 id: r.get(0)?,
                                 content: r.get(1)?,
-                                tags: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                                tags: serde_json::from_str(&r.get::<_, String>(2)?)
+                                    .unwrap_or_default(),
                                 created_at: r.get(3)?,
                                 score: -r.get::<_, f64>(4).unwrap_or(0.0),
                             })
@@ -1398,7 +1516,12 @@ impl SqliteStore {
     }
 
     /// Update a memory's content and optionally its tags, keeping FTS in sync.
-    pub async fn update_memory(&self, id: &str, content: &str, tags: Option<Vec<String>>) -> Result<bool> {
+    pub async fn update_memory(
+        &self,
+        id: &str,
+        content: &str,
+        tags: Option<Vec<String>>,
+    ) -> Result<bool> {
         let id = id.to_string();
         let content = content.to_string();
         self.with_conn(move |c| {
@@ -1421,11 +1544,8 @@ impl SqliteStore {
                 "UPDATE memories SET content=?2, tags=?3 WHERE id=?1",
                 params![id, content, tags_json],
             )?;
-            tx.execute(
-                "DELETE FROM memories_fts WHERE id=?1",
-                params![id],
-            )
-            .ok();
+            tx.execute("DELETE FROM memories_fts WHERE id=?1", params![id])
+                .ok();
             tx.execute(
                 "INSERT INTO memories_fts(id,content,tags) VALUES(?1,?2,?3)",
                 params![id, content, tags_json],
@@ -1474,7 +1594,11 @@ fn recent_sync(c: &Connection, limit: usize) -> DbResult<Vec<MemoryHit>> {
 fn sanitize_fts(q: &str) -> String {
     let terms: Vec<String> = q
         .split_whitespace()
-        .map(|t| t.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect::<String>())
+        .map(|t| {
+            t.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{t}\"*"))
         .collect();
@@ -1488,8 +1612,14 @@ mod tests {
     #[tokio::test]
     async fn session_roundtrip() {
         let store = SqliteStore::open_memory().unwrap();
-        let s = store.create_session("Test", "openai", "gpt-4o-mini").await.unwrap();
-        store.append_message(s.id, &ChatMessage::user("hello world")).await.unwrap();
+        let s = store
+            .create_session("Test", "openai", "gpt-4o-mini")
+            .await
+            .unwrap();
+        store
+            .append_message(s.id, &ChatMessage::user("hello world"))
+            .await
+            .unwrap();
         let msgs = store.list_messages(s.id).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "hello world");
@@ -1500,7 +1630,10 @@ mod tests {
     #[tokio::test]
     async fn memory_search() {
         let store = SqliteStore::open_memory().unwrap();
-        store.write("The user prefers Rust for systems work", &["pref".into()]).await.unwrap();
+        store
+            .write("The user prefers Rust for systems work", &["pref".into()])
+            .await
+            .unwrap();
         let hits = store.search("Rust systems", 5).await.unwrap();
         assert!(!hits.is_empty(), "fts={}", store.fts_enabled());
     }
@@ -1509,7 +1642,10 @@ mod tests {
     async fn duplicate_memory_writes_return_the_existing_entry() {
         let store = SqliteStore::open_memory().unwrap();
         let first = store.write("Prefers Rust", &["pref".into()]).await.unwrap();
-        let second = store.write("Prefers Rust", &["duplicate".into()]).await.unwrap();
+        let second = store
+            .write("Prefers Rust", &["duplicate".into()])
+            .await
+            .unwrap();
         assert_eq!(first.id, second.id);
         assert_eq!(second.tags, vec!["pref".to_string()]);
         assert_eq!(store.recent(10).await.unwrap().len(), 1);
@@ -1542,7 +1678,10 @@ mod tests {
         let store = SqliteStore::open_memory().unwrap();
         let s = store.create_session("T", "p", "m").await.unwrap();
         for i in 0..4 {
-            store.append_message(s.id, &ChatMessage::user(format!("m{i}"))).await.unwrap();
+            store
+                .append_message(s.id, &ChatMessage::user(format!("m{i}")))
+                .await
+                .unwrap();
         }
         let msgs = store.list_messages(s.id).await.unwrap();
         let keep = vec![msgs[3].clone()];
@@ -1550,7 +1689,11 @@ mod tests {
         let after = store.list_messages(s.id).await.unwrap();
         assert_eq!(after.len(), 2, "summary + kept message");
         assert_eq!(after[0].role, Role::System);
-        assert!(after[0].content.contains("Summary of the earlier conversation"));
+        assert!(
+            after[0]
+                .content
+                .contains("Summary of the earlier conversation")
+        );
         assert!(after[0].content.contains("summary"));
         assert_eq!(after[1].content, "m3");
     }
@@ -1600,8 +1743,17 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.list_tool_audit(Some(s.id), 10).await.unwrap().len(), 1);
+        assert_eq!(
+            store.list_tool_audit(Some(s.id), 10).await.unwrap().len(),
+            1
+        );
         store.delete_session(s.id).await.unwrap();
-        assert!(store.list_tool_audit(Some(s.id), 10).await.unwrap().is_empty());
+        assert!(
+            store
+                .list_tool_audit(Some(s.id), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

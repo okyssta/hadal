@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::{ProviderConfig, ProviderKind};
+use crate::config::{AuthMode, ProviderConfig, ProviderKind};
 
 struct Preset {
     id: &'static str,
@@ -627,6 +627,10 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             p.id.to_string(),
             ProviderConfig {
                 kind: p.kind,
+                custom: false,
+                display_name: String::new(),
+                auth_mode: AuthMode::Stored,
+                model_map: BTreeMap::new(),
                 base_url: p.base_url.to_string(),
                 api_key_env: p.key_env.to_string(),
                 api_key: if p.local { Some("local".into()) } else { None },

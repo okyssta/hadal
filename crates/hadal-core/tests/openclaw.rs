@@ -133,10 +133,16 @@ async fn openclaw_pre_tool_call_blocks_and_rewrites() {
     assert_eq!(allowed, HookDecision::Allow);
 
     let file_blocked = hook
-        .pre_tool_call(&call("write_file", json!({"path": "blocked.txt", "content": "x"})))
+        .pre_tool_call(&call(
+            "write_file",
+            json!({"path": "blocked.txt", "content": "x"}),
+        ))
         .await
         .unwrap();
-    assert!(matches!(file_blocked, HookDecision::Block(_)), "{file_blocked:?}");
+    assert!(
+        matches!(file_blocked, HookDecision::Block(_)),
+        "{file_blocked:?}"
+    );
 }
 
 #[tokio::test]

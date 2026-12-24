@@ -83,4 +83,4 @@ case ":$PATH:" in
     *) echo "note: add $INSTALL_DIR to your PATH to run \`hadal\`" ;;
 esac
 echo "run: hadal            (opens the TUI)"
-echo "     hadal auth <provider>   (store a key, e.g. deepseek, groq, commandcode)"
+echo "     inside the TUI, /connect adds a provider key"

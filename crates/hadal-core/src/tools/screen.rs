@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -77,7 +77,10 @@ pub fn capture(workspace: &Path, geometry: &str) -> Result<Capture> {
     let dir = workspace.join("screens");
     std::fs::create_dir_all(&dir)
         .map_err(|e| HadalError::Tool(format!("create screens dir: {e}")))?;
-    let name = format!("screen-{}.png", chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f"));
+    let name = format!(
+        "screen-{}.png",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")
+    );
     let path = dir.join(&name);
     let out = std::process::Command::new("ffmpeg")
         .args([
@@ -102,8 +105,8 @@ pub fn capture(workspace: &Path, geometry: &str) -> Result<Capture> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let bytes = std::fs::read(&path)
-        .map_err(|e| HadalError::Tool(format!("read screenshot: {e}")))?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| HadalError::Tool(format!("read screenshot: {e}")))?;
     let ocr = std::process::Command::new("tesseract")
         .arg(&path)
         .arg("stdout")
@@ -181,7 +184,11 @@ impl Tool for ScreenClick {
         let x = args["x"].as_i64().unwrap_or(0);
         let y = args["y"].as_i64().unwrap_or(0);
         let button = args["button"].as_u64().unwrap_or(1);
-        run_helper(&self.ctx, json!({"cmd":"click","x":x,"y":y,"button":button})).await?;
+        run_helper(
+            &self.ctx,
+            json!({"cmd":"click","x":x,"y":y,"button":button}),
+        )
+        .await?;
         Ok(ToolOutput::ok(format!("clicked ({x},{y}) button {button}")))
     }
 }
@@ -212,7 +219,10 @@ impl Tool for ScreenType {
             return Ok(ToolOutput::err("text is required"));
         }
         run_helper(&self.ctx, json!({"cmd":"type","text":text})).await?;
-        Ok(ToolOutput::ok(format!("typed {} characters", text.chars().count())))
+        Ok(ToolOutput::ok(format!(
+            "typed {} characters",
+            text.chars().count()
+        )))
     }
 }
 

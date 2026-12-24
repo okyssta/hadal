@@ -1,6 +1,6 @@
 # Release artifact
 
-`scripts/package.sh` builds a self-contained release directory and tarball:
+`scripts/package.sh` builds the CLI and stages a tarball:
 
 ```
 dist/hadal-0.1.0-aarch64-unknown-linux-gnu/

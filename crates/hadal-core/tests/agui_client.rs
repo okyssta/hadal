@@ -7,7 +7,10 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-async fn serve() -> (String, tokio::task::JoinHandle<(String, BTreeMap<String, String>, String)>) {
+async fn serve() -> (
+    String,
+    tokio::task::JoinHandle<(String, BTreeMap<String, String>, String)>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

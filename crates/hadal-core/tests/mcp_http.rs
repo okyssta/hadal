@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use hadal_core::config::McpServerConfig;
 use hadal_core::mcp_http::connect_http_all;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -54,12 +54,24 @@ async fn serve() -> (String, tokio::task::JoinHandle<Vec<Seen>>) {
                     json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"http-echo","version":"1.0"}}})
                 }
                 "notifications/initialized" => json!({}),
-                "tools/list" => json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}),
-                "resources/list" => json!({"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"http://fixture/readme","name":"Readme"}]}}),
-                "prompts/list" => json!({"jsonrpc":"2.0","id":2,"result":{"prompts":[{"name":"review","arguments":[{"name":"code"}]}]}}),
-                "resources/read" => json!({"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"http://fixture/readme","mimeType":"text/plain","text":"http resource body"}]}}),
-                "prompts/get" => json!({"jsonrpc":"2.0","id":2,"result":{"messages":[{"role":"user","content":{"type":"text","text":"http prompt body"}}]}}),
-                "tools/call" => json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"echo: http hello"}]}}),
+                "tools/list" => {
+                    json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}})
+                }
+                "resources/list" => {
+                    json!({"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"http://fixture/readme","name":"Readme"}]}})
+                }
+                "prompts/list" => {
+                    json!({"jsonrpc":"2.0","id":2,"result":{"prompts":[{"name":"review","arguments":[{"name":"code"}]}]}})
+                }
+                "resources/read" => {
+                    json!({"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"http://fixture/readme","mimeType":"text/plain","text":"http resource body"}]}})
+                }
+                "prompts/get" => {
+                    json!({"jsonrpc":"2.0","id":2,"result":{"messages":[{"role":"user","content":{"type":"text","text":"http prompt body"}}]}})
+                }
+                "tools/call" => {
+                    json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"echo: http hello"}]}})
+                }
                 _ => json!({"jsonrpc":"2.0","id":0,"error":{"message":"unknown"}}),
             };
             let (status, body) = if method == "notifications/initialized" {
@@ -102,7 +114,10 @@ async fn connects_lists_and_calls_an_http_mcp_server() {
     let tools = connect_http_all(&servers).await;
     assert_eq!(tools.len(), 3);
     let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
-    assert!(names.contains(&"mcp__http_echo__echo".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"mcp__http_echo__echo".to_string()),
+        "{names:?}"
+    );
     assert!(
         names.contains(&"mcp__http_echo__read_resource".to_string()),
         "{names:?}"

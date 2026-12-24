@@ -32,12 +32,18 @@ impl ResponseCache {
         Self::new(0, Duration::ZERO)
     }
 
-    pub fn key(req: &ChatRequest) -> [u8; 32] {
+    pub fn key(provider: &str, req: &ChatRequest) -> [u8; 32] {
         let mut h = Sha256::new();
+        h.update(provider.as_bytes());
         h.update(req.model.as_bytes());
+        h.update(format!("{:?} {:?}", req.max_tokens, req.reasoning_effort).as_bytes());
         for m in &req.messages {
             h.update(m.role.as_str().as_bytes());
             h.update(m.content.as_bytes());
+            h.update(m.tool_call_id.as_deref().unwrap_or_default().as_bytes());
+            for a in &m.attachments {
+                h.update(a.path.as_bytes());
+            }
             for t in &m.tool_calls {
                 h.update(t.id.as_bytes());
                 h.update(t.name.as_bytes());

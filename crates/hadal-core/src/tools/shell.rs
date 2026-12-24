@@ -1,5 +1,12 @@
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::error::Result;
@@ -33,9 +40,23 @@ impl Tool for ShellTool {
     fn is_mutating_call(&self, args: &Value) -> bool {
         !is_read_only(args["command"].as_str().unwrap_or_default())
     }
+    fn needs_approval(&self, ctx: &ToolCtx, args: &Value) -> bool {
+        if self.is_mutating_call(args) {
+            return true;
+        }
+        let command = args["command"].as_str().unwrap_or_default();
+        match working_dir(ctx, args) {
+            Ok(cwd) => !reads_stay_inside(ctx, &cwd, command),
+            Err(_) => true,
+        }
+    }
 
     async fn execute(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput> {
-        let command = args["command"].as_str().unwrap_or_default().trim().to_string();
+        let command = args["command"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if command.is_empty() {
             return Ok(ToolOutput::err("command is required"));
         }
@@ -46,107 +67,386 @@ impl Tool for ShellTool {
                 )));
             }
         }
-        let cwd = match args["cwd"].as_str() {
-            Some(p) if !p.is_empty() => resolve_path(ctx, p)?,
-            _ => ctx.workspace.clone(),
-        };
+        let cwd = working_dir(ctx, &args)?;
         let secs = args["timeout_secs"]
             .as_u64()
             .unwrap_or(ctx.command_timeout.as_secs())
             .clamp(1, 600);
 
-        let mut cmd = Command::new("sh");
+        let mut cmd = Command::new(posix_shell());
         cmd.arg("-c")
             .arg(&command)
             .current_dir(&cwd)
             .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
 
         let started = std::time::Instant::now();
-        let child = cmd.spawn().map_err(|e| {
-            crate::error::HadalError::Tool(format!("spawn shell: {e}"))
+        let mut child = cmd.spawn().map_err(|e| {
+            let hint = if cfg!(windows) {
+                " (install Git for Windows, which provides `sh`)"
+            } else {
+                ""
+            };
+            crate::error::HadalError::Tool(format!("spawn shell: {e}{hint}"))
         })?;
-        let output = match tokio::time::timeout(std::time::Duration::from_secs(secs), child.wait_with_output()).await {
-            Ok(res) => res?,
-            Err(_) => {
-                return Ok(ToolOutput::err(format!(
-                    "command timed out after {secs}s"
-                )))
-            }
+        // Dropped on a timeout or a stop, taking the command's children with it.
+        let mut tree = KillTree(child.id());
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let finished = tokio::time::timeout(Duration::from_secs(secs), async {
+            tokio::join!(
+                read_capped(stdout, ctx.output_cap),
+                read_capped(stderr, ctx.output_cap),
+                child.wait()
+            )
+        })
+        .await;
+        let Ok((stdout, stderr, status)) = finished else {
+            return Ok(ToolOutput::err(format!("command timed out after {secs}s")));
         };
-        let elapsed = started.elapsed().as_millis();
+        let status = status?;
+        tree.0 = None;
         let mut text = format!(
             "exit_code: {}\nduration_ms: {}\n",
-            output.status.code().unwrap_or(-1),
-            elapsed
+            status.code().unwrap_or(-1),
+            started.elapsed().as_millis()
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
         if !stdout.trim().is_empty() {
             text.push_str("--- stdout ---\n");
-            text.push_str(&truncate_middle(&stdout, ctx.output_cap));
+            text.push_str(&stdout);
             text.push('\n');
         }
         if !stderr.trim().is_empty() {
             text.push_str("--- stderr ---\n");
-            text.push_str(&truncate_middle(&stderr, ctx.output_cap));
+            text.push_str(&stderr);
         }
         Ok(ToolOutput {
             content: text,
-            is_error: !output.status.success(),
+            is_error: !status.success(),
         })
     }
 }
 
-fn truncate_middle(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
+/// The POSIX shell. On Windows it is rarely on `PATH`, but Git ships one.
+fn posix_shell() -> &'static Path {
+    static SHELL: OnceLock<PathBuf> = OnceLock::new();
+    SHELL.get_or_init(|| {
+        std::env::var_os("PATH")
+            .filter(|_| cfg!(windows))
+            .and_then(|path| find_windows_shell(&std::env::split_paths(&path).collect::<Vec<_>>()))
+            .unwrap_or_else(|| PathBuf::from("sh"))
+    })
+}
+
+fn find_windows_shell(path: &[PathBuf]) -> Option<PathBuf> {
+    let on_path = path.iter().map(|dir| dir.join("sh.exe"));
+    // `git.exe` sits in `<Git>\cmd` or `<Git>\bin`; the shell is `<Git>\bin\sh.exe`.
+    let beside_git = path
+        .iter()
+        .filter(|dir| dir.join("git.exe").is_file())
+        .filter_map(|dir| Some(dir.parent()?.join("bin").join("sh.exe")));
+    on_path.chain(beside_git).find(|shell| shell.is_file())
+}
+
+/// Kills a process and everything it started, unless disarmed. Killing only the
+/// shell leaves its children running and holding the output pipes.
+struct KillTree(Option<u32>);
+
+impl Drop for KillTree {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.take() else {
+            return;
+        };
+        let mut kill = if cfg!(windows) {
+            let mut kill = std::process::Command::new("taskkill");
+            kill.args(["/T", "/F", "/PID", &pid.to_string()]);
+            kill
+        } else {
+            // A negative pid is the process group, which the shell leads.
+            let mut kill = std::process::Command::new("kill");
+            kill.args(["-KILL", "--", &format!("-{pid}")]);
+            kill
+        };
+        let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
-    let head = cap / 2;
-    let tail = cap / 2;
-    let mut h = head;
-    while !s.is_char_boundary(h) {
-        h -= 1;
+}
+
+/// Read a stream to its end, keeping only the first and last `cap / 2` bytes so
+/// that a command like `yes` cannot exhaust memory.
+async fn read_capped(mut from: impl AsyncRead + Unpin, cap: usize) -> String {
+    let half = cap / 2;
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut omitted = 0usize;
+    let mut chunk = [0u8; 8192];
+    while let Ok(n @ 1..) = from.read(&mut chunk).await {
+        let into_head = n.min(half.saturating_sub(head.len()));
+        head.extend_from_slice(&chunk[..into_head]);
+        tail.extend(&chunk[into_head..n]);
+        let excess = tail.len().saturating_sub(half);
+        tail.drain(..excess);
+        omitted += excess;
     }
-    let mut t = s.len() - tail;
-    while !s.is_char_boundary(t) {
-        t += 1;
+    if omitted > 0 {
+        head.extend_from_slice(format!("\n… [{omitted} bytes omitted] …\n").as_bytes());
     }
-    format!("{}\n… [{} bytes omitted] …\n{}", &s[..h], s.len() - h - (s.len() - t), &s[t..])
+    head.extend(tail);
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+fn working_dir(ctx: &ToolCtx, args: &Value) -> Result<PathBuf> {
+    match args["cwd"].as_str() {
+        Some(p) if !p.is_empty() => resolve_path(ctx, p),
+        _ => Ok(ctx.workspace.clone()),
+    }
+}
+
+/// Whether a read-only command, run in `cwd`, only reads inside the workspace
+/// or an allowed root.
+fn reads_stay_inside(ctx: &ToolCtx, cwd: &Path, command: &str) -> bool {
+    let Some(words) = split_words(command.trim()) else {
+        return false;
+    };
+    let Some((prog, args)) = words.split_first() else {
+        return false;
+    };
+    // git searches upwards for its repository, which may start above the workspace.
+    if prog.text == "git"
+        && cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .is_some_and(|repo| !inside(ctx, repo))
+    {
+        return false;
+    }
+    args.iter().all(|word| {
+        let arg = word.text.as_str();
+        if arg.starts_with('-') {
+            // A path glued to a flag, as in `-f/etc/x`, cannot be picked apart.
+            !arg.contains(['/', '\\', '~'])
+                && arg
+                    .split_once('=')
+                    .is_none_or(|(_, value)| path_inside(ctx, cwd, value))
+        } else if word.expands {
+            glob_inside(ctx, cwd, arg)
+        } else {
+            path_inside(ctx, cwd, arg)
+        }
+    })
+}
+
+fn inside(ctx: &ToolCtx, path: &Path) -> bool {
+    resolve_path(ctx, &path.to_string_lossy()).is_ok()
+}
+
+/// A path that does not exist reveals nothing, so a search pattern such as
+/// `\bfn` passes.
+fn path_inside(ctx: &ToolCtx, cwd: &Path, arg: &str) -> bool {
+    // Git's `sh` on Windows reads `/...` from its own tree, which cannot be
+    // checked from here.
+    if arg.starts_with('~') || (cfg!(windows) && arg.starts_with('/')) {
+        return false;
+    }
+    let path = Path::new(arg);
+    // A symlink is followed before `..` applies, so `..` cannot be checked by name.
+    if path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let path = cwd.join(path);
+    !path.exists() || inside(ctx, &path)
+}
+
+/// Whether an unquoted glob can only match files inside the sandbox.
+fn glob_inside(ctx: &ToolCtx, cwd: &Path, arg: &str) -> bool {
+    let (dir, name) = arg.rsplit_once('/').unwrap_or((".", arg));
+    let dir = if dir.is_empty() { "/" } else { dir };
+    // Braces can spell any path, `.*` can match `..`, and a glob in a directory
+    // name cannot be followed here.
+    if arg.contains('{')
+        || name.starts_with('.')
+        || dir.contains(['*', '?', '['])
+        || !path_inside(ctx, cwd, dir)
+    {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(cwd.join(dir)) else {
+        return true;
+    };
+    entries
+        .flatten()
+        .all(|e| !e.file_type().is_ok_and(|t| t.is_symlink()) || inside(ctx, &e.path()))
 }
 
 /// Conservative allowlist: a command is read-only only if it is a single,
-/// unpiped invocation of a known read-only program.
+/// unpiped invocation of a known program, named without a path, with no
+/// argument that makes that program write or run something else. Read-only
+/// commands run without approval, so anything uncertain returns false.
 pub fn is_read_only(command: &str) -> bool {
     let c = command.trim();
-    if c.is_empty() {
-        return false;
-    }
     if c.contains([';', '&', '|', '>', '<', '`', '$', '\n']) {
         return false;
     }
-    let mut parts = c.split_whitespace();
-    let Some(prog) = parts.next() else {
+    let Some(words) = split_words(c) else {
         return false;
     };
-    let prog = prog.rsplit('/').next().unwrap_or(prog);
-    let allowed = matches!(
-        prog,
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "grep" | "rg" | "find" | "echo"
-            | "date" | "which" | "stat" | "du" | "df" | "file" | "jq" | "tree" | "uname"
-            | "whoami" | "id" | "env" | "printenv" | "ps" | "uptime" | "free" | "lscpu"
-    );
-    if prog == "git" {
-        return matches!(
-            parts.next(),
-            Some("status" | "diff" | "log" | "show" | "branch" | "remote" | "rev-parse")
-        );
+    let Some((prog, rest)) = words.split_first() else {
+        return false;
+    };
+    let args: Vec<&str> = rest.iter().map(|w| w.text.as_str()).collect();
+    // For programs whose flags matter, an unquoted glob or brace is refused:
+    // the shell could expand it into a flag that was never checked.
+    let literal = !rest.iter().any(|w| w.expands);
+    let short_flag = |a: &str, letters: &[char]| {
+        a.starts_with('-') && !a.starts_with("--") && a.contains(letters)
+    };
+    // `env` and `printenv` are left out: they print every key in the environment.
+    match prog.text.as_str() {
+        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "which" | "stat" | "du" | "df"
+        | "uname" | "whoami" | "id" | "uptime" | "free" | "lscpu" => true,
+        // `-R` follows symlinks met while recursing, which may lead anywhere.
+        "grep" => !args
+            .iter()
+            .any(|a| short_flag(a, &['R']) || a.starts_with("--der")),
+        // jq's `env` builtin prints the environment.
+        "jq" => !args.iter().any(|a| a.contains("env")),
+        // BSD-style `e`, and `-E` on macOS, print each process's environment.
+        "ps" => !args.iter().any(|a| {
+            short_flag(a, &['E'])
+                || (a.chars().all(|c| c.is_ascii_alphabetic()) && a.contains(['e', 'E']))
+        }),
+        // A bare operand or `-s` sets the system clock.
+        "date" => {
+            literal
+                && args
+                    .iter()
+                    .all(|a| a.starts_with('+') || matches!(*a, "-u" | "--utc" | "-R" | "-I"))
+        }
+        "find" => {
+            literal
+                && !args.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "-delete"
+                            | "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-fls"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                    )
+                })
+        }
+        "rg" => {
+            literal
+                && !args.iter().any(|a| {
+                    short_flag(a, &['L'])
+                        || ["--follow", "--pre", "--hostname-bin"]
+                            .iter()
+                            .any(|p| a.starts_with(p))
+                })
+        }
+        // `-o` writes a file; `-R` writes one into each directory.
+        "tree" => literal && !args.iter().any(|a| short_flag(a, &['o', 'R'])),
+        // `-C` compiles a magic database to disk.
+        "file" => {
+            literal
+                && !args
+                    .iter()
+                    .any(|a| short_flag(a, &['C']) || a.starts_with("--co"))
+        }
+        "git" => literal && git_is_read_only(&args),
+        _ => false,
     }
-    allowed
+}
+
+fn git_is_read_only(args: &[&str]) -> bool {
+    match args.split_first() {
+        Some((&("status" | "rev-parse"), _)) => true,
+        // Prefixes, because git accepts abbreviated long options.
+        Some((&("diff" | "log" | "show"), rest)) => !rest.iter().any(|a| {
+            ["--ou", "--ext", "--textc"]
+                .iter()
+                .any(|p| a.starts_with(p))
+        }),
+        // A bare name creates a branch, so only listing flags pass.
+        Some((&"branch", rest)) => rest.iter().all(|a| {
+            matches!(
+                *a,
+                "-a" | "-r"
+                    | "-v"
+                    | "-vv"
+                    | "-av"
+                    | "-avv"
+                    | "--all"
+                    | "--remotes"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+            )
+        }),
+        Some((&"remote", rest)) => {
+            matches!(rest, [] | ["-v" | "--verbose"] | ["get-url", _])
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Holds an unquoted `*`, `?`, `[` or `{`.
+    expands: bool,
+}
+
+/// Split a command into words the way `sh` does, removing quotes, so that
+/// `-de''lete` is checked as `-delete`. None if a quote or escape is unfinished.
+fn split_words(command: &str) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut current: Option<Word> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        if c == ' ' || c == '\t' {
+            words.extend(current.take());
+            continue;
+        }
+        let word = current.get_or_insert_with(Word::default);
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => word.text.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => {
+                        let next = chars.next()?;
+                        if !matches!(next, '"' | '\\') {
+                            word.text.push('\\');
+                        }
+                        word.text.push(next);
+                    }
+                    c => word.text.push(c),
+                }
+            },
+            '\\' => word.text.push(chars.next()?),
+            c => {
+                word.expands |= matches!(c, '*' | '?' | '[' | '{');
+                word.text.push(c);
+            }
+        }
+    }
+    words.extend(current);
+    Some(words)
 }
 
 #[cfg(test)]
@@ -161,6 +461,239 @@ mod tests {
         assert!(!is_read_only("echo hi > f"));
         assert!(!is_read_only("ls | xargs rm"));
         assert!(!is_read_only("git push"));
+    }
+
+    #[test]
+    fn commands_that_write_or_run_programs_need_approval() {
+        for command in [
+            "find . -delete",
+            "find . -exec rm {} +",
+            "find . -execdir rm {} +",
+            "find . -fprint out.txt",
+            "find . -de''lete",
+            "find . \"-delete\"",
+            "find . -del\\ete",
+            "find . -{delete,print}",
+            "find . *",
+            "env rm -rf x",
+            "env -i sh script.sh",
+            "./ls",
+            "/tmp/cat notes",
+            "git branch -D main",
+            "git branch --del main",
+            "git branch new-branch",
+            "git remote remove origin",
+            "git remote add x https://example.com/x.git",
+            "git diff --output=patch.txt",
+            "git log --outp=log.txt",
+            "git diff --ext-diff",
+            "rg --pre=sh pattern",
+            "rg --hostname-bin ./x pattern",
+            "tree -ao out.txt",
+            "tree -R -L 1",
+            "file -C -m magic",
+            "date -s tomorrow",
+            "date 010100002030",
+            "cat 'unfinished",
+            "env",
+            "printenv",
+            "printenv OPENAI_API_KEY",
+            "jq -n env",
+            "ps auxe",
+            "ps eww",
+            "ps -E",
+            "grep -rR key .",
+            "rg -L key",
+            "rg --follow key",
+        ] {
+            assert!(!is_read_only(command), "ran without approval: {command}");
+        }
+    }
+
+    #[test]
+    fn everyday_reads_stay_automatic() {
+        for command in [
+            "find . -name '*.rs' -type f",
+            "ls src/*.rs",
+            "cat \"my file.txt\"",
+            "grep -rn \"fn main\" src",
+            "git diff --stat HEAD~1",
+            "git log --oneline -5",
+            "git branch -a",
+            "git remote -v",
+            "git remote get-url origin",
+            "rg --files",
+            "date -u +%Y-%m-%d",
+            "tree -L 2",
+            "ps aux",
+            "ps -ef",
+            "jq .name package.json",
+        ] {
+            assert!(is_read_only(command), "asked for approval: {command}");
+        }
+    }
+
+    /// `<tmp>/ws` is the workspace; `<tmp>/secret.txt` sits outside it.
+    fn sandbox() -> (PathBuf, ToolCtx) {
+        let root = std::env::temp_dir().join(format!("hadal-shell-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("ws");
+        for dir in [".git", "src"] {
+            std::fs::create_dir_all(workspace.join(dir)).unwrap();
+        }
+        std::fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("secret.txt"), "key").unwrap();
+        let ctx = ToolCtx::new(
+            workspace,
+            Vec::new(),
+            64_000,
+            std::time::Duration::from_secs(5),
+            Vec::new(),
+        );
+        (root, ctx)
+    }
+
+    fn asks(ctx: &ToolCtx, args: serde_json::Value) -> bool {
+        ShellTool.needs_approval(ctx, &args)
+    }
+
+    #[test]
+    fn reads_outside_the_workspace_need_approval() {
+        let (root, ctx) = sandbox();
+        let outside = root.join("secret.txt").to_string_lossy().replace('\\', "/");
+        for command in [
+            "cat ../secret.txt".to_string(),
+            "cat src/../../secret.txt".to_string(),
+            format!("cat {outside}"),
+            format!("grep -f{outside} src/main.rs"),
+            format!("grep --file={outside} src/main.rs"),
+            "cat /etc/passwd".to_string(),
+            "cat ~/.hadal/auth.json".to_string(),
+            "cat \"~/.hadal/auth.json\"".to_string(),
+            "ls ..".to_string(),
+            "cat ../*".to_string(),
+            "cat .*".to_string(),
+            "cat */notes".to_string(),
+            "cat {.,}./secret.txt".to_string(),
+        ] {
+            let args = serde_json::json!({"command": command});
+            assert!(asks(&ctx, args), "read without approval: {command}");
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn reads_inside_the_workspace_stay_automatic() {
+        let (root, ctx) = sandbox();
+        let here = ctx.workspace.join("src/main.rs");
+        let here = here.to_string_lossy().replace('\\', "/");
+        let mut commands = vec![
+            "ls".to_string(),
+            "cat src/main.rs".to_string(),
+            "cat src/*.rs".to_string(),
+            "wc -l *".to_string(),
+            "rg '\\bfn\\b' src".to_string(),
+            "find . -name '*.rs'".to_string(),
+            "git status".to_string(),
+        ];
+        // On Windows an absolute path is `C:/...`; on Unix it starts with `/`.
+        commands.push(format!("cat {here}"));
+        for command in commands {
+            let args = serde_json::json!({"command": command});
+            assert!(!asks(&ctx, args), "asked for approval: {command}");
+        }
+        let args = serde_json::json!({"command": "cat main.rs", "cwd": "src"});
+        assert!(!asks(&ctx, args));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn git_in_a_repository_above_the_workspace_needs_approval() {
+        let (root, ctx) = sandbox();
+        std::fs::remove_dir(ctx.workspace.join(".git")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let args = serde_json::json!({"command": "git log -p"});
+        assert!(asks(&ctx, args));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A directory link: a symlink on Unix, a junction on Windows, which unlike
+    /// a symlink needs no special privilege.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_need_approval() {
+        let (root, ctx) = sandbox();
+        std::fs::create_dir(root.join("outside")).unwrap();
+        link_dir(
+            &root.join("outside"),
+            &ctx.workspace.join("src").join("out"),
+        );
+        std::fs::write(root.join("outside/key"), "key").unwrap();
+        for command in ["cat src/out/key", "cat src/*", "wc -l src/*", "ls src/out"] {
+            let args = serde_json::json!({"command": command});
+            assert!(asks(&ctx, args), "read without approval: {command}");
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_finds_the_shell_git_ships() {
+        let (root, _) = sandbox();
+        for dir in ["Git/cmd", "Git/bin"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Git/cmd/git.exe"), "").unwrap();
+        std::fs::write(root.join("Git/bin/sh.exe"), "").unwrap();
+        assert_eq!(
+            find_windows_shell(&[root.join("Git/cmd")]),
+            Some(root.join("Git").join("bin").join("sh.exe"))
+        );
+        assert_eq!(find_windows_shell(&[root.join("src")]), None);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_timeout_also_kills_what_the_command_started() {
+        let (root, ctx) = sandbox();
+        let args = serde_json::json!({
+            "command": "(sleep 4; echo late > late.txt) & sleep 20",
+            "timeout_secs": 1,
+        });
+        let started = std::time::Instant::now();
+        let out = ShellTool.execute(&ctx, args).await.unwrap();
+        assert!(out.content.contains("timed out"), "{}", out.content);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!ctx.workspace.join("late.txt").exists(), "child survived");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_bounded_and_keeps_both_ends() {
+        let (root, ctx) = sandbox();
+        let command = "echo first; yes | head -c 3000000; echo; echo last";
+        let out = ShellTool
+            .execute(&ctx, serde_json::json!({ "command": command }))
+            .await
+            .unwrap();
+        assert!(out.content.len() < ctx.output_cap + 500);
+        for part in ["first", "bytes omitted", "last"] {
+            assert!(out.content.contains(part), "missing {part}");
+        }
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

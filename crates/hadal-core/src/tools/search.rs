@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::error::{HadalError, Result};
 use crate::model::ToolSpec;
@@ -50,7 +50,7 @@ impl Tool for WebSearchTool {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput> {
+    async fn execute(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput> {
         let query = args["query"].as_str().unwrap_or("").trim();
         if query.is_empty() {
             return Ok(ToolOutput::err("query is required"));
@@ -60,7 +60,8 @@ impl Tool for WebSearchTool {
             .map(|n| n as usize)
             .unwrap_or(self.default_limit)
             .clamp(1, 10);
-        let response = reqwest::Client::new()
+        let response = ctx
+            .http
             .get(&self.endpoint)
             .query(&[("q", query), ("format", "json")])
             .timeout(std::time::Duration::from_secs(20))

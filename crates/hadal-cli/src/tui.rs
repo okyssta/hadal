@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::palette;
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
@@ -19,9 +20,11 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use hadal_core::agent::{Agent, ApprovalDecision, ApprovalRequest, Approver};
+use hadal_core::config::{Config, Paths};
 use hadal_core::events::AgentEvent;
-use hadal_core::model::Role;
+use hadal_core::model::{Attachment, Effort, Role};
 use hadal_core::store::Session;
+use hadal_store::SqliteStore;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use ratatui::{
@@ -55,7 +58,13 @@ impl ApprovalChoice {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
+        match s
+            .trim()
+            .to_lowercase()
+            .replace('_', "-")
+            .replace(' ', "-")
+            .as_str()
+        {
             "smart" => Some(Self::Smart),
             "full" | "full-access" | "fullaccess" | "auto" | "yes" => Some(Self::Full),
             "ask" | "always-ask" | "alwaysask" | "always" => Some(Self::Ask),
@@ -115,44 +124,170 @@ pub fn approver_with_mode(
     )
 }
 
-const PUFFER_ART: &[&str] = &[
-    "                                            ███",
-    "                                           █████",
-    "                             ██          █████████         ██",
-    "                            ██████████████████████████████████",
-    "                            ██████████████████████████████████",
-    "                           ████████████████████████████████████",
-    "                         ████████████████████  ███████████████████",
-    "                       █████████████████████   █████████████████████",
-    "                     ████████████████████████████████████████████████",
-    "                ███████████   ███████████████████████████████████████████",
-    "                ███████████ ███████████████████████████████████████████████",
-    "                 █████████████████████████████████████████████  ████████████",
-    "█████        ██████████████████████████████████████████████████   ███████████",
-    "███████     ███████████████████████████████████████████ ██████     ██████ ██",
-    "████████      █████████████████████████████████████████   ███      █████ ████",
-    "██████████     ███████████████        ██████████████████          ██████ ████",
-    "██████████  ████████████████      ████████████████████████      ████████  ████",
-    " █████████ ███████████████        ████████████████████████████████████████████",
-    " █████████ █████████████        ██████████████████████████████████████████████",
-    " █████████ ████████████        ███████████████████████████████████████████████",
-    " █████████ ████████████           ███████████████████████████████████████████",
-    "██████████    █████████           █████████████████████████████████████████",
-    "█████████     ███████████             █████████████████████████████████████",
-    "███████      ███████████████      █████████████████████████████████████████",
-    "██████      ████████████████████████████████████████████████████████████████",
-    "                 ███ ███████████████████████████████████████████████████████",
-    "                 ██   ██████████████████████████████████████████████████",
-    "                ███████████████████████████████████████████████████████",
-    "                ██████████████████  ██████████████████  ██████████████",
-    "                      ██████████████████████████████████████████████",
-    "                        ██████████████████████████████████████████",
-    "                           █████████████████████████████████████",
-    "                            ███████████████████████████████████",
-    "                            ███████████████████████████████████",
-    "                             ██        █████████████        ██",
-    "                                           █████",
-    "                                            ███",
+const PUFFER_MASKS: &[&[&str]] = &[
+    // 78 columns x 33 rows
+    &[
+        "                                            ▄██",
+        "                                           ▄███▄",
+        "                             █▄▄      ▄▄▄▄███████▄▄▄▄     ▄██",
+        "                            █████▄██████████████████████▄████▄",
+        "                            █████████████████▀████████████████",
+        "                          ▄█████████████████   █████████████████▄",
+        "                       ▄███████████████████     ██████████████████▄",
+        "                     ▄████▀▀▀▀██████████████████████████████████████▄",
+        "                ███████████   ▄███████████████████████████████████████▄▄▄▄",
+        "                 ██████████▄▄████████████████████████████▀▀▄   ▀██████████▄",
+        "  ▄              ██████████████████████████████████████▀ █████    █████████▄",
+        "▄████▄       ██████████████████████████████████████████ ██████     ██████▀ ▀",
+        "███████▄     ▀█████████████████████████████████████████  ▀▀▀▀      ████▀  ▄█",
+        "████████▄      ██████████████▀▀▀      ▀████████████████           ▄████  ▀███",
+        " █████████  ▄▄████████████▀▀       ▄▄███████████████████▄        ▄█████▄   ▀▀",
+        " ████████   ████████████▀          ████████████████████████▄▄▄▄██████████▄▄  ▄",
+        "  ███████   ███████████▀        ▄▄████████████████████████████████████████████",
+        " ████████   ███████████         ▀▀███████████████████████████████████████████▀",
+        " ████████▄  ███████████            ████████████████████████████████████████▀▀",
+        "█████████▀     ████████            ▀▀▀▀████████████████████████████████████",
+        "███████▀      ██████████▄            ▄▄███████████████████████████████████▀",
+        "▀████▀       ██████████████▄▄▄▄▄▄▄▄███████████████████████████████████████▄",
+        " ▀▀▀          ▀▀▀███▀██████████████████████████████████████████████████████",
+        "                 ██   ██████████████████████████████████████████████████▀",
+        "                ▄██▄▄▄███████████▀▀█████████████████████▀█████████████▀",
+        "                ▀▀▀▀▀▀███████████▄   ████████████████    ████████████▀",
+        "                       ▀██████████▄▄██████████████████▄▄███████████▀",
+        "                         ▀██████████████████████████████████████▀▀",
+        "                           ▀███████████████████████████████████",
+        "                            █████████████████████████████▀█████",
+        "                             █▀▀    ▀▀▀▀▀█████████▀▀▀▀     ▀▀█",
+        "                                           ▀████",
+        "                                            ▀██",
+    ],
+    // 68 columns x 29 rows
+    &[
+        "                                       ██",
+        "                                      ███▄",
+        "                         ██▄▄  ▄▄▄▄██████████▄▄▄  ▄██▄",
+        "                         █████████████████████████████",
+        "                        ███████████████▀▀██████████████▄",
+        "                     ▄████████████████   ▀███████████████▄",
+        "                   ▄███▀▀█████████████▄▄▄▄█████████████████▄",
+        "              ▄████████▄   ██████████████████████████████████▄▄▄",
+        "               █████████▄█████████████████████████▀ ▄  ▀█████████▄",
+        " ▄▄▄         ▄▄█████████████████████████████████▀▄████▄  ▀████████▄",
+        "█████▄     ▀████████████████████████████████████ ▀████▀   ▀████▀ ▄",
+        "███████     ▀███████████████▀▀▀▀▀▀██████████████          ▄███  ▄██",
+        "▀███████▄  ▄▄███████████▀▀     ▄▄▄██████████████▄        ▄████  ▀██▄",
+        " ███████  ▄███████████▀       ▀████████████████████▄▄▄▄▄███████▄",
+        " ▀██████  ██████████▀       ▄▄██████████████████████████████████████",
+        " ███████  ██████████        ▀▀██████████████████████████████████████",
+        " ████████  ▀▀███████          ▄███████████████████████████████████▀",
+        "███████▀     ███████▄            ▀███████████████████████████████",
+        "██████▀    ▄██████████▄▄       ▄▄████████████████████████████████",
+        " ▀█▀▀      ▀▀▀▀██████████████████████████████████████████████████▄",
+        "               ▄▀  ████████████████████████████████████████████▀▀",
+        "              ▄█▄▄▄▄█████████████████████████████▀████████████",
+        "              ▀▀▀▀▀██████████▄   █████████████▄   ██████████▀",
+        "                    ▀█████████▄▄███████████████▄▄█████████▀",
+        "                      ▀▀████████████████████████████████▀",
+        "                        ▀██████████████████████████████",
+        "                         ███▀▀▀▀████████████████▀▀▀▀███",
+        "                                     ▀████▀",
+        "                                      ▀██",
+    ],
+    // 56 columns x 24 rows
+    &[
+        "                                ██",
+        "                     ▄        ▄████▄       ▄",
+        "                    ▄███▄▄█████████████▄▄███",
+        "                    ████████████▀▀███████████▄",
+        "                 ▄▄████████████▀  ▀████████████▄",
+        "               ▄███▀▀▀███████████████████████████▄",
+        "            ███████▄ ▄█████████████████████▀████████▄▄",
+        "            ████████████████████████████▀▄██▄  ▀██████▄",
+        "▄███▄    ▄█████████████████████████████▀ ████   ████▀",
+        "██████    ▀███████████▀▀▀▀▀▀███████████▄  ▀     ███▀ ██",
+        "▀██████  ▄▄████████▀▀    ▄▄█████████████▄      ▄███▄ ▀▀▄",
+        " ██████ █████████▀       ██████████████████▄▄████████▄▄▄",
+        " ██████ █████████      █████████████████████████████████",
+        " ██████  ▀██████▄        █████████████████████████████▀",
+        "██████▀    ██████          ▀██████████████████████████",
+        "████▀    ▄█████████▄▄▄  ▄▄▄███████████████████████████",
+        " ▀▀        ▀▀█▀███████████████████████████████████████",
+        "            █▄  ███████████████████████████████████▀",
+        "            ▀▀▀▀████████  ▀███████████▀  █████████",
+        "                 ▀███████▄█████████████▄████████▀",
+        "                   ▀█████████████████████████▀",
+        "                    ▀███▀████████████████▀███",
+        "                     ▀     ▀▀▀▀████▀▀▀     ▀▀",
+        "                               ▀██",
+    ],
+    // 44 columns x 19 rows
+    &[
+        "                         █▄",
+        "                ▄▄   ▄▄▄████▄▄   ▄▄",
+        "                ███████████████████",
+        "              ▄██████████  █████████▄▄",
+        "          ▄▄▄██▀▀▀█████████████████████▄",
+        "         ▀█████▄▄███████████████▀█▀▀▀█████▄",
+        "▄█▄    ▄▄▄█████████████████████ ███   ███▀▀",
+        "████▄   ▀█████████▀▀▀▀█████████  ▀    ██▀ █",
+        "▀████▀ ▄██████▀▀    ▄███████████▄   ▄███▄ ▀▀",
+        " ████  ██████▀    ▄▄████████████████████████",
+        " ████▄ ██████      ▀███████████████████████▀",
+        "█████   ▄████▄      ▀▀████████████████████",
+        "▀██▀    ███████▄▄▄▄▄██████████████████████▄",
+        "          █ ▀████████████████████████████▀",
+        "         ▀█████████▀▀█████████▀▀███████▀",
+        "             ▀█████▄███████████▄█████▀",
+        "               ▀████████████████████",
+        "                ▀▀▀▀▀▀▀█████▀▀▀▀ ▀▀",
+        "                         ██",
+    ],
+    // 36 columns x 15 rows
+    &[
+        "                    ▄█",
+        "             ██▄▄▄██████▄▄▄█▄",
+        "            ▄███████▀▀███████▄",
+        "        ▄▄▄█▀▀██████▄▄█████████▄",
+        "        ████▄██████████████▄▄▀████▄",
+        "███   ███████████████████ ▀█▀  ██▀▄",
+        "████▄ ▄█████▀▀  ▄▄████████    ▄██ ▀▀",
+        " ███ ██████    ▄████████████████████",
+        "▄███▄ ▀████     ███████████████████▀",
+        "███▀  ▄████▄▄   ▄▄█████████████████",
+        "        █▀███████████████████████▀▀",
+        "        ▀▀██████▀████████▀██████▀",
+        "           ▀██████████████████▀",
+        "             ██▀██████████▀██",
+        "                    ██",
+    ],
+    // 30 columns x 13 rows
+    &[
+        "                 █▄",
+        "           ██▄███████▄██",
+        "         ▄███████ ▀██████▄",
+        "      ▄███▄▄███████████▀███▄▄",
+        "▄▄   ▄███████████████▀██ ▀██▀",
+        "███▄ ▄████▀▀▀ ███████▄   ▄██▀█",
+        " ███ ████   ▄█████████████████",
+        "████ ▀███    ▀▀██████████████",
+        "██▀  █████▄▄▄▄███████████████",
+        "      ▄▄███████████████████▀",
+        "         ▀███▄███████▄███▀",
+        "           █████████████",
+        "                ▀█▀",
+    ],
+    // 22 columns x 9 rows
+    &[
+        "        ▄  ▄█▄▄",
+        "       ▄████▀█████▄",
+        "     ███▄████████▀██▄",
+        "██▄ █████▀▀█████▀  █▀▄",
+        "███████  ▄███████████▄",
+        "██▀ ███   ███████████",
+        "     ███████████████▀",
+        "       ▀██████████▀",
+        "        ▀ ▀▀█▀▀▀ ▀",
+    ],
 ];
 
 /// Bare command names (no args) so `/` autocomplete and the palette work
@@ -161,18 +296,31 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
     ("/models", "model picker · /models <name> switches directly"),
     (
+        "/effort",
+        "reasoning effort: auto | low | medium | high | max",
+    ),
+    (
         "/providers",
         "provider picker · /providers <id> switches directly",
     ),
-    ("/connect", "connect a provider (add API key)"),
+    ("/connect", "connect a provider or add an account"),
+    ("/settings", "appearance, model defaults, tools, paths"),
+    ("/dir", "change this session's working directory"),
     ("/goal", "edit session goal (system prompt)"),
     ("/thinking", "toggle reasoning blocks (display only)"),
     ("/compact", "summarize history to free context"),
     ("/approval", "approval mode: smart | full | ask"),
     ("/new", "new session"),
     ("/sessions", "session list"),
+    (
+        "/image",
+        "attach an image: /image <path> · max 4 · 5 MB each",
+    ),
+    ("/attach", "alias for /image"),
     ("/clear", "clear the view (history kept)"),
     ("/status", "tokens · cache · TPS · context"),
+    ("/backup", "write a SQLite snapshot of sessions and memory"),
+    ("/doctor", "check config, providers, database and skills"),
     (
         "/update",
         "check for updates and install the latest release",
@@ -182,16 +330,23 @@ const COMMANDS: &[(&str, &str)] = &[
 const COMMAND_SUFFIX: &[&str] = &[
     "/help",
     "/models",
+    "/effort",
     "/providers",
     "/connect",
+    "/settings",
+    "/dir",
     "/goal",
     "/thinking",
     "/compact",
     "/approval",
     "/new",
     "/sessions",
+    "/image",
+    "/attach",
     "/clear",
     "/status",
+    "/backup",
+    "/doctor",
     "/update",
     "/quit",
 ];
@@ -214,7 +369,22 @@ impl TurnLine {
         }
     }
     fn collapsible(&self) -> bool {
-        matches!(self.kind, "thinking" | "tool-result")
+        matches!(self.kind, "thinking" | "tool-result" | "tool-error")
+    }
+
+    /// Whether a blank line separates this entry from the one above. A tool's
+    /// result sits directly under its call.
+    fn spaced(&self) -> bool {
+        !matches!(self.kind, "tool-result" | "tool-error")
+    }
+
+    /// The rows this entry takes on screen, spacing included.
+    fn entry_rows(&self, show_thinking: bool) -> Vec<Line<'static>> {
+        let mut rows = self.rows(show_thinking);
+        if self.spaced() {
+            rows.insert(0, Line::from(""));
+        }
+        rows
     }
     fn header(&self) -> String {
         match self.kind {
@@ -228,25 +398,307 @@ impl TurnLine {
                 let mark = if self.expanded { "▾" } else { "▸" };
                 format!("{mark} thinking · {}", truncate(first, 72))
             }
-            "tool-result" => {
-                let first = self
-                    .text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim();
-                let mark = if self.expanded { "▾" } else { "▸" };
-                format!("{mark} {}", truncate(first, 96))
+            "tool-result" | "tool-error" => {
+                // The first line that says something; a successful command's
+                // exit status and section markers do not.
+                let mut lines = self.text.lines().map(str::trim).filter(|l| {
+                    !l.is_empty()
+                        && *l != "exit_code: 0"
+                        && !l.starts_with("duration_ms:")
+                        && !l.starts_with("---")
+                });
+                let first = lines.next().unwrap_or("done");
+                let more = match lines.count() {
+                    0 => String::new(),
+                    1 => "  +1 line".into(),
+                    n => format!("  +{n} lines"),
+                };
+                let mark = match (self.expanded, self.kind) {
+                    (true, _) => "▾",
+                    (false, "tool-error") => "✗",
+                    _ => "▸",
+                };
+                format!("  {mark} {}{more}", truncate(first, 90))
             }
             _ => self.text.clone(),
         }
     }
+
+    /// Styled rows for one transcript entry. Collapsible blocks expand to their
+    /// header plus body rows; everything else is one row.
+    fn rows(&self, show_thinking: bool) -> Vec<Line<'static>> {
+        match self.kind {
+            "user" => split_rows(&self.text, Style::default())
+                .into_iter()
+                .map(|mut line| {
+                    let bar = Style::default()
+                        .fg(palette::ACCENT)
+                        .add_modifier(Modifier::BOLD);
+                    line.spans.insert(0, Span::styled("▌ ", bar));
+                    line
+                })
+                .collect(),
+            "assistant" | "assistant-stream" => split_rows(&self.text, Style::default()),
+            "tool" => split_rows(
+                &format!("→ {}", self.text),
+                Style::default().fg(palette::ACCENT),
+            ),
+            "image" => split_rows(
+                &self.text,
+                Style::default()
+                    .fg(palette::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            "thinking" => {
+                if self.expanded || show_thinking {
+                    let mut out = vec![Line::from(Span::styled(
+                        "▾ thinking",
+                        Style::default()
+                            .fg(palette::MUTED)
+                            .add_modifier(Modifier::BOLD),
+                    ))];
+                    for tl in self.text.replace('\t', "    ").lines() {
+                        out.push(Line::from(Span::styled(
+                            format!("  {tl}"),
+                            Style::default().fg(palette::MUTED),
+                        )));
+                    }
+                    out
+                } else {
+                    vec![Line::from(Span::styled(
+                        self.header(),
+                        Style::default()
+                            .fg(palette::MUTED)
+                            .add_modifier(Modifier::ITALIC),
+                    ))]
+                }
+            }
+            "tool-result" | "tool-error" => {
+                let color = if self.kind == "tool-error" {
+                    palette::TEXT
+                } else {
+                    palette::MUTED
+                };
+                if self.expanded {
+                    let mut out = vec![Line::from(Span::styled(
+                        self.header(),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ))];
+                    for tl in self.text.lines().take(40) {
+                        out.push(Line::from(Span::styled(
+                            format!("    {}", truncate(&tl.replace('\t', "    "), 200)),
+                            Style::default().fg(color),
+                        )));
+                    }
+                    out
+                } else {
+                    vec![Line::from(Span::styled(
+                        self.header(),
+                        Style::default().fg(color),
+                    ))]
+                }
+            }
+            "error" => split_rows(&self.text, Style::default().fg(palette::TEXT)),
+            "cmd" => split_rows(&self.text, Style::default().fg(palette::ACCENT)),
+            _ => split_rows(&self.text, Style::default().fg(palette::MUTED)),
+        }
+    }
+}
+
+/// One screen line per text line: a `Line` on its own drops newlines, and the
+/// terminal drops tabs.
+fn split_rows(text: &str, style: Style) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r').replace('\t', "    ");
+            Line::from(Span::styled(line, style))
+        })
+        .collect()
+}
+
+/// Wrapped row count of each line.
+fn row_heights(rows: impl Iterator<Item = Line<'static>>, width: u16) -> Vec<u16> {
+    rows.map(|line| {
+        let n = Paragraph::new(line)
+            .wrap(Wrap { trim: false })
+            .line_count(width.max(1));
+        n.min(u16::MAX as usize) as u16
+    })
+    .collect()
+}
+
+/// Rows one transcript entry takes.
+fn message_height(rows: &[u16]) -> u32 {
+    rows.iter().map(|h| *h as u32).sum::<u32>().max(1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Chat,
     Sessions,
+}
+
+/// Per-tab UI state. The active tab lives in App's flat fields for the draw
+/// path; switching swaps the whole struct in and out, so background streams
+/// never touch the visible transcript.
+struct TabUi {
+    session: Session,
+    lines: VecDeque<TurnLine>,
+    input: String,
+    cursor: usize,
+    scroll: u16,
+    busy: bool,
+    status: String,
+    focus: Focus,
+    session_filter: String,
+    pending_approval: Option<ApprovalItem>,
+    turn_started: Option<Instant>,
+    total_in: u64,
+    total_out: u64,
+    total_cached: u64,
+    last_cache_pct: Option<f64>,
+    stream_chars: u64,
+    thinking_buf: String,
+    last_tps: f64,
+    ctx_chars: u64,
+    follow_bottom: bool,
+    cwd: std::path::PathBuf,
+    ctx_window: u64,
+    approval_open: bool,
+    approval_highlight: usize,
+    effort_open: bool,
+    effort_highlight: usize,
+    unread: bool,
+    error: bool,
+    /// Images attached for the next message in this tab.
+    queued_images: Vec<Attachment>,
+}
+
+/// Wrapped-row geometry for the transcript. Heights are cached per message so
+/// streaming only re-measures the growing last message, and the draw path can
+/// build just the visible rows plus a small margin instead of the whole history.
+#[derive(Default)]
+struct WrapCache {
+    width: u16,
+    show_thinking: bool,
+    len: usize,
+    expanded: Vec<bool>,
+    heights: Vec<u32>,
+    /// Wrapped height of each line of each entry.
+    rows: Vec<Vec<u16>>,
+    last_len: usize,
+    total: u32,
+}
+
+impl WrapCache {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn measure(&mut self, line: &TurnLine, width: u16, show_thinking: bool) {
+        let rows = row_heights(line.entry_rows(show_thinking).into_iter(), width);
+        let height = message_height(&rows);
+        self.heights.push(height);
+        self.rows.push(rows);
+        self.total += height;
+    }
+
+    /// Bring the cache up to date and return the total wrapped row count.
+    fn sync(&mut self, lines: &VecDeque<TurnLine>, width: u16, show_thinking: bool) -> u32 {
+        let width = width.max(1);
+        let expanded: Vec<bool> = lines.iter().map(|l| l.expanded).collect();
+        let last_len = lines.back().map(|l| l.text.len()).unwrap_or(0);
+        let shared = self.width == width && self.show_thinking == show_thinking;
+        let prefix = self.len.min(lines.len());
+        let prefix_ok = shared
+            && self.expanded.len() == self.heights.len()
+            && self.expanded.len() >= prefix
+            && expanded.len() >= prefix
+            && self.expanded[..prefix] == expanded[..prefix];
+        if prefix_ok && self.len == lines.len() {
+            if last_len != self.last_len && self.len > 0 {
+                let i = self.len - 1;
+                // A streaming reply only grows, so its earlier lines keep
+                // their height and only the last one onwards is measured.
+                let grew = lines[i].kind == "assistant-stream" && last_len > self.last_len;
+                let kept = if grew {
+                    self.rows[i].len().saturating_sub(1)
+                } else {
+                    0
+                };
+                let rows = lines[i].entry_rows(show_thinking).into_iter().skip(kept);
+                self.rows[i].truncate(kept);
+                self.rows[i].extend(row_heights(rows, width));
+                let h = message_height(&self.rows[i]);
+                self.total = self.total - self.heights[i] + h;
+                self.heights[i] = h;
+            }
+            self.last_len = last_len;
+            return self.total;
+        }
+        if prefix_ok && lines.len() > self.len {
+            for i in self.len..lines.len() {
+                self.measure(&lines[i], width, show_thinking);
+            }
+            self.len = lines.len();
+            self.expanded = expanded;
+            self.last_len = last_len;
+            return self.total;
+        }
+        self.width = width;
+        self.show_thinking = show_thinking;
+        self.len = lines.len();
+        self.expanded = expanded;
+        self.heights.clear();
+        self.rows.clear();
+        self.total = 0;
+        for l in lines {
+            self.measure(l, width, show_thinking);
+        }
+        self.last_len = last_len;
+        self.total
+    }
+}
+
+impl TabUi {
+    fn blank(session: Session) -> Self {
+        let cwd = if session.directory.trim().is_empty() {
+            hadal_core::config::hadal_home().join("workspace")
+        } else {
+            hadal_core::config::expand_tilde(session.directory.trim())
+        };
+        Self {
+            session,
+            lines: VecDeque::new(),
+            input: String::new(),
+            cursor: 0,
+            scroll: 0,
+            busy: false,
+            status: "ready".into(),
+            focus: Focus::Chat,
+            session_filter: String::new(),
+            pending_approval: None,
+            turn_started: None,
+            total_in: 0,
+            total_out: 0,
+            total_cached: 0,
+            last_cache_pct: None,
+            stream_chars: 0,
+            thinking_buf: String::new(),
+            last_tps: 0.0,
+            ctx_chars: 0,
+            follow_bottom: true,
+            cwd,
+            ctx_window: 128_000,
+            approval_open: false,
+            approval_highlight: 2,
+            effort_open: false,
+            effort_highlight: 0,
+            unread: false,
+            error: false,
+            queued_images: Vec::new(),
+        }
+    }
 }
 
 enum UpdateEvent {
@@ -257,7 +709,7 @@ enum UpdateEvent {
 }
 
 /// Centered modal dialogs, OpenCode-style. Only one is open at a time.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialog {
     None,
     /// /models — search + pick a model (optionally scoped to a provider).
@@ -265,17 +717,140 @@ enum Dialog {
     /// /connect — pick a provider, then type its API key.
     ConnectProvider,
     ConnectKey,
+    /// Connected accounts for one provider.
+    Accounts,
+    /// Rename an account.
+    AccountLabel,
+    /// /settings panel.
+    Settings,
+    /// Custom endpoint wizard (four screens).
+    Wizard,
+    /// Shared model details editor (capability overrides).
+    ModelEditor,
     /// Ctrl+P — every action in one searchable list.
     Palette,
     /// /goal — edit the session goal (system prompt) as text.
     Goal,
 }
 
+/// Persisted picker preferences (favourites and the last five distinct
+/// selections). Lives next to the database, never contains credentials.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct UiPrefs {
+    #[serde(default)]
+    favorites: Vec<String>,
+    #[serde(default)]
+    recents: Vec<String>,
+    #[serde(default)]
+    recent_dirs: Vec<String>,
+}
+
+impl UiPrefs {
+    fn route_key(provider: &str, model: &str) -> String {
+        format!("{provider}\u{1f}{model}")
+    }
+    fn split(key: &str) -> (String, String) {
+        match key.split_once('\u{1f}') {
+            Some((p, m)) => (p.to_string(), m.to_string()),
+            None => (String::new(), key.to_string()),
+        }
+    }
+    fn remember(&mut self, provider: &str, model: &str) {
+        let key = Self::route_key(provider, model);
+        self.recents.retain(|k| *k != key);
+        self.recents.insert(0, key);
+        self.recents.truncate(5);
+    }
+    fn toggle_favorite(&mut self, provider: &str, model: &str) {
+        let key = Self::route_key(provider, model);
+        if let Some(pos) = self.favorites.iter().position(|k| *k == key) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(key);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct WizardState {
+    /// 0 endpoint, 1 find, 2 choose, 3 review.
+    step: u8,
+    base_url: String,
+    display_name: String,
+    key: String,
+    provider_id: String,
+    focus: usize,
+    /// Fetched IDs and the manual additions, deduplicated.
+    fetched: Vec<String>,
+    manual: Vec<String>,
+    selected: Vec<String>,
+    default_model: Option<String>,
+    filter: String,
+    row: usize,
+    error: Option<String>,
+    fetch_error: Option<String>,
+    fetching: bool,
+    tested: Option<String>,
+    manual_input: String,
+    adding_manual: bool,
+}
+
+impl WizardState {
+    fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+    fn all_models(&self) -> Vec<String> {
+        let mut out = self.fetched.clone();
+        for m in &self.manual {
+            if !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
+    fn step_title(&self) -> &'static str {
+        match self.step {
+            0 => "1/4 · Custom endpoint",
+            1 => "2/4 · Find models",
+            2 => "3/4 · Choose models",
+            _ => "4/4 · Review models",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct EditorState {
+    provider: String,
+    model: String,
+    row: usize,
+    edit: Option<(String, String)>,
+    error: Option<String>,
+    return_to: Option<Dialog>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelsCacheKey {
+    query: String,
+    providers: usize,
+    current: (String, String),
+    prefs_rev: u64,
+}
+
 struct App {
     agent: std::sync::Arc<Agent>,
+    paths: Paths,
     bus: broadcast::Sender<AgentEvent>,
     session: Session,
     sessions: Vec<Session>,
+    /// Open tabs in strip order. `session` is always one of these.
+    tabs: Vec<Session>,
+    /// Inactive tab state, including transcripts and pending approvals.
+    hidden: std::collections::HashMap<Uuid, TabUi>,
+    /// Most recently closed views (25), newest last; never deletes sessions.
+    closed_tabs: Vec<Session>,
+    /// turn_id -> session_id for routing stream deltas.
+    turn_sessions: std::collections::HashMap<Uuid, Uuid>,
+    routed: Option<(Uuid, TabUi)>,
     input: String,
     cursor: usize,
     lines: VecDeque<TurnLine>,
@@ -289,36 +864,81 @@ struct App {
     approval_rx: mpsc::Receiver<ApprovalItem>,
     mode_handle: ModeHandle,
     quit: bool,
-    started: Instant,
     turn_started: Option<Instant>,
     total_in: u64,
     total_out: u64,
     total_cached: u64,
     last_cache_pct: Option<f64>,
     stream_chars: u64,
-    stream_buf: String,
     thinking_buf: String,
     show_thinking: bool,
     last_tps: f64,
     ctx_chars: u64,
     git_branch: Option<String>,
+    unread: bool,
+    error: bool,
+    cwd: std::path::PathBuf,
     follow_bottom: bool,
+    /// Visible wrapped-row offset used by the last draw. Click, scroll and
+    /// block hit-testing all read this, never the message index.
+    chat_scroll: std::cell::Cell<u16>,
+    /// Height of the transcript pane in wrapped rows at the last draw.
+    body_view_rows: std::cell::Cell<u16>,
+    /// Screen row where the transcript pane starts at the last draw.
+    body_top: std::cell::Cell<u16>,
+    /// Wrapped heights, invalidated by width, block state or new text.
+    wrap_cache: RefCell<WrapCache>,
     ring_rect: RefCell<Option<Rect>>,
     approval_rect: RefCell<Option<Rect>>,
+    model_rect: RefCell<Option<Rect>>,
+    effort_rect: RefCell<Option<Rect>>,
+    picker_hits: RefCell<Vec<Option<Rect>>>,
+    tab_rects: RefCell<Vec<(Rect, Uuid)>>,
+    /// The add-tab button, including one cell of padding on each side.
+    plus_rect: RefCell<Option<Rect>>,
+    /// Visible session rows, sidebar or narrow /sessions panel: (rect, id).
+    session_rects: RefCell<Vec<(Rect, Uuid)>>,
+    hover_plus: bool,
+    hover_session: Option<Uuid>,
     approval_open: bool,
     approval_highlight: usize,
+    effort_open: bool,
+    effort_highlight: usize,
     hover_ring: bool,
+    hover_model: bool,
+    hover_effort: bool,
     ctx_window: u64,
     // dialogs + autocomplete
     dialog: Dialog,
     dialog_query: String,
     dialog_index: usize,
     dialog_scroll: usize,
+    picker_search_focus: bool,
     connect_target: Option<String>,
+    connect_add: bool,
+    account_target: Option<String>,
+    rename_target: Option<String>,
+    pending_delete: Option<String>,
     slash_index: usize,
+    models_cache: RefCell<Option<(ModelsCacheKey, Vec<crate::picker::Row>)>>,
+    prefs: UiPrefs,
+    prefs_rev: u64,
+    config: Config,
+    settings_section: usize,
+    settings_row: usize,
+    settings_query: String,
+    settings_edit: Option<(String, String)>,
+    models_for_default: bool,
+    models_for_editor: bool,
+    editor: EditorState,
+    wizard: WizardState,
+    wizard_rx: Option<mpsc::Receiver<std::result::Result<Vec<String>, String>>>,
+    wizard_test_rx: Option<mpsc::Receiver<std::result::Result<String, String>>>,
     // click targets for collapsible blocks: (row, line index)
     block_rows: RefCell<Vec<(u16, usize)>>,
     pending_action: Option<String>,
+    /// Images attached for the next message in the active tab.
+    queued_images: Vec<Attachment>,
     // self-update checks and installs
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
@@ -326,34 +946,39 @@ struct App {
     update_in_flight: bool,
 }
 
-fn next_selectable(items: &[(String, String, bool)], from: usize) -> Option<usize> {
-    items
-        .iter()
-        .enumerate()
-        .skip(from)
-        .find(|(_, (label, _, _))| !label.starts_with("··"))
-        .map(|(i, _)| i)
-}
-
 impl App {
-    fn first_dialog_selectable(&self) -> usize {
-        next_selectable(&self.dialog_items(), 0).unwrap_or(0)
-    }
-
     fn new(
         agent: std::sync::Arc<Agent>,
+        paths: Paths,
         bus: broadcast::Sender<AgentEvent>,
         session: Session,
         sessions: Vec<Session>,
         approval_rx: mpsc::Receiver<ApprovalItem>,
         mode_handle: ModeHandle,
     ) -> Self {
+        let prefs = load_ui_prefs(&paths);
+        let config = Config::load(&paths).unwrap_or_default();
+        let cwd = if session.directory.trim().is_empty() {
+            agent.ctx.workspace.clone()
+        } else {
+            hadal_core::config::expand_tilde(session.directory.trim())
+        };
+        let mut tabs = sessions.clone();
+        if !tabs.iter().any(|s| s.id == session.id) {
+            tabs.push(session.clone());
+        }
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         Self {
             agent,
+            paths,
             bus,
             session,
             sessions,
+            tabs,
+            hidden: std::collections::HashMap::new(),
+            closed_tabs: Vec::new(),
+            turn_sessions: std::collections::HashMap::new(),
+            routed: None,
             input: String::new(),
             cursor: 0,
             lines: VecDeque::new(),
@@ -367,34 +992,71 @@ impl App {
             approval_rx,
             mode_handle,
             quit: false,
-            started: Instant::now(),
             turn_started: None,
             total_in: 0,
             total_out: 0,
             total_cached: 0,
             last_cache_pct: None,
             stream_chars: 0,
-            stream_buf: String::new(),
             thinking_buf: String::new(),
             show_thinking: false,
             last_tps: 0.0,
             ctx_chars: 0,
             git_branch: None,
+            unread: false,
+            error: false,
+            cwd,
             follow_bottom: true,
+            chat_scroll: std::cell::Cell::new(0),
+            body_view_rows: std::cell::Cell::new(0),
+            body_top: std::cell::Cell::new(1),
+            wrap_cache: RefCell::new(WrapCache::default()),
             ring_rect: RefCell::new(None),
             approval_rect: RefCell::new(None),
+            model_rect: RefCell::new(None),
+            effort_rect: RefCell::new(None),
+            picker_hits: RefCell::new(Vec::new()),
+            tab_rects: RefCell::new(Vec::new()),
+            plus_rect: RefCell::new(None),
+            session_rects: RefCell::new(Vec::new()),
+            hover_plus: false,
+            hover_session: None,
             approval_open: false,
             approval_highlight: 2,
+            effort_open: false,
+            effort_highlight: 0,
             hover_ring: false,
+            hover_model: false,
+            hover_effort: false,
             ctx_window: 128_000,
             dialog: Dialog::None,
             dialog_query: String::new(),
             dialog_index: 0,
             dialog_scroll: 0,
+            picker_search_focus: true,
             connect_target: None,
+            connect_add: false,
+            account_target: None,
+            rename_target: None,
+            pending_delete: None,
             slash_index: 0,
+            models_cache: RefCell::new(None),
+            prefs,
+            prefs_rev: 0,
+            config,
+            settings_section: 0,
+            settings_row: 0,
+            settings_query: String::new(),
+            settings_edit: None,
+            models_for_default: false,
+            models_for_editor: false,
+            editor: EditorState::default(),
+            wizard: WizardState::default(),
+            wizard_rx: None,
+            wizard_test_rx: None,
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
+            queued_images: Vec::new(),
             update_tx,
             update_rx,
             update_available: None,
@@ -429,11 +1091,11 @@ impl App {
         match ev {
             UpdateEvent::Notice(version) => {
                 if self.update_available.as_deref() != Some(version.as_str()) {
-                    self.update_available = Some(version.clone());
                     self.push(
                         "system",
                         format!("update available: hadal {version} · run /update to install"),
                     );
+                    self.update_available = Some(version);
                 }
             }
             UpdateEvent::Result(res) => {
@@ -444,13 +1106,13 @@ impl App {
                         self.push("cmd", format!("hadal {version} is up to date"));
                     }
                     Ok(crate::update::UpdateRun::Available { current, latest }) => {
-                        self.update_available = Some(latest.clone());
                         self.push(
                             "system",
                             format!(
                                 "update available: hadal {current} -> {latest} · run /update to install"
                             ),
                         );
+                        self.update_available = Some(latest);
                     }
                     Ok(crate::update::UpdateRun::Updated { from, to, path }) => {
                         self.update_available = None;
@@ -468,11 +1130,330 @@ impl App {
         }
     }
 
+    /// Swap the active tab's UI state with `tab`. Only UI state moves; the
+    /// agent, database and approval channel stay shared.
+    fn swap_tab(&mut self, t: &mut TabUi) {
+        std::mem::swap(&mut self.session, &mut t.session);
+        std::mem::swap(&mut self.lines, &mut t.lines);
+        std::mem::swap(&mut self.input, &mut t.input);
+        std::mem::swap(&mut self.cursor, &mut t.cursor);
+        std::mem::swap(&mut self.scroll, &mut t.scroll);
+        std::mem::swap(&mut self.busy, &mut t.busy);
+        std::mem::swap(&mut self.status, &mut t.status);
+        std::mem::swap(&mut self.focus, &mut t.focus);
+        std::mem::swap(&mut self.session_filter, &mut t.session_filter);
+        std::mem::swap(&mut self.pending_approval, &mut t.pending_approval);
+        std::mem::swap(&mut self.turn_started, &mut t.turn_started);
+        std::mem::swap(&mut self.total_in, &mut t.total_in);
+        std::mem::swap(&mut self.total_out, &mut t.total_out);
+        std::mem::swap(&mut self.total_cached, &mut t.total_cached);
+        std::mem::swap(&mut self.last_cache_pct, &mut t.last_cache_pct);
+        std::mem::swap(&mut self.stream_chars, &mut t.stream_chars);
+        std::mem::swap(&mut self.thinking_buf, &mut t.thinking_buf);
+        std::mem::swap(&mut self.last_tps, &mut t.last_tps);
+        std::mem::swap(&mut self.ctx_chars, &mut t.ctx_chars);
+        std::mem::swap(&mut self.follow_bottom, &mut t.follow_bottom);
+        std::mem::swap(&mut self.cwd, &mut t.cwd);
+        std::mem::swap(&mut self.ctx_window, &mut t.ctx_window);
+        std::mem::swap(&mut self.approval_open, &mut t.approval_open);
+        std::mem::swap(&mut self.approval_highlight, &mut t.approval_highlight);
+        std::mem::swap(&mut self.effort_open, &mut t.effort_open);
+        std::mem::swap(&mut self.effort_highlight, &mut t.effort_highlight);
+        std::mem::swap(&mut self.unread, &mut t.unread);
+        std::mem::swap(&mut self.error, &mut t.error);
+        std::mem::swap(&mut self.queued_images, &mut t.queued_images);
+        // Layout belongs to the visible tab only; rebuild on switch.
+        self.wrap_cache.borrow_mut().clear();
+        self.chat_scroll.set(0);
+    }
+
+    /// Swap a background tab in for event routing. `exit_hidden_tab` swaps it
+    /// back and keeps its state.
+    fn enter_hidden_tab(&mut self, sid: Uuid) {
+        if sid == self.session.id || self.routed.is_some() {
+            return;
+        }
+        let Some(session) = self
+            .tabs
+            .iter()
+            .find(|s| s.id == sid)
+            .cloned()
+            .or_else(|| self.sessions.iter().find(|s| s.id == sid).cloned())
+        else {
+            return;
+        };
+        let old = self.session.id;
+        let mut tab = self
+            .hidden
+            .remove(&sid)
+            .unwrap_or_else(|| TabUi::blank(session));
+        self.swap_tab(&mut tab);
+        self.routed = Some((old, tab));
+    }
+
+    fn exit_hidden_tab(&mut self) {
+        if let Some((old, mut tab)) = self.routed.take() {
+            self.swap_tab(&mut tab);
+            tab.unread = true;
+            self.hidden.insert(old, tab);
+        }
+    }
+
+    fn event_session(&self, ev: &AgentEvent) -> Option<Uuid> {
+        match ev {
+            AgentEvent::TurnStarted { session_id, .. } => Some(*session_id),
+            AgentEvent::Title { session_id, .. } => Some(*session_id),
+            AgentEvent::Delta { turn_id, .. }
+            | AgentEvent::Reasoning { turn_id, .. }
+            | AgentEvent::ToolCall { turn_id, .. }
+            | AgentEvent::ToolResult { turn_id, .. }
+            | AgentEvent::Usage { turn_id, .. }
+            | AgentEvent::TurnFinished { turn_id, .. }
+            | AgentEvent::Error { turn_id, .. } => self.turn_sessions.get(turn_id).copied(),
+            _ => None,
+        }
+    }
+
+    /// Switch the visible tab. Returns false when the caller must load its
+    /// transcript first (the tab has never been open).
+    fn switch_to(&mut self, sid: Uuid) -> bool {
+        if sid == self.session.id {
+            return true;
+        }
+        let old = self.session.id;
+        if let Some(mut tab) = self.hidden.remove(&sid) {
+            self.swap_tab(&mut tab);
+            self.hidden.insert(old, tab);
+            self.refresh_context_window();
+            return true;
+        }
+        // Keep the old tab state, then show the new session shell.
+        let Some(session) = self
+            .tabs
+            .iter()
+            .find(|s| s.id == sid)
+            .cloned()
+            .or_else(|| self.sessions.iter().find(|s| s.id == sid).cloned())
+        else {
+            return true;
+        };
+        let previous = self.session.id;
+        let mut tab = TabUi::blank(self.session.clone());
+        self.swap_tab(&mut tab);
+        self.hidden.insert(previous, tab);
+        self.session = session;
+        self.lines.clear();
+        self.input.clear();
+        self.cursor = 0;
+        self.scroll = 0;
+        self.follow_bottom = true;
+        self.busy = false;
+        self.status = "ready".into();
+        self.error = false;
+        self.pending_approval = None;
+        self.total_in = 0;
+        self.total_out = 0;
+        self.total_cached = 0;
+        self.last_cache_pct = None;
+        self.thinking_buf.clear();
+        self.ctx_chars = 0;
+        self.queued_images.clear();
+        self.cwd = if self.session.directory.trim().is_empty() {
+            self.agent.ctx.workspace.clone()
+        } else {
+            hadal_core::config::expand_tilde(self.session.directory.trim())
+        };
+        self.refresh_context_window();
+        false
+    }
+
+    fn tab_badge(&self, sid: Uuid) -> char {
+        if sid == self.session.id {
+            if self.pending_approval.is_some() {
+                '!'
+            } else if self.error {
+                'x'
+            } else if self.busy {
+                '~'
+            } else {
+                ' '
+            }
+        } else {
+            self.hidden
+                .get(&sid)
+                .map(|t| {
+                    if t.pending_approval.is_some() {
+                        '!'
+                    } else if t.error {
+                        'x'
+                    } else if t.busy {
+                        '~'
+                    } else if t.unread {
+                        '•'
+                    } else {
+                        ' '
+                    }
+                })
+                .unwrap_or(' ')
+        }
+    }
+
+    /// A turn's task has ended and its events have been applied. The stored
+    /// transcript is only read back when events were dropped; reloading it
+    /// otherwise would lose the turn's closing status lines.
+    async fn finalize_tab(&mut self, sid: Uuid, reload: bool, error: Option<String>) {
+        let was_active = sid == self.session.id;
+        if !was_active {
+            self.enter_hidden_tab(sid);
+        }
+        if self.session.id == sid {
+            if reload {
+                let sess = self.session.clone();
+                let _ = self.load_transcript(&sess).await;
+            }
+            // Some failures, such as a refused image, send no event.
+            if let Some(error) = error {
+                if reload || self.lines.back().is_none_or(|l| l.kind != "error") {
+                    self.push("error", error);
+                }
+            }
+            self.busy = false;
+            if matches!(self.status.as_str(), "working" | "tool" | "streaming") {
+                self.status = "ready".into();
+            }
+            self.turn_started = None;
+            self.thinking_buf.clear();
+        }
+        if !was_active {
+            self.exit_hidden_tab();
+        }
+    }
+
+    fn cycle_tab(&mut self, dir: isize) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let n = self.tabs.len() as isize;
+        let pos = self
+            .tabs
+            .iter()
+            .position(|s| s.id == self.session.id)
+            .unwrap_or(0) as isize;
+        let next = ((pos + dir) % n + n) % n;
+        let sid = self.tabs[next as usize].id;
+        if !self.switch_to(sid) {
+            self.pending_reload = true;
+        }
+    }
+
+    fn goto_tab(&mut self, index: usize) {
+        if let Some(s) = self.tabs.get(index).cloned() {
+            if !self.switch_to(s.id) {
+                self.pending_reload = true;
+            }
+        }
+    }
+
+    fn restore_tab(&mut self) {
+        let Some(session) = self.closed_tabs.pop() else {
+            self.push("cmd", "no closed tab to restore");
+            return;
+        };
+        self.open_tab(session.clone());
+        if !self.switch_to(session.id) {
+            self.pending_reload = true;
+        }
+        self.push("cmd", "tab restored");
+    }
+
+    fn open_tab(&mut self, session: Session) {
+        if !self.tabs.iter().any(|s| s.id == session.id) {
+            self.tabs.push(session.clone());
+        }
+    }
+
+    /// Click one of the tab-strip targets. Returns true when the click was
+    /// consumed. The plus button queues the same `/new` action a bare Enter on
+    /// that command would, so the click never invents a second code path.
+    fn click_tab_strip(&mut self, col: u16, row: u16) -> bool {
+        if let Some(r) = *self.plus_rect.borrow() {
+            if col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height {
+                self.pending_action = Some("/new".into());
+                return true;
+            }
+        }
+        let hits: Vec<(Rect, Uuid)> = self.tab_rects.borrow().iter().cloned().collect();
+        for (r, sid) in hits {
+            if col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height {
+                if !self.switch_to(sid) {
+                    self.pending_reload = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Click a session row, in the wide sidebar or the narrow /sessions panel.
+    /// A plain click mirrors picking it from /sessions; Ctrl+click opens or
+    /// focuses a tab and never duplicates one that is already open.
+    fn click_session_row(&mut self, col: u16, row: u16, ctrl: bool) -> bool {
+        let sid = self
+            .session_rects
+            .borrow()
+            .iter()
+            .find(|(r, _)| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+            .map(|(_, sid)| *sid);
+        let Some(sid) = sid else {
+            return false;
+        };
+        if !self.tabs.iter().any(|s| s.id == sid) {
+            if let Some(session) = self.sessions.iter().find(|s| s.id == sid).cloned() {
+                self.open_tab(session);
+            }
+        }
+        if !self.switch_to(sid) {
+            self.pending_reload = true;
+        }
+        if !ctrl {
+            self.focus = Focus::Chat;
+        }
+        true
+    }
+
+    fn close_tab(&mut self) -> bool {
+        if self.busy || self.pending_approval.is_some() {
+            self.push("error", "Block close: finish or cancel this turn first");
+            return false;
+        }
+        if self.tabs.len() <= 1 {
+            self.push("cmd", "last tab kept open");
+            return false;
+        }
+        let pos = self
+            .tabs
+            .iter()
+            .position(|s| s.id == self.session.id)
+            .unwrap_or(0);
+        let removed = self.tabs.remove(pos);
+        self.closed_tabs.push(removed.clone());
+        if self.closed_tabs.len() > 25 {
+            self.closed_tabs.remove(0);
+        }
+        let next_id = self.tabs[pos.min(self.tabs.len() - 1)].id;
+        if !self.switch_to(next_id) {
+            self.pending_reload = true;
+        }
+        self.hidden.remove(&removed.id);
+        true
+    }
+
     fn open_dialog(&mut self, d: Dialog, query: &str) {
         self.dialog = d;
         self.dialog_query = query.to_string();
+        self.dialog_index = 0;
         self.dialog_scroll = 0;
-        self.dialog_index = self.first_dialog_selectable();
+        self.picker_search_focus = true;
         self.approval_open = false;
     }
 
@@ -483,26 +1464,96 @@ impl App {
     }
 
     async fn apply_dialog_pick(&mut self) {
-        let selected = {
-            let items = self.dialog_items();
-            next_selectable(&items, self.dialog_index)
-                .and_then(|i| items.get(i))
-                .map(|(label, _, _)| label.clone())
-        };
         match self.dialog {
             Dialog::Models => {
+                let rows = self.model_rows();
                 if let Some((provider, model)) =
-                    selected.as_deref().and_then(|label| label.split_once('/'))
+                    crate::picker::selected_route(&rows, self.dialog_index)
                 {
-                    self.switch_route(provider, model).await;
+                    if self.models_for_editor {
+                        self.models_for_editor = false;
+                        self.open_model_editor(provider, model);
+                    } else if self.models_for_default {
+                        self.config.ui.overrides.default_provider = Some(provider.clone());
+                        self.config.ui.overrides.default_model =
+                            Some(format!("{provider}/{model}"));
+                        self.config.agent.default_model = format!("{provider}/{model}");
+                        self.session.provider = provider.clone();
+                        self.session.model = model.clone();
+                        if let Err(e) = self.config.save(&self.paths) {
+                            self.push("error", format!("Save failed · Retry: {e}"));
+                        } else {
+                            self.push(
+                                "cmd",
+                                format!("default model → {provider}/{model} · new sessions"),
+                            );
+                        }
+                        self.models_for_default = false;
+                    } else {
+                        self.switch_route(&provider, &model).await;
+                    }
                 }
                 self.close_dialog();
             }
             Dialog::ConnectProvider => {
-                if let Some(label) = selected {
-                    self.connect_target = Some(label);
-                    self.dialog = Dialog::ConnectKey;
-                    self.dialog_query.clear();
+                let rows = self.connect_rows();
+                if let Some((provider, _)) = crate::picker::selected_route(&rows, self.dialog_index)
+                {
+                    if provider == "__custom__" {
+                        self.start_custom_endpoint();
+                    } else {
+                        let ready = self.agent.providers.ready_ids().contains(&provider);
+                        self.connect_target = Some(provider.clone());
+                        self.connect_add = !ready;
+                        self.dialog_query.clear();
+                        self.dialog_index = 0;
+                        self.dialog_scroll = 0;
+                        if ready {
+                            self.account_target = Some(provider);
+                            self.dialog = Dialog::Accounts;
+                        } else {
+                            self.dialog = Dialog::ConnectKey;
+                        }
+                    }
+                }
+            }
+            Dialog::Accounts => {
+                let rows = self.account_rows();
+                if let Some((id, _)) = crate::picker::selected_route(&rows, self.dialog_index) {
+                    let provider = self.account_target.clone().unwrap_or_default();
+                    match id.as_str() {
+                        "__add__" => {
+                            self.connect_add = true;
+                            self.connect_target = Some(provider);
+                            self.dialog = Dialog::ConnectKey;
+                            self.dialog_query.clear();
+                            self.dialog_index = 0;
+                        }
+                        "__models__" => {
+                            self.dialog = Dialog::Models;
+                            self.dialog_query = format!("{provider}/");
+                            self.dialog_index = 0;
+                            self.dialog_scroll = 0;
+                            let rows = self.model_rows();
+                            self.dialog_index = crate::picker::first_selectable(&rows);
+                        }
+                        account_id => match crate::creds::set_active(&provider, account_id) {
+                            Ok(()) => {
+                                if let Err(e) = self.agent.reload_provider(&provider) {
+                                    self.push(
+                                        "error",
+                                        format!("account selected but provider failed: {e}"),
+                                    );
+                                }
+                                self.push("cmd", format!("{provider} account activated"));
+                                self.account_target = None;
+                                self.close_dialog();
+                            }
+                            Err(e) => {
+                                self.push("error", format!("could not activate account: {e}"))
+                            }
+                        },
+                    }
                 }
             }
             Dialog::Palette => {
@@ -520,24 +1571,51 @@ impl App {
         match text.as_str() {
             "/models" => {
                 self.open_dialog(Dialog::Models, "");
-                let items = self.dialog_items();
-                if let Some(pos) = items.iter().position(|(_, _, cur)| *cur) {
+                let rows = self.model_rows();
+                if let Some(pos) = rows.iter().position(|r| r.current && r.selectable()) {
                     self.dialog_index = pos;
                     self.dialog_scroll = pos.saturating_sub(2);
+                } else {
+                    self.dialog_index = crate::picker::first_selectable(&rows);
                 }
             }
+            "/effort" => {
+                if self.model_meta().supports_effort == Some(true) {
+                    self.effort_open = true;
+                    self.effort_highlight = self
+                        .effort_levels()
+                        .iter()
+                        .position(|e| *e == self.session.effort)
+                        .unwrap_or(0);
+                } else {
+                    self.push(
+                        "cmd",
+                        format!(
+                            "effort Auto — not supported by {}/{}",
+                            self.session.provider, self.session.model
+                        ),
+                    );
+                }
+            }
+            "/settings" => {
+                self.start_settings();
+            }
+            "/dir" => {
+                self.start_dir();
+            }
+            "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/providers" => {
-                self.push("cmd", "providers — pick in /connect, switch with /models:");
-                for id in self.agent.providers.ids() {
+                let mut out = vec!["providers — pick in /connect, switch with /models:".into()];
+                for id in self.agent.providers.ready_ids() {
                     let mark = if id == self.session.provider {
                         "●"
                     } else {
                         " "
                     };
-                    self.push("cmd", format!("  {mark} {id}"));
+                    out.push(format!("  {mark} {id}"));
                 }
+                self.push("cmd", out.join("\n"));
             }
-            "/connect" => self.open_dialog(Dialog::ConnectProvider, ""),
             "/goal" => {
                 let cur = self.session.system_extra.clone();
                 self.open_dialog(Dialog::Goal, &cur);
@@ -581,9 +1659,11 @@ impl App {
             }
             "/new" => match self.agent.create_session("New chat").await {
                 Ok(sess) => {
-                    self.session = sess;
+                    self.open_tab(sess.clone());
+                    if !self.switch_to(sess.id) {
+                        self.pending_reload = true;
+                    }
                     self.sessions = self.agent.store.list_sessions(50).await.unwrap_or_default();
-                    self.pending_reload = true;
                     self.push("cmd", "new session started");
                 }
                 Err(e) => self.push("error", format!("could not start new session: {e}")),
@@ -600,32 +1680,73 @@ impl App {
                 self.push(
                     "cmd",
                     format!(
-                        "provider/model: {}/{} · approval: {} · session {} · thinking: {}",
+                        "provider/model: {}/{} · effort: {} · approval: {} · session {} · dir {} · thinking: {}",
                         self.session.provider,
                         self.session.model,
+                        self.session.effort.label(),
                         self.mode().label(),
                         short_id(&self.session.id),
-                        if self.show_thinking {
-                            "shown"
-                        } else {
-                            "collapsed"
-                        }
+                        display_path(&self.cwd),
+                        if self.show_thinking { "shown" } else { "collapsed" }
                     ),
                 );
+            }
+            "/backup" => {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let dir = self.paths.home.join("backups");
+                let out = dir.join(format!("hadal-{stamp}.db"));
+                let _ = std::fs::create_dir_all(&dir);
+                match SqliteStore::open(&self.paths.db_file) {
+                    Ok(store) => match store.backup(&out).await {
+                        Ok(()) => self.push("cmd", format!("backup: {}", out.display())),
+                        Err(e) => self.push("error", format!("backup failed: {e}")),
+                    },
+                    Err(e) => self.push("error", format!("backup failed: {e}")),
+                }
+            }
+            "/doctor" => {
+                let (provider, model) = &self.agent.default_route;
+                let mut out = vec![
+                    format!("hadal {}", env!("CARGO_PKG_VERSION")),
+                    format!("home:      {}", self.paths.home.display()),
+                    format!("config:    {}", self.paths.config_file.display()),
+                    format!("db:        {}", self.paths.db_file.display()),
+                    format!("workspace: {}", self.agent.ctx.workspace.display()),
+                    format!("route:     {provider}/{model}"),
+                    format!(
+                        "providers: {} connected",
+                        self.agent.providers.ready_ids().len()
+                    ),
+                ];
+                if let Some(skills) = &self.agent.ctx.skills {
+                    out.push(format!("skills:    {}", skills.len()));
+                }
+                let mut failed = None;
+                match SqliteStore::open(&self.paths.db_file) {
+                    Ok(store) => out.push(format!(
+                        "sqlite fts5: {}",
+                        if store.fts_enabled() { "yes" } else { "no" }
+                    )),
+                    Err(e) => failed = Some(format!("database: {e}")),
+                }
+                self.push("cmd", out.join("\n"));
+                if let Some(e) = failed {
+                    self.push("error", e);
+                }
             }
             "/update" => self.start_update(false),
             "/quit" | "/exit" => {
                 self.quit = true;
             }
             "/help" => {
-                self.push("cmd", "commands (Ctrl+P opens this list anywhere):");
-                for (c, d) in COMMANDS {
-                    self.push("cmd", format!("  {c:<12} {d}"));
-                }
-                self.push(
-                    "cmd",
-                    "keys: Ctrl+P palette · Ctrl+T reasoning variant · F2 models · ↑↓ scroll",
-                );
+                let mut out = vec!["commands (Ctrl+P opens this list anywhere):".into()];
+                out.extend(COMMANDS.iter().map(|(c, d)| format!("  {c:<12} {d}")));
+                out.push("keys: Ctrl+P palette · F2 models · ↑↓ scroll".into());
+                out.push("tabs: Ctrl+Tab next · Ctrl+W close · Ctrl+Shift+T restore".into());
+                self.push("cmd", out.join("\n"));
             }
             other => {
                 self.push("error", format!("unknown command '{other}' — /help"));
@@ -655,10 +1776,1074 @@ impl App {
             Ok(_) => {
                 self.session.provider = provider.to_string();
                 self.session.model = model.to_string();
+                self.prefs.remember(provider, model);
+                self.prefs_rev = self.prefs_rev.wrapping_add(1);
+                save_ui_prefs(&self.paths, &self.prefs);
+                self.pending_reload = true;
+                self.refresh_model_budgets();
                 self.push("cmd", format!("model → {provider}/{model}"));
             }
             Err(e) => self.push("error", format!("could not switch model: {e}")),
         }
+    }
+
+    /// Resolve the chosen model's context window and whether it accepts an
+    /// effort field. Unknown capability means the chip reads Auto.
+    fn model_meta(&self) -> hadal_core::provider::ResolvedModel {
+        self.agent
+            .providers
+            .model_meta(&self.session.provider, &self.session.model)
+    }
+
+    fn refresh_model_budgets(&mut self) {
+        if let Some(w) = self.model_meta().context_window {
+            self.ctx_window = w;
+        }
+        if self.model_meta().supports_effort != Some(true) && self.session.effort != Effort::Auto {
+            self.session.effort = Effort::Auto;
+            let sid = self.session.id;
+            let store = self.agent.store.clone();
+            tokio::spawn(async move {
+                let _ = store.set_session_effort(sid, Effort::Auto).await;
+            });
+        }
+    }
+
+    async fn change_dir(&mut self, raw: &str) {
+        let mut text = raw.trim();
+        // One matching quote pair, then whitespace is data.
+        if text.len() >= 2
+            && ((text.starts_with('"') && text.ends_with('"'))
+                || (text.starts_with('\'') && text.ends_with('\'')))
+        {
+            text = &text[1..text.len() - 1];
+        }
+        if text.trim().is_empty() {
+            self.push("error", "Directory is required");
+            return;
+        }
+        let expanded = hadal_core::config::expand_tilde(text.trim());
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.cwd.join(expanded)
+        };
+        let resolved = match std::fs::canonicalize(&candidate) {
+            Ok(p) => strip_verbatim(p),
+            Err(_) => {
+                self.push("error", format!("Directory not found: {}", text.trim()));
+                return;
+            }
+        };
+        if !resolved.is_dir() {
+            self.push("error", format!("Not a directory: {}", text.trim()));
+            return;
+        }
+        if std::fs::read_dir(&resolved).is_err() {
+            self.push("error", format!("Access denied: {}", text.trim()));
+            return;
+        }
+        if self.busy {
+            self.push("error", "Finish or cancel this turn first");
+            return;
+        }
+        self.cwd = resolved.clone();
+        self.session.directory = resolved.to_string_lossy().to_string();
+        let _ = self
+            .agent
+            .set_session_directory(self.session.id, &self.session.directory)
+            .await;
+        self.prefs
+            .recent_dirs
+            .retain(|d| d != &self.session.directory);
+        self.prefs
+            .recent_dirs
+            .insert(0, self.session.directory.clone());
+        self.prefs.recent_dirs.truncate(10);
+        save_ui_prefs(&self.paths, &self.prefs);
+        let ws = resolved.clone();
+        self.git_branch = tokio::task::spawn_blocking(move || git_branch_of(&ws))
+            .await
+            .ok()
+            .flatten();
+        self.push("cmd", format!("directory → {}", display_path(&resolved)));
+    }
+
+    fn open_model_editor(&mut self, provider: String, model: String) {
+        let return_to = Some(self.dialog);
+        self.editor = EditorState {
+            provider,
+            model,
+            row: 0,
+            edit: None,
+            error: None,
+            return_to,
+        };
+        self.dialog = Dialog::ModelEditor;
+    }
+
+    fn editor_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        let meta = self
+            .agent
+            .providers
+            .model_meta(&self.editor.provider, &self.editor.model);
+        let detected = &meta.detected;
+        let over = &meta.overrides;
+        let source = |is_override: bool| {
+            if is_override {
+                "Set by you"
+            } else {
+                "Detected"
+            }
+        };
+        let mut out = Vec::new();
+        out.push(Row::heading(format!(
+            "{} / {}",
+            display_provider(&self.config, &self.editor.provider),
+            self.editor.model
+        )));
+        let ctx = match meta.context_window {
+            Some(v) => format!(
+                "{} · {}",
+                fmt_tokens(v),
+                source(over.context_window.is_some())
+            ),
+            None => "Unknown".into(),
+        };
+        let ctx_detail = detected
+            .context_window
+            .map(|v| format!("Detected {}", fmt_tokens(v)))
+            .unwrap_or_default();
+        let mut row = Row::item(
+            "Context window",
+            format!("{ctx}   {ctx_detail}"),
+            (String::new(), "context_window".into()),
+            false,
+        );
+        row.enabled = true;
+        out.push(row);
+        let max = match meta.max_output_tokens {
+            Some(v) => format!(
+                "{} · {}",
+                fmt_tokens(v as u64),
+                source(over.max_output_tokens.is_some())
+            ),
+            None => "Unknown".into(),
+        };
+        out.push(Row::item(
+            "Max output",
+            max,
+            (String::new(), "max_output_tokens".into()),
+            false,
+        ));
+        let cap = |resolved: Option<bool>, d: Option<bool>, o: Option<bool>| match resolved {
+            Some(v) => format!("{} · {}", if v { "Yes" } else { "No" }, source(o.is_some())),
+            None => {
+                let _ = d;
+                "Unknown".into()
+            }
+        };
+        out.push(Row::item(
+            "Vision / images",
+            cap(
+                meta.supports_vision,
+                detected.supports_vision,
+                over.supports_vision,
+            ),
+            (String::new(), "supports_vision".into()),
+            false,
+        ));
+        out.push(Row::item(
+            "Tool calls",
+            cap(
+                meta.supports_tools,
+                detected.supports_tools,
+                over.supports_tools,
+            ),
+            (String::new(), "supports_tools".into()),
+            false,
+        ));
+        out.push(Row::item(
+            "Reasoning effort",
+            cap(
+                meta.supports_effort,
+                detected.supports_effort,
+                over.supports_effort,
+            ),
+            (String::new(), "supports_effort".into()),
+            false,
+        ));
+        if let Some(err) = &self.editor.error {
+            out.push(Row::note(err.clone()));
+        }
+        out
+    }
+
+    fn editor_commit(&mut self) {
+        let Some((field, text)) = self.editor.edit.clone() else {
+            return;
+        };
+        let value = text.trim().replace(',', "").parse::<u64>();
+        let Ok(value) = value else {
+            self.editor.error = Some("Enter a positive whole token count".into());
+            return;
+        };
+        if value == 0 {
+            self.editor.error = Some("Enter a positive whole token count".into());
+            return;
+        }
+        if field == "max_output_tokens" {
+            let meta = self
+                .agent
+                .providers
+                .model_meta(&self.editor.provider, &self.editor.model);
+            if let Some(ctx) = meta.context_window {
+                if value > ctx {
+                    self.editor.error = Some("Max output exceeds context".into());
+                    return;
+                }
+            }
+        }
+        self.editor_set(&field, Some(value));
+        self.editor.edit = None;
+    }
+
+    fn editor_set(&mut self, field: &str, value: Option<u64>) {
+        let provider = self.editor.provider.clone();
+        let model = self.editor.model.clone();
+        let overrides = self
+            .config
+            .providers
+            .entry(provider.clone())
+            .or_default()
+            .model_map
+            .entry(model.clone())
+            .or_default()
+            .overrides
+            .clone();
+        let mut overrides = overrides;
+        match field {
+            "context_window" => overrides.context_window = value,
+            "max_output_tokens" => overrides.max_output_tokens = value,
+            "supports_vision" => overrides.supports_vision = value.map(|v| v != 0),
+            "supports_tools" => overrides.supports_tools = value.map(|v| v != 0),
+            "supports_effort" => overrides.supports_effort = value.map(|v| v != 0),
+            _ => return,
+        }
+        if let Some(pc) = self.config.providers.get_mut(&provider) {
+            let entry = pc.model_map.entry(model).or_default();
+            entry.overrides = overrides;
+        }
+        match self.config.save(&self.paths) {
+            Ok(()) => {
+                self.agent.providers.set_config(self.config.clone());
+                self.editor.error = None;
+                self.push("cmd", "Saved");
+                self.refresh_model_budgets();
+            }
+            Err(e) => self.editor.error = Some(format!("Save failed · Retry: {e}")),
+        }
+    }
+
+    fn editor_toggle_bool(&mut self, field: &str) {
+        let meta = self
+            .agent
+            .providers
+            .model_meta(&self.editor.provider, &self.editor.model);
+        let cur = match field {
+            "supports_vision" => meta.supports_vision,
+            "supports_tools" => meta.supports_tools,
+            _ => meta.supports_effort,
+        };
+        let next = match cur {
+            Some(true) => Some(0),
+            Some(false) => None,
+            None => Some(1),
+        };
+        self.editor_set(field, next);
+    }
+
+    fn editor_activate(&mut self) {
+        let rows = self.editor_rows();
+        let Some((_, field)) = rows.get(self.editor.row).and_then(|r| r.route.clone()) else {
+            return;
+        };
+        match field.as_str() {
+            "context_window" | "max_output_tokens" => {
+                let meta = self
+                    .agent
+                    .providers
+                    .model_meta(&self.editor.provider, &self.editor.model);
+                let cur = if field == "context_window" {
+                    meta.context_window
+                } else {
+                    meta.max_output_tokens.map(|v| v as u64)
+                };
+                self.editor.edit = Some((field, cur.map(|v| v.to_string()).unwrap_or_default()));
+            }
+            _ => self.editor_toggle_bool(&field),
+        }
+    }
+
+    fn editor_reset(&mut self) {
+        let rows = self.editor_rows();
+        if let Some((_, field)) = rows.get(self.editor.row).and_then(|r| r.route.clone()) {
+            self.editor_set(&field, None);
+        }
+    }
+
+    fn start_settings(&mut self) {
+        self.dialog = Dialog::Settings;
+        self.settings_section = 0;
+        self.settings_row = 0;
+        self.settings_query.clear();
+        self.settings_edit = None;
+    }
+
+    fn settings_sections(&self) -> &'static [&'static str] {
+        &[
+            "Appearance",
+            "Model defaults",
+            "Providers",
+            "Sessions and tabs",
+            "Tools and approvals",
+            "Editor/input",
+            "Advanced",
+        ]
+    }
+
+    fn settings_rows(&self, section: usize) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        let keys: &[&str] = match section {
+            0 => &["theme", "contrast", "animations"],
+            1 => &["default_provider", "default_model", "effort"],
+            2 => &["open_connect", "custom_endpoint", "model_details"],
+            3 => &["tabs", "restore_tabs", "show_unread"],
+            4 => &["approval_mode", "shell", "http", "command_timeout"],
+            5 => &["enter_to_send", "multiline_paste_confirm", "key_hints"],
+            _ => &["workspace", "config_path", "data_dir", "log_level"],
+        };
+        let q = self.settings_query.to_lowercase();
+        let labels: std::collections::HashMap<&str, &str> = [
+            ("theme", "Theme"),
+            ("contrast", "Contrast"),
+            ("animations", "Animations"),
+            ("default_provider", "Default provider"),
+            ("default_model", "Default model"),
+            ("effort", "Effort"),
+            ("open_connect", "Connect an integration"),
+            ("custom_endpoint", "Custom endpoint"),
+            ("model_details", "Model details"),
+            ("tabs", "Tabs"),
+            ("restore_tabs", "Restore tabs"),
+            ("show_unread", "Show unread"),
+            ("approval_mode", "Approval mode"),
+            ("shell", "Shell"),
+            ("http", "HTTP"),
+            ("command_timeout", "Command timeout"),
+            ("enter_to_send", "Enter to send"),
+            ("multiline_paste_confirm", "Multiline paste confirmation"),
+            ("key_hints", "Key hints"),
+            ("workspace", "Workspace"),
+            ("config_path", "Config path"),
+            ("data_dir", "Data directory"),
+            ("log_level", "Log level"),
+        ]
+        .into_iter()
+        .collect();
+        let mut out = Vec::new();
+        for key in keys {
+            let label = labels.get(key).copied().unwrap_or(key);
+            if !q.is_empty()
+                && !label.to_lowercase().contains(&q)
+                && !section_name(self.settings_sections(), section)
+                    .to_lowercase()
+                    .contains(&q)
+            {
+                continue;
+            }
+            let (value, source) = self.settings_value(key);
+            let detail = if *key == "log_level" && value == "off" {
+                "Logging off".to_string()
+            } else if source.is_empty() || source == "resolved" {
+                value
+            } else {
+                format!("{value} · {source}")
+            };
+            out.push(Row::item(
+                label.to_string(),
+                detail,
+                (section.to_string(), key.to_string()),
+                false,
+            ));
+        }
+        if out.is_empty() {
+            out.push(Row::note("No settings found"));
+        }
+        if section == 6 {
+            out.push(Row::note(
+                "Images: ~1 context token per 750 pixels (estimate, provider billing differs)",
+            ));
+        }
+        out
+    }
+
+    fn settings_value(&self, key: &str) -> (String, String) {
+        let ui = &self.config.ui.overrides;
+        match key {
+            "theme" => (
+                ui.theme.clone().unwrap_or_else(|| "System".into()),
+                source(ui.theme.is_some()),
+            ),
+            "contrast" => (
+                ui.contrast.clone().unwrap_or_else(|| "Standard".into()),
+                source(ui.contrast.is_some()),
+            ),
+            "animations" => (
+                ui.animations.clone().unwrap_or_else(|| "On".into()),
+                source(ui.animations.is_some()),
+            ),
+            "default_provider" => (
+                self.session.provider.clone(),
+                source(ui.default_provider.is_some()),
+            ),
+            "default_model" => (
+                self.config.agent.default_model.clone(),
+                source(ui.default_model.is_some()),
+            ),
+            "effort" => (
+                ui.effort
+                    .clone()
+                    .map(|e| {
+                        Effort::parse(&e)
+                            .map(|x| x.label().to_string())
+                            .unwrap_or(e)
+                    })
+                    .unwrap_or_else(|| "Auto".into()),
+                source(ui.effort.is_some()),
+            ),
+            "tabs" => (
+                ui.tabs.clone().unwrap_or_else(|| "Auto".into()),
+                source(ui.tabs.is_some()),
+            ),
+            "restore_tabs" => (
+                bool_label(ui.restore_tabs.unwrap_or(true)),
+                source(ui.restore_tabs.is_some()),
+            ),
+            "show_unread" => (
+                bool_label(ui.show_unread.unwrap_or(true)),
+                source(ui.show_unread.is_some()),
+            ),
+            "approval_mode" => (
+                self.mode().label().to_string(),
+                source(ui.approval_mode.is_some()),
+            ),
+            "shell" => (bool_label(self.config.tools.shell_enabled), "Config".into()),
+            "http" => (bool_label(self.config.tools.http_enabled), "Config".into()),
+            "command_timeout" => (
+                format!("{}s", self.config.tools.command_timeout_secs),
+                "Config".into(),
+            ),
+            "enter_to_send" => (
+                bool_label(ui.enter_to_send.unwrap_or(true)),
+                source(ui.enter_to_send.is_some()),
+            ),
+            "multiline_paste_confirm" => (
+                bool_label(ui.multiline_paste_confirm.unwrap_or(true)),
+                source(ui.multiline_paste_confirm.is_some()),
+            ),
+            "key_hints" => (
+                bool_label(ui.key_hints.unwrap_or(true)),
+                source(ui.key_hints.is_some()),
+            ),
+            "workspace" => (self.cwd.display().to_string(), "resolved".into()),
+            "config_path" => (
+                self.paths.config_file.display().to_string(),
+                "resolved".into(),
+            ),
+            "data_dir" => (self.paths.home.display().to_string(), "resolved".into()),
+            "log_level" => (
+                ui.log_level.clone().unwrap_or_else(|| "off".into()),
+                source(ui.log_level.is_some()),
+            ),
+            _ => (String::new(), String::new()),
+        }
+    }
+
+    fn settings_cycle(&mut self, key: &str) {
+        let effort_supported = self.model_meta().supports_effort == Some(true);
+        let ui = &mut self.config.ui.overrides;
+        match key {
+            "theme" => {
+                ui.theme = Some(cycle(&["System", "Light", "Dark"], ui.theme.as_deref()));
+            }
+            "contrast" => {
+                ui.contrast = Some(cycle(&["Standard", "High"], ui.contrast.as_deref()));
+            }
+            "animations" => {
+                ui.animations = Some(cycle(&["On", "Off"], ui.animations.as_deref()));
+            }
+            "default_provider" => {
+                self.models_for_default = true;
+                self.open_dialog(Dialog::Models, "");
+                return;
+            }
+            "default_model" => {
+                self.models_for_default = true;
+                self.open_dialog(Dialog::Models, "");
+                return;
+            }
+            "effort" => {
+                if !effort_supported {
+                    self.push("error", "Effort is not supported by this model");
+                    return;
+                }
+                let cur =
+                    Effort::parse(ui.effort.as_deref().unwrap_or("auto")).unwrap_or(Effort::Auto);
+                let next = match cur {
+                    Effort::Auto => Effort::Off,
+                    Effort::Off => Effort::Low,
+                    Effort::Low => Effort::Medium,
+                    Effort::Medium => Effort::High,
+                    Effort::High => Effort::Max,
+                    Effort::Max => Effort::Auto,
+                };
+                ui.effort = Some(next.key().to_string());
+            }
+            "tabs" => ui.tabs = Some(cycle(&["Auto", "On", "Off"], ui.tabs.as_deref())),
+            "restore_tabs" => {
+                ui.restore_tabs = Some(!ui.restore_tabs.unwrap_or(true));
+            }
+            "show_unread" => {
+                ui.show_unread = Some(!ui.show_unread.unwrap_or(true));
+            }
+            "approval_mode" => {
+                let next = match ui
+                    .approval_mode
+                    .as_deref()
+                    .unwrap_or("ask")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "smart" => ApprovalChoice::Full,
+                    "full" => ApprovalChoice::Ask,
+                    _ => ApprovalChoice::Smart,
+                };
+                ui.approval_mode = Some(next.label().to_string());
+                self.set_mode(next);
+            }
+            "shell" => self.config.tools.shell_enabled = !self.config.tools.shell_enabled,
+            "http" => self.config.tools.http_enabled = !self.config.tools.http_enabled,
+            "command_timeout" => {
+                self.settings_edit = Some((
+                    key.to_string(),
+                    self.config.tools.command_timeout_secs.to_string(),
+                ));
+                return;
+            }
+            "enter_to_send" => {
+                ui.enter_to_send = Some(!ui.enter_to_send.unwrap_or(true));
+            }
+            "multiline_paste_confirm" => {
+                ui.multiline_paste_confirm = Some(!ui.multiline_paste_confirm.unwrap_or(true));
+            }
+            "key_hints" => {
+                ui.key_hints = Some(!ui.key_hints.unwrap_or(true));
+            }
+            "log_level" => {
+                ui.log_level = Some(cycle(
+                    &["off", "error", "warn", "info", "debug"],
+                    ui.log_level.as_deref(),
+                ));
+            }
+            _ => return,
+        }
+        self.agent.tools.apply_config(&self.config.tools);
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push("error", format!("Save failed · Retry: {e}"));
+        } else {
+            self.push("cmd", "Saved");
+        }
+    }
+
+    fn settings_commit_edit(&mut self) {
+        let Some((key, text)) = self.settings_edit.clone() else {
+            return;
+        };
+        match key.as_str() {
+            "command_timeout" => {
+                if let Ok(secs) = text.trim().parse::<u64>() {
+                    if secs > 0 {
+                        self.config.tools.command_timeout_secs = secs;
+                        if let Err(e) = self.config.save(&self.paths) {
+                            self.push("error", format!("Save failed · Retry: {e}"));
+                        } else {
+                            self.push("cmd", "Saved");
+                        }
+                    } else {
+                        self.push("error", "must be a positive number of seconds");
+                    }
+                } else {
+                    self.push("error", "must be a whole number of seconds");
+                }
+            }
+            _ => {}
+        }
+        self.settings_edit = None;
+    }
+
+    fn settings_reset(&mut self, key: &str) {
+        let ui = &mut self.config.ui.overrides;
+        match key {
+            "theme" => ui.theme = None,
+            "contrast" => ui.contrast = None,
+            "animations" => ui.animations = None,
+            "default_provider" => ui.default_provider = None,
+            "default_model" => ui.default_model = None,
+            "effort" => ui.effort = None,
+            "tabs" => ui.tabs = None,
+            "restore_tabs" => ui.restore_tabs = None,
+            "show_unread" => ui.show_unread = None,
+            "approval_mode" => ui.approval_mode = None,
+            "shell" => self.config.tools.shell_enabled = true,
+            "http" => self.config.tools.http_enabled = true,
+            "command_timeout" => {
+                self.config.tools.command_timeout_secs =
+                    hadal_core::config::ToolsConfig::default().command_timeout_secs;
+            }
+            "enter_to_send" => ui.enter_to_send = None,
+            "multiline_paste_confirm" => ui.multiline_paste_confirm = None,
+            "key_hints" => ui.key_hints = None,
+            "log_level" => ui.log_level = None,
+            _ => return,
+        }
+        self.agent.tools.apply_config(&self.config.tools);
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push("error", format!("Save failed · Retry: {e}"));
+        } else {
+            self.push("cmd", "Reset to default");
+        }
+    }
+
+    fn settings_activate(&mut self, key: &str) {
+        match key {
+            "open_connect" => {
+                self.dialog = Dialog::ConnectProvider;
+                self.dialog_query.clear();
+                self.dialog_index = 0;
+            }
+            "custom_endpoint" => self.start_custom_endpoint(),
+            "model_details" => {
+                self.models_for_default = false;
+                self.models_for_editor = true;
+                self.open_dialog(Dialog::Models, "");
+            }
+            "workspace" | "config_path" | "data_dir" => {
+                self.push("cmd", "read-only resolved path");
+            }
+            _ => self.settings_cycle(key),
+        }
+    }
+
+    fn start_dir(&mut self) {
+        self.close_dialog();
+        self.push("cmd", "directory — use /dir <path>");
+    }
+
+    fn start_custom_endpoint(&mut self) {
+        let id = unique_provider_id(&self.config, "desk");
+        self.wizard = WizardState {
+            step: 0,
+            provider_id: id,
+            display_name: String::new(),
+            focus: 0,
+            ..Default::default()
+        };
+        self.dialog = Dialog::Wizard;
+        self.dialog_query.clear();
+    }
+
+    fn wizard_base_url(&self) -> std::result::Result<String, String> {
+        normalize_base_url(&self.wizard.base_url)
+    }
+
+    fn wizard_continue(&mut self) {
+        match self.wizard.step {
+            0 => {
+                match self.wizard_base_url() {
+                    Ok(url) => {
+                        self.wizard.base_url = url;
+                    }
+                    Err(e) => {
+                        self.wizard.error = Some(e);
+                        return;
+                    }
+                }
+                if !valid_provider_id(&self.wizard.provider_id) {
+                    self.wizard.error = Some("Provider ID must match [a-z0-9][a-z0-9_-]*".into());
+                    return;
+                }
+                if self.config.providers.contains_key(&self.wizard.provider_id) {
+                    self.wizard.error = Some("Provider ID already in use".into());
+                    return;
+                }
+                if !self.wizard.key.trim().is_empty() && key_over_remote_http(&self.wizard.base_url)
+                {
+                    self.wizard.error = Some("Use HTTPS for a remote endpoint with a key".into());
+                    return;
+                }
+                if self.wizard.display_name.trim().is_empty() {
+                    let host = host_label(&self.wizard.base_url);
+                    self.wizard.display_name = host;
+                }
+                self.wizard.error = None;
+                self.wizard.step = 1;
+                self.wizard.focus = 0;
+            }
+            1 => self.wizard_fetch(),
+            3 => self.wizard_save(),
+            _ => {}
+        }
+    }
+
+    fn wizard_fetch(&mut self) {
+        let Ok(base) = self.wizard_base_url() else {
+            self.wizard.fetch_error = Some("Enter a base URL with a host".into());
+            return;
+        };
+        let pc = hadal_core::config::ProviderConfig {
+            kind: hadal_core::config::ProviderKind::Openai,
+            base_url: base.clone(),
+            default_model: self.wizard.default_model.clone().unwrap_or_default(),
+            models: self.wizard.all_models(),
+            auth_mode: if self.wizard.key.trim().is_empty() {
+                hadal_core::config::AuthMode::None
+            } else {
+                hadal_core::config::AuthMode::Stored
+            },
+            api_key: if self.wizard.key.trim().is_empty() {
+                None
+            } else {
+                Some(self.wizard.key.clone())
+            },
+            ..Default::default()
+        };
+        let id = self.wizard.provider_id.clone();
+        let provider = hadal_core::provider::build_provider(&id, &pc);
+        let provider = match provider {
+            Ok(p) => p,
+            Err(e) => {
+                self.wizard.fetch_error = Some(format!("Couldn’t reach server: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let result = provider.list_models().await.map_err(|e| e.to_string());
+            let _ = tx.send(result).await;
+        });
+        self.wizard_rx = Some(rx);
+        self.wizard.fetching = true;
+        self.wizard.fetch_error = None;
+    }
+
+    fn wizard_poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.wizard_rx.take() {
+            let mut rx = rx;
+            match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    // Refetch keeps manual IDs, selections and overrides.
+                    for m in models {
+                        if !self.wizard.fetched.contains(&m) {
+                            self.wizard.fetched.push(m);
+                        }
+                    }
+                    self.wizard.fetching = false;
+                    self.wizard.fetch_error = None;
+                    self.wizard.step = 2;
+                    self.wizard.focus = 0;
+                    self.wizard.row = 0;
+                    changed = true;
+                }
+                Ok(Err(e)) => {
+                    self.wizard.fetching = false;
+                    self.wizard.fetch_error = Some(fetch_error_copy(&e));
+                    changed = true;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    self.wizard_rx = Some(rx);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.wizard.fetching = false;
+                }
+            }
+        }
+        if let Some(rx) = self.wizard_test_rx.take() {
+            let mut rx = rx;
+            match rx.try_recv() {
+                Ok(Ok(model)) => {
+                    self.wizard.tested = Some(format!("Test passed · {model}"));
+                    changed = true;
+                }
+                Ok(Err(reason)) => {
+                    self.wizard.tested = Some(format!("Test failed · {reason}"));
+                    changed = true;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    self.wizard_test_rx = Some(rx);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {}
+            }
+        }
+        changed
+    }
+
+    fn wizard_choose_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        let q = self.wizard.filter.to_lowercase();
+        let mut out = Vec::new();
+        out.push(Row::item(
+            "Enter model ID",
+            "add manually",
+            ("__manual__".into(), String::new()),
+            false,
+        ));
+        out.push(Row::item(
+            "Review models",
+            format!("{} selected", self.wizard.selected_count()),
+            ("__review__".into(), String::new()),
+            false,
+        ));
+        let models = self.wizard.all_models();
+        let shown: Vec<String> = models
+            .into_iter()
+            .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
+            .collect();
+        if shown.is_empty() {
+            out.push(Row::note("Choose or add a model"));
+        } else {
+            out.push(Row::item(
+                "Select all shown",
+                "toggle visible",
+                ("__all__".into(), String::new()),
+                false,
+            ));
+            for m in shown {
+                let checked = self.wizard.selected.contains(&m);
+                let mut row = Row::item(
+                    format!("[{}] {m}", if checked { "x" } else { " " }),
+                    if checked { "selected" } else { "" },
+                    ("__model__".into(), m.clone()),
+                    checked,
+                );
+                row.starred = checked;
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    fn wizard_toggle_model(&mut self, model: &str) {
+        if let Some(pos) = self.wizard.selected.iter().position(|m| m == model) {
+            self.wizard.selected.remove(pos);
+        } else {
+            self.wizard.selected.push(model.to_string());
+        }
+        if self.wizard.selected.is_empty() {
+            self.wizard.default_model = None;
+        } else if self
+            .wizard
+            .default_model
+            .as_ref()
+            .map(|d| !self.wizard.selected.contains(d))
+            .unwrap_or(true)
+        {
+            self.wizard.default_model = self.wizard.selected.first().cloned();
+        }
+    }
+
+    fn wizard_review_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        let mut out = Vec::new();
+        out.push(Row::item(
+            "Save",
+            "write config + key",
+            ("__save__".into(), String::new()),
+            false,
+        ));
+        out.push(Row::item(
+            "Test route",
+            "one short request",
+            ("__test__".into(), String::new()),
+            false,
+        ));
+        out.push(Row::item(
+            "Back to models",
+            "",
+            ("__back__".into(), String::new()),
+            false,
+        ));
+        out.push(Row::heading("Models"));
+        for m in &self.wizard.selected {
+            let default = self.wizard.default_model.as_deref() == Some(m.as_str());
+            out.push(Row::item(
+                m.clone(),
+                if default { "Default model" } else { "" },
+                ("__default__".into(), m.clone()),
+                default,
+            ));
+        }
+        if self.wizard.tested.is_some() {
+            out.push(Row::note(self.wizard.tested.clone().unwrap_or_default()));
+        }
+        out
+    }
+
+    fn wizard_save(&mut self) {
+        let Ok(base) = self.wizard_base_url() else {
+            self.wizard.error = Some("Enter a base URL with a host".into());
+            return;
+        };
+        if self.wizard.selected.is_empty() {
+            self.wizard.error = Some("Choose or add a model".into());
+            return;
+        }
+        if !self.wizard.key.trim().is_empty() && key_over_remote_http(&self.wizard.base_url) {
+            self.wizard.error = Some("Use HTTPS for a remote endpoint with a key".into());
+            return;
+        }
+        let id = self.wizard.provider_id.clone();
+        let key = self.wizard.key.trim().to_string();
+        let auth_mode = if key.is_empty() {
+            hadal_core::config::AuthMode::None
+        } else {
+            hadal_core::config::AuthMode::Stored
+        };
+        let default_model = self
+            .wizard
+            .default_model
+            .clone()
+            .filter(|d| self.wizard.selected.contains(d))
+            .unwrap_or_else(|| self.wizard.selected[0].clone());
+        let mut model_map = std::collections::BTreeMap::new();
+        for m in &self.wizard.selected {
+            model_map.insert(
+                m.clone(),
+                hadal_core::config::ModelEntry {
+                    manual: self.wizard.manual.contains(m),
+                    ..Default::default()
+                },
+            );
+        }
+        let pc = hadal_core::config::ProviderConfig {
+            kind: hadal_core::config::ProviderKind::Openai,
+            custom: true,
+            display_name: self.wizard.display_name.trim().to_string(),
+            auth_mode,
+            model_map,
+            base_url: base,
+            default_model: default_model.clone(),
+            models: self.wizard.selected.clone(),
+            ..Default::default()
+        };
+        if !key.is_empty() {
+            if let Err(e) = crate::creds::add_account(&id, "Wizard", &key) {
+                self.wizard.error = Some(format!("Couldn’t save · Retry: {e}"));
+                return;
+            }
+        }
+        self.config.providers.insert(id.clone(), pc);
+        if let Err(e) = self.config.save(&self.paths) {
+            self.wizard.error = Some(format!("Couldn’t save · Retry: {e}"));
+            return;
+        }
+        if let Err(e) = self.agent.providers.install_from_config(&self.config, &id) {
+            self.wizard.error = Some(format!("Couldn’t load provider · {e}"));
+            return;
+        }
+        let tested = self
+            .wizard
+            .tested
+            .as_deref()
+            .filter(|t| t.starts_with("Test passed"))
+            .map(|_| format!(" · tested {}", default_model))
+            .unwrap_or_default();
+        self.push("cmd", format!("Saved{tested}"));
+        self.dialog = Dialog::Models;
+        self.models_for_default = false;
+        self.dialog_query = format!("{id}/");
+        self.dialog_index = 0;
+        let rows = self.model_rows();
+        self.dialog_index = crate::picker::first_selectable(&rows);
+    }
+
+    fn wizard_test(&mut self) {
+        let Ok(base) = self.wizard_base_url() else {
+            return;
+        };
+        let model = self
+            .wizard
+            .default_model
+            .clone()
+            .or_else(|| self.wizard.selected.first().cloned())
+            .unwrap_or_default();
+        if model.is_empty() {
+            return;
+        }
+        let pc = hadal_core::config::ProviderConfig {
+            kind: hadal_core::config::ProviderKind::Openai,
+            base_url: base,
+            default_model: model.clone(),
+            auth_mode: if self.wizard.key.trim().is_empty() {
+                hadal_core::config::AuthMode::None
+            } else {
+                hadal_core::config::AuthMode::Stored
+            },
+            api_key: if self.wizard.key.trim().is_empty() {
+                None
+            } else {
+                Some(self.wizard.key.clone())
+            },
+            ..Default::default()
+        };
+        let id = self.wizard.provider_id.clone();
+        let provider = match hadal_core::provider::build_provider(&id, &pc) {
+            Ok(p) => p,
+            Err(e) => {
+                self.wizard.tested = Some(format!("Test failed · {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let req = hadal_core::model::ChatRequest {
+                model,
+                messages: vec![hadal_core::model::ChatMessage::user("Reply OK")],
+                tools: Vec::new(),
+                temperature: None,
+                max_tokens: Some(8),
+                cache_hint: false,
+                reasoning_effort: None,
+            };
+            let (dtx, mut drx) = mpsc::channel(16);
+            let drain = tokio::spawn(async move { while drx.recv().await.is_some() {} });
+            let result = match provider.stream_chat(req, dtx).await {
+                Ok(o) if !o.content.trim().is_empty() => Ok(o.model),
+                Ok(_) => Err("empty reply".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = drain.await;
+            let _ = tx.send(result).await;
+        });
+        self.wizard_test_rx = Some(rx);
+    }
+
+    /// True only while work is in flight. Idle screens therefore produce no
+    /// once-a-second redraws; a stable label needs no clock.
+    fn needs_tick(&self) -> bool {
+        self.busy || self.turn_started.is_some() || self.pending_approval.is_some()
     }
 
     fn mode(&self) -> ApprovalChoice {
@@ -670,10 +2855,33 @@ impl App {
         self.push("system", format!("approval mode → {}", m.label()));
     }
 
+    /// Total wrapped rows minus one pane of context, in rows.
+    fn chat_max_scroll(&self) -> u16 {
+        let total = self.wrap_cache.borrow().total;
+        let view = self.body_view_rows.get().max(1) as u32;
+        total.saturating_sub(view).min(u16::MAX as u32) as u16
+    }
+
+    /// Move within the wrapped transcript. Following stops the moment the user
+    /// scrolls away from the bottom and resumes when they reach it again.
+    fn scroll_chat(&mut self, delta: isize) {
+        let max = self.chat_max_scroll();
+        let cur = self.chat_scroll.get().min(max) as isize;
+        let next = (cur + delta).clamp(0, max as isize) as u16;
+        self.scroll = next;
+        self.chat_scroll.set(next);
+        self.follow_bottom = next >= max;
+    }
+
+    fn scroll_chat_page(&mut self, dir: isize) {
+        let page = self.body_view_rows.get().saturating_sub(2).max(4) as isize;
+        self.scroll_chat(dir * page);
+    }
+
     fn push(&mut self, kind: &'static str, text: impl Into<String>) {
         let text = text.into();
         match kind {
-            "user" | "assistant" | "tool-result" => {
+            "user" | "assistant" | "tool-result" | "tool-error" => {
                 self.ctx_chars += text.len() as u64;
             }
             _ => {}
@@ -681,10 +2889,25 @@ impl App {
         self.lines.push_back(TurnLine::new(kind, text));
         while self.lines.len() > 4000 {
             self.lines.pop_front();
+            self.wrap_cache.borrow_mut().clear();
         }
-        if self.follow_bottom {
-            self.scroll = self.lines.len().saturating_sub(1) as u16;
+        // Bottom anchoring is derived from wrapped heights at draw time, so a
+        // growing tail stays on screen without touching the manual scroll.
+    }
+
+    /// Show paths inside the workspace relative to it.
+    fn short_paths(&self, text: &str) -> String {
+        let workspace = &self.agent.ctx.workspace;
+        let canonical = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.clone());
+        let mut out = text.to_string();
+        for dir in [&canonical, workspace] {
+            let dir = dir.display().to_string();
+            let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir);
+            out = out.replace(&format!("{dir}{}", std::path::MAIN_SEPARATOR), "");
         }
+        out
     }
 
     async fn load_transcript(&mut self, session: &Session) -> Result<()> {
@@ -694,28 +2917,42 @@ impl App {
         let msgs = self.agent.store.list_messages(session.id).await?;
         for m in msgs {
             match m.role {
-                Role::User => self.push("user", m.content),
+                Role::User => {
+                    if !m.content.trim().is_empty() {
+                        self.push("user", m.content);
+                    } else if m.attachments.is_empty() {
+                        self.push("user", m.content);
+                    }
+                    for a in &m.attachments {
+                        self.push("image", hadal_core::attachment::placeholder(a));
+                    }
+                }
                 Role::Assistant => {
                     if !m.content.trim().is_empty() {
                         self.push("assistant", m.content);
                     }
+                    for a in &m.attachments {
+                        self.push("image", hadal_core::attachment::placeholder(a));
+                    }
                     for call in m.tool_calls {
-                        self.push(
-                            "tool",
-                            format!("{} {}", call.name, truncate(&call.arguments, 180)),
-                        );
+                        let args = serde_json::from_str(&call.arguments).unwrap_or_default();
+                        self.push("tool", tool_line(&call.name, &args));
                     }
                 }
-                Role::Tool => self.push("tool-result", m.content),
+                Role::Tool => {
+                    let output = self.short_paths(&m.content);
+                    self.push("tool-result", output);
+                }
                 Role::System => {}
             }
         }
         Ok(())
     }
 
-    fn refresh_git(&mut self) {
-        let ws = self.agent.ctx.workspace.clone();
-        self.git_branch = git_branch_of(&ws);
+    /// Cheap state that must be ready at first paint. The git branch is
+    /// refreshed by a background task so a 50 ms subprocess never sits on the
+    /// draw path.
+    fn refresh_context_window(&mut self) {
         let w = self.agent.config.context_window;
         if w > 0 {
             self.ctx_window = w;
@@ -761,17 +2998,17 @@ impl App {
     fn ring_glyph(&self) -> (String, Style) {
         let pct = self.ctx_pct();
         let (g, c) = if pct < 1.0 {
-            ("○", Color::DarkGray)
+            ("○", palette::FAINT)
         } else if pct < 25.0 {
-            ("◔", Color::Green)
+            ("◔", palette::ACCENT)
         } else if pct < 50.0 {
-            ("◑", Color::Green)
+            ("◑", palette::ACCENT)
         } else if pct < 75.0 {
-            ("◕", Color::Yellow)
+            ("◕", palette::ACCENT)
         } else if pct < 95.0 {
-            ("◕", Color::Red)
+            ("◕", palette::TEXT)
         } else {
-            ("●", Color::Red)
+            ("●", palette::TEXT)
         };
         (g.to_string(), Style::default().fg(c))
     }
@@ -806,38 +3043,210 @@ impl App {
         )
     }
 
+    fn tabs_shown(&self) -> bool {
+        match self.config.ui.overrides.tabs.as_deref() {
+            Some("off") => false,
+            Some("on") => true,
+            _ => self.tabs.len() >= 2,
+        }
+    }
+
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         let editor_h = self.editor_height(area.width);
+        let show_tabs = self.tabs_shown();
+        let mut constraints = Vec::new();
+        if show_tabs {
+            // Tab strip, then one blank row so it never touches the header.
+            constraints.push(Constraint::Length(1));
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.extend([
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(1),
+            Constraint::Length(editor_h),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(6),
-                Constraint::Length(1),
-                Constraint::Length(editor_h),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
+            .constraints(constraints)
             .split(area);
-        self.draw_header(frame, chunks[0]);
-        self.draw_body(frame, chunks[1]);
-        self.draw_completion(frame, chunks[2]);
-        self.draw_editor(frame, chunks[3]);
-        self.draw_status(frame, chunks[4], chunks[5]);
+        let mut i = 0;
+        if area.height < 15 {
+            // Short panes (a transient 100x11 console resize, tmux splits):
+            // keep the header, one body row, one editor row and both status
+            // rows. Normal layout below needs at least 15 rows.
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+            self.tab_rects.borrow_mut().clear();
+            self.plus_rect.borrow_mut().take();
+            self.draw_header(frame, chunks[0]);
+            if self.dialog == Dialog::None {
+                self.draw_body(frame, chunks[1]);
+            } else {
+                frame.render_widget(ClearWidget, chunks[1]);
+                self.block_rows.borrow_mut().clear();
+            }
+            self.draw_editor(frame, chunks[2]);
+            self.draw_status(frame, chunks[3], chunks[4]);
+            return;
+        }
+        if self.tabs_shown() {
+            self.draw_tabs(frame, chunks[0]);
+            i = 2;
+        } else {
+            self.tab_rects.borrow_mut().clear();
+            self.plus_rect.borrow_mut().take();
+        }
+        self.draw_header(frame, chunks[i]);
+        if self.dialog == Dialog::None {
+            self.draw_body(frame, chunks[i + 1]);
+        } else {
+            // Modal owns the screen: never leave transcript/splash under it.
+            frame.render_widget(ClearWidget, chunks[i + 1]);
+            self.block_rows.borrow_mut().clear();
+            self.session_rects.borrow_mut().clear();
+        }
+        self.draw_completion(frame, chunks[i + 2]);
+        self.draw_editor(frame, chunks[i + 3]);
+        self.draw_status(frame, chunks[i + 4], chunks[i + 5]);
         if let Some(item) = &self.pending_approval {
             self.draw_approval(frame, area, item);
         }
         if self.approval_open && self.pending_approval.is_none() {
             self.draw_approval_menu(frame, area);
         }
+        if self.effort_open {
+            self.draw_effort_menu(frame, area);
+        }
         if self.hover_ring {
             self.draw_ctx_tooltip(frame, area);
         }
-        self.draw_slash_menu(frame, chunks[1]);
+        self.draw_slash_menu(frame, chunks[i + 1]);
         if self.dialog != Dialog::None {
             self.draw_dialog(frame, area);
         }
+    }
+
+    fn draw_tabs(&self, frame: &mut Frame<'_>, area: Rect) {
+        let active_pos = self
+            .tabs
+            .iter()
+            .position(|s| s.id == self.session.id)
+            .unwrap_or(0);
+        let left_hidden = active_pos;
+        let right_hidden = self.tabs.len().saturating_sub(active_pos + 1);
+        let left = if left_hidden > 0 {
+            format!("‹{left_hidden} ")
+        } else {
+            String::new()
+        };
+        let right = if right_hidden > 0 {
+            format!(" {right_hidden}›")
+        } else {
+            String::new()
+        };
+        // Add-tab button: one glyph plus one cell of padding each side, so the
+        // hit rect is a real 3-cell target rather than a lone far-edge glyph.
+        let plus = " + ";
+        let reserved = left.chars().count() + right.chars().count() + plus.chars().count();
+        let avail = (area.width as usize).saturating_sub(reserved);
+        let mut widths: Vec<usize> = self.tabs.iter().map(|_| 22).collect();
+        let sum: usize = widths.iter().sum();
+        if sum > avail {
+            for (i, w) in widths.iter_mut().enumerate() {
+                if i != active_pos {
+                    *w = 8;
+                }
+            }
+        }
+        // Keep the active tab visible: clip tabs away from it, never it.
+        let mut start = 0usize;
+        let mut end = self.tabs.len();
+        let mut total: usize = widths.iter().sum();
+        while total > avail && end > start + 1 {
+            if start < active_pos {
+                total -= widths[start];
+                start += 1;
+            } else if end > active_pos + 1 {
+                end -= 1;
+                total -= widths[end];
+            } else {
+                break;
+            }
+        }
+        let mut spans: Vec<Span> = Vec::new();
+        let left_w = Span::raw(left.clone()).width() as u16;
+        spans.push(Span::styled(left, Style::default()));
+        let mut x = area.x + left_w;
+        let mut rects = Vec::new();
+        for idx in start..end {
+            let s = &self.tabs[idx];
+            let badge = self.tab_badge(s.id);
+            let title = if s.title.trim().is_empty() {
+                "New chat"
+            } else {
+                s.title.as_str()
+            };
+            let w = widths[idx];
+            let label = truncate(&format!("{badge} {title}"), w.saturating_sub(2));
+            let text = format!(" {label} ");
+            let tw = Span::raw(text.clone()).width() as u16;
+            let style = if idx == active_pos {
+                Style::default()
+                    .fg(palette::ACCENT)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(palette::MUTED)
+            };
+            spans.push(Span::styled(text.clone(), style));
+            rects.push((
+                Rect {
+                    x,
+                    y: area.y,
+                    width: tw,
+                    height: 1,
+                },
+                s.id,
+            ));
+            x += tw;
+        }
+        let plus_style = if self.hover_plus {
+            Style::default()
+                .fg(palette::ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(palette::MUTED)
+                .add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::styled(plus, plus_style));
+        let plus_w = 3u16;
+        *self.plus_rect.borrow_mut() = if x + plus_w <= area.x + area.width {
+            Some(Rect {
+                x,
+                y: area.y,
+                width: plus_w,
+                height: 1,
+            })
+        } else {
+            None
+        };
+        if right_hidden > 0 {
+            spans.push(Span::styled(right.clone(), Style::default()));
+        }
+        *self.tab_rects.borrow_mut() = rects;
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn editor_height(&self, width: u16) -> u16 {
@@ -850,38 +3259,272 @@ impl App {
     }
 
     fn draw_header(&self, frame: &mut Frame<'_>, area: Rect) {
-        let elapsed = match self.turn_started {
-            Some(t0) if self.busy => format!("{:.0}s", t0.elapsed().as_secs_f64()),
-            _ => format!("{:.0}s", self.started.elapsed().as_secs_f64()),
+        // Idle is a stable label; only an active turn advances its clock.
+        let right = if let Some(t0) = self.turn_started {
+            format!("{} · {:.0}s", self.status, t0.elapsed().as_secs_f64())
+        } else {
+            self.status.clone()
         };
-        let right = format!("{} · {}", self.status, elapsed);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(20), Constraint::Length(28)])
             .split(area);
-        let left = Line::from(vec![
-            Span::styled(
-                "🐡 hadal",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::raw(format!("{}/{}", self.session.provider, self.session.model)),
-            Span::styled(
-                format!("  · {}", self.session.title),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(left), chunks[0]);
+        let title = if self.session.title.trim().is_empty() {
+            "New chat"
+        } else {
+            self.session.title.as_str()
+        };
+        let max = chunks[0].width as usize;
+        // The tab strip already names the active session; do not repeat it.
+        let tabs = self.tabs_shown();
+        let left_text = if tabs {
+            "🐡 hadal".to_string()
+        } else {
+            truncate(&format!("🐡 hadal  {title}"), max)
+        };
+        let mut left_spans = vec![Span::styled(
+            "🐡 hadal",
+            Style::default()
+                .fg(palette::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !tabs && left_text.chars().count() > "🐡 hadal".chars().count() {
+            left_spans.push(Span::styled(
+                format!("  {title}"),
+                Style::default().fg(palette::MUTED),
+            ));
+        }
+        if let Some(version) = &self.update_available {
+            left_spans.push(Span::styled(
+                format!("  ↑ {version} · /update"),
+                Style::default().fg(palette::ACCENT),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(left_spans)), chunks[0]);
         frame.render_widget(
-            Paragraph::new(Span::styled(right, Style::default().fg(Color::DarkGray)))
+            Paragraph::new(Span::styled(right, Style::default().fg(palette::MUTED)))
                 .alignment(Alignment::Right),
             chunks[1],
         );
     }
 
+    fn compact_stats(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.total_in > 0 || self.total_out > 0 {
+            parts.push(format!(
+                "↑{} ↓{}",
+                fmt_tokens(self.total_in),
+                fmt_tokens(self.total_out)
+            ));
+        }
+        if self.total_cached > 0 {
+            parts.push(format!("cached {}", fmt_tokens(self.total_cached)));
+        }
+        if let Some(p) = self.last_cache_pct {
+            if p > 0.0 {
+                parts.push(format!("cache {p:.0}%"));
+            }
+        }
+        if self.busy {
+            let tps = self.live_tps();
+            if tps > 0.0 {
+                parts.push(format!("{tps:.0} tok/s"));
+            }
+        }
+        parts.join(" · ")
+    }
+
+    fn draw_status(&self, frame: &mut Frame<'_>, row1: Rect, row2: Rect) {
+        if row2.height == 0 || row2.y >= frame.area().height {
+            return;
+        }
+        let width = row1.width as usize;
+        // Row 1 left: directory, branch (>=70), goal. The directory truncates
+        // from the left so its tail (the project name) survives.
+        let dir_budget = if width < 80 { 18 } else { 28 };
+        let mut left = truncate_left(&display_path(&self.cwd), dir_budget);
+        if width >= 70 {
+            if let Some(b) = &self.git_branch {
+                left.push_str(" · ⎇ ");
+                left.push_str(&truncate(b, 24));
+            }
+        }
+        if !self.session.system_extra.trim().is_empty() && width >= 90 {
+            left.push_str(" · goal: ");
+            left.push_str(&truncate(self.session.system_extra.trim(), 32));
+        }
+        // Row 1 right: compact stats and the context ring.
+        let (glyph, gstyle) = self.ring_glyph();
+        let ring_text = format!("{:.0}%", self.ctx_pct());
+        let show_ring = self.ctx_pct() >= 0.5;
+        let ring_w = if show_ring {
+            (glyph.chars().count() + ring_text.chars().count() + 2) as u16
+        } else {
+            0
+        };
+        let stats = self.compact_stats();
+        let right_hint = if width <= 80 {
+            if self.total_in > 0 {
+                format!(
+                    "↑{} ↓{} ",
+                    fmt_tokens(self.total_in),
+                    fmt_tokens(self.total_out)
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            stats.clone()
+        };
+        let stats_w =
+            (right_hint.chars().count() as u16).min(row1.width.saturating_sub(ring_w + 2));
+        let right_w = stats_w + ring_w + 1;
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(8), Constraint::Length(right_w)])
+            .split(row1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                left,
+                Style::default().fg(palette::MUTED),
+            ))),
+            chunks[0],
+        );
+        let rc = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(stats_w), Constraint::Length(ring_w)])
+            .split(chunks[1]);
+        if stats_w > 0 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    right_hint,
+                    Style::default().fg(palette::MUTED),
+                ))
+                .alignment(Alignment::Right),
+                rc[0],
+            );
+        }
+        *self.ring_rect.borrow_mut() = if show_ring {
+            Some(Rect {
+                x: rc[1].x,
+                y: rc[1].y,
+                width: ring_w,
+                height: 1,
+            })
+        } else {
+            None
+        };
+        if show_ring {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        glyph,
+                        if self.hover_ring {
+                            gstyle.add_modifier(Modifier::BOLD)
+                        } else {
+                            gstyle
+                        },
+                    ),
+                    Span::styled(
+                        format!(" {ring_text}"),
+                        if self.hover_ring {
+                            Style::default()
+                                .fg(palette::TEXT)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(palette::MUTED)
+                        },
+                    ),
+                ])),
+                rc[1],
+            );
+        }
+
+        // Row 2: clickable model and effort chips left, approval chip right.
+        let cur = self.mode();
+        let btn = format!(" {} ▾ ", cur.label());
+        let btn_w = btn.chars().count() as u16;
+        let approval_x = row2.x + row2.width.saturating_sub(btn_w + 1);
+        *self.approval_rect.borrow_mut() = Some(Rect {
+            x: approval_x,
+            y: row2.y,
+            width: btn_w,
+            height: 1,
+        });
+        let btn_style = if self.approval_open {
+            Style::default()
+                .fg(Color::Black)
+                .bg(palette::ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(palette::ACCENT)
+                .add_modifier(Modifier::BOLD)
+        };
+        frame
+            .buffer_mut()
+            .set_string(approval_x, row2.y, btn.as_str(), btn_style);
+
+        let effort_label = self.effort_label();
+        let effort_chip = chip(effort_label);
+        let effort_w = effort_chip.chars().count() as u16;
+        let model_chip_max = (width as u16)
+            .saturating_sub(btn_w + 3 + effort_w + 2)
+            .max(8) as usize;
+        let route = format!("{}/{}", self.session.provider, self.session.model);
+        let model_text = chip(&truncate(&route, model_chip_max.saturating_sub(4)));
+        let model_w = model_text.chars().count() as u16;
+        let model_x = row2.x + 1;
+        let effort_x = model_x + model_w + 1;
+        let model_style = if self.dialog == Dialog::Models {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else if self.hover_model {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let effort_style = if self.effort_open {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else if self.hover_effort {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else if self.model_meta().supports_effort == Some(true) {
+            Style::default()
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+        frame
+            .buffer_mut()
+            .set_string(model_x, row2.y, model_text.as_str(), model_style);
+        frame
+            .buffer_mut()
+            .set_string(effort_x, row2.y, effort_chip.as_str(), effort_style);
+        *self.model_rect.borrow_mut() = Some(Rect {
+            x: model_x,
+            y: row2.y,
+            width: model_w,
+            height: 1,
+        });
+        *self.effort_rect.borrow_mut() = Some(Rect {
+            x: effort_x,
+            y: row2.y,
+            width: effort_w,
+            height: 1,
+        });
+    }
+
+    fn effort_label(&self) -> &'static str {
+        if self.model_meta().supports_effort == Some(true) {
+            self.session.effort.label()
+        } else {
+            "Auto"
+        }
+    }
+
     fn draw_body(&self, frame: &mut Frame<'_>, area: Rect) {
+        // Row hit rects belong to this frame only; a resize or a hidden
+        // sidebar must leave nothing clickable behind.
+        self.session_rects.borrow_mut().clear();
         let inner = Rect {
             x: area.x + 1,
             width: area.width.saturating_sub(2),
@@ -898,144 +3541,95 @@ impl App {
                 .constraints([Constraint::Min(8), Constraint::Length(1)])
                 .split(inner)
         };
-        let mut text = Text::default();
+        // The transcript pane, never the whole terminal: the 32-column session
+        // sidebar is reserved before any wrapping or scroll arithmetic.
+        let mut pane = widths[0];
+        if !self.lines.is_empty() {
+            // Keep the last line off the input box.
+            pane.height = pane.height.saturating_sub(1);
+        }
+        self.body_top.set(pane.y);
+        self.body_view_rows.set(pane.height);
         if self.lines.is_empty() {
-            let avail_h = (area.height.saturating_sub(5)) as usize;
-            for line in scaled_puffer(widths[0].width as usize, avail_h) {
-                text.lines.push(Line::from(Span::styled(
-                    line,
-                    Style::default().fg(Color::White),
-                )));
-            }
-            text.lines.push(Line::from(""));
-            text.lines.push(Line::from(vec![
-                Span::styled(
-                    "hadal",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " · inflated and ready  ·  type below, or ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled("/help", Style::default().fg(Color::Cyan)),
-                Span::styled(" for commands", Style::default().fg(Color::DarkGray)),
-            ]));
-            text.lines.push(Line::from(Span::styled(
-                "hover the context ring · click approval ▾ to switch",
-                Style::default().fg(Color::DarkGray),
-            )));
-            let p = Paragraph::new(text)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: false });
-            frame.render_widget(p, widths[0]);
+            self.chat_scroll.set(0);
+            *self.block_rows.borrow_mut() = Vec::new();
+            draw_splash(frame, pane);
         } else {
+            let total = {
+                let mut cache = self.wrap_cache.borrow_mut();
+                cache.sync(&self.lines, pane.width, self.show_thinking)
+            };
+            let max = total.saturating_sub(pane.height as u32);
+            let scroll = if self.follow_bottom {
+                max
+            } else {
+                (self.scroll as u32).min(max)
+            };
+            self.chat_scroll.set(scroll.min(u16::MAX as u32) as u16);
+
+            let mut text = Text::default();
             let mut block_rows: Vec<(u16, usize)> = Vec::new();
-            for (li, l) in self.lines.iter().enumerate() {
-                if l.collapsible() {
-                    block_rows.push((text.lines.len() as u16, li));
+            let local;
+            {
+                let cache = self.wrap_cache.borrow();
+                // First message whose bottom edge is below the viewport.
+                let mut start = 0usize;
+                let mut acc = 0u32;
+                while start + 1 < cache.len && acc + cache.heights[start] <= scroll {
+                    acc += cache.heights[start];
+                    start += 1;
                 }
-                match l.kind {
-                    "user" => {
-                        text.lines.push(Line::from(vec![
-                            Span::styled(
-                                "▌ ",
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw(l.text.clone()),
-                        ]));
+                // Lines of the first entry that are wholly above the screen are
+                // left out, so a long reply costs no more than a short one.
+                let mut above = scroll - acc;
+                let mut hidden = 0;
+                for h in cache.rows.get(start).into_iter().flatten() {
+                    if above < *h as u32 {
+                        break;
                     }
-                    "assistant" | "assistant-stream" => {
-                        text.lines.push(Line::from(Span::raw(l.text.clone())));
-                    }
-                    "tool" => {
-                        text.lines.push(Line::from(Span::styled(
-                            format!("→ {}", l.text),
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    }
-                    "thinking" => {
-                        if l.expanded || self.show_thinking {
-                            text.lines.push(Line::from(Span::styled(
-                                "▾ thinking",
-                                Style::default()
-                                    .fg(Color::DarkGray)
-                                    .add_modifier(Modifier::BOLD),
-                            )));
-                            for tl in l.text.lines() {
-                                text.lines.push(Line::from(Span::styled(
-                                    format!("  {tl}"),
-                                    Style::default().fg(Color::DarkGray),
-                                )));
-                            }
-                        } else {
-                            text.lines.push(Line::from(Span::styled(
-                                l.header(),
-                                Style::default()
-                                    .fg(Color::DarkGray)
-                                    .add_modifier(Modifier::ITALIC),
-                            )));
-                        }
-                    }
-                    "tool-result" => {
-                        if l.expanded {
-                            text.lines.push(Line::from(Span::styled(
-                                l.header(),
-                                Style::default()
-                                    .fg(Color::Gray)
-                                    .add_modifier(Modifier::BOLD),
-                            )));
-                            for tl in l.text.lines().take(40) {
-                                text.lines.push(Line::from(Span::styled(
-                                    truncate(tl, 200),
-                                    Style::default().fg(Color::DarkGray),
-                                )));
-                            }
-                        } else {
-                            text.lines.push(Line::from(Span::styled(
-                                l.header(),
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                        }
-                    }
-                    "error" => {
-                        text.lines.push(Line::from(Span::styled(
-                            l.text.clone(),
-                            Style::default().fg(Color::Red),
-                        )));
-                    }
-                    "cmd" => {
-                        text.lines.push(Line::from(Span::styled(
-                            l.text.clone(),
-                            Style::default().fg(Color::Green),
-                        )));
-                    }
-                    _ => {
-                        text.lines.push(Line::from(Span::styled(
-                            l.text.clone(),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
+                    above -= *h as u32;
+                    hidden += 1;
                 }
-                text.lines.push(Line::from(""));
+                local = above.min(u16::MAX as u32) as u16;
+                let limit = scroll + pane.height as u32;
+                let mut row = acc;
+                let mut margin = 2usize;
+                let mut i = start;
+                while i < cache.len {
+                    if row >= limit && margin == 0 {
+                        break;
+                    }
+                    if row >= limit {
+                        margin -= 1;
+                    }
+                    if let Some(l) = self.lines.get(i) {
+                        if l.collapsible() {
+                            let header = row + u32::from(l.spaced());
+                            block_rows.push((header.min(u16::MAX as u32) as u16, i));
+                        }
+                        let skip = if i == start { hidden } else { 0 };
+                        text.lines
+                            .extend(l.entry_rows(self.show_thinking).into_iter().skip(skip));
+                    }
+                    row += cache.heights[i];
+                    i += 1;
+                }
             }
             *self.block_rows.borrow_mut() = block_rows;
             let p = Paragraph::new(text)
                 .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0));
-            frame.render_widget(p, widths[0]);
+                .scroll((local, 0));
+            frame.render_widget(p, pane);
         }
         if widths.len() > 1 && inner.width > 110 {
             let mut stext = Text::default();
+            let mut row_rects: Vec<(Rect, Uuid)> = Vec::new();
             let title_style = if self.focus == Focus::Sessions {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(palette::ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(palette::MUTED)
             };
             stext
                 .lines
@@ -1044,7 +3638,7 @@ impl App {
             if !self.session_filter.is_empty() {
                 stext.lines.push(Line::from(Span::styled(
                     format!("/{}", self.session_filter),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(palette::ACCENT),
                 )));
                 stext.lines.push(Line::from(""));
             }
@@ -1061,28 +3655,135 @@ impl App {
                 let cur = s.id == self.session.id;
                 let style = if cur {
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette::ACCENT)
                         .add_modifier(Modifier::BOLD)
+                } else if self.hover_session == Some(s.id) {
+                    Style::default().fg(palette::ACCENT)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(palette::MUTED)
                 };
                 let mark = if cur { "● " } else { "  " };
                 // One line: title + dim model tail, truncated to pane width.
                 let tail = format!(" · {}", truncate(&s.model, 12));
+                let line = stext.lines.len() as u16;
+                if line < widths[1].height {
+                    row_rects.push((
+                        Rect {
+                            x: widths[1].x,
+                            y: widths[1].y + line,
+                            width: widths[1].width,
+                            height: 1,
+                        },
+                        s.id,
+                    ));
+                }
                 stext.lines.push(Line::from(vec![
                     Span::styled(mark.to_string(), style),
                     Span::raw(truncate(&s.title, 14)),
-                    Span::styled(tail, Style::default().fg(Color::DarkGray)),
+                    Span::styled(tail, Style::default().fg(palette::MUTED)),
                 ]));
             }
             if stext.lines.len() <= 2 {
                 stext.lines.push(Line::from(Span::styled(
                     "no sessions",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(palette::MUTED),
                 )));
             }
+            *self.session_rects.borrow_mut() = row_rects;
             frame.render_widget(Paragraph::new(stext).wrap(Wrap { trim: true }), widths[1]);
         }
+        if inner.width <= 110 && self.focus == Focus::Sessions {
+            self.draw_sessions_panel(frame, area);
+        }
+    }
+
+    /// Narrow panes hide the sidebar, so /sessions shows its rows in a small
+    /// panel with the same hit rects and the same click rules.
+    fn draw_sessions_panel(&self, frame: &mut Frame<'_>, area: Rect) {
+        let w = 52u16.min(area.width.saturating_sub(4)).max(20);
+        let h = 12u16.min(area.height.saturating_sub(2)).max(5);
+        let panel = Rect {
+            x: area.x + area.width.saturating_sub(w) / 2,
+            y: area.y + area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        frame.render_widget(ClearWidget, panel);
+        let mut text = Text::default();
+        if !self.session_filter.is_empty() {
+            text.lines.push(Line::from(Span::styled(
+                format!("/{}", self.session_filter),
+                Style::default().fg(palette::ACCENT),
+            )));
+        }
+        let mut row_rects: Vec<(Rect, Uuid)> = Vec::new();
+        let rows = (h as usize).saturating_sub(if self.session_filter.is_empty() { 2 } else { 3 });
+        for s in &self.sessions[..self.sessions.len().min(rows)] {
+            if !self.session_filter.is_empty()
+                && !s
+                    .title
+                    .to_lowercase()
+                    .contains(&self.session_filter.to_lowercase())
+                && !s.id.to_string().contains(&self.session_filter)
+            {
+                continue;
+            }
+            let cur = s.id == self.session.id;
+            let style = if cur {
+                Style::default()
+                    .fg(palette::ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else if self.hover_session == Some(s.id) {
+                Style::default().fg(palette::ACCENT)
+            } else {
+                Style::default().fg(palette::MUTED)
+            };
+            let line = text.lines.len() as u16;
+            row_rects.push((
+                Rect {
+                    x: panel.x + 1,
+                    y: panel.y + 1 + line,
+                    width: panel.width.saturating_sub(2),
+                    height: 1,
+                },
+                s.id,
+            ));
+            text.lines.push(Line::from(vec![
+                Span::styled(if cur { "● " } else { "  " }, style),
+                Span::raw(truncate(&s.title, (w as usize).saturating_sub(20))),
+                Span::styled(
+                    format!(" · {}", truncate(&s.model, 12)),
+                    Style::default().fg(palette::MUTED),
+                ),
+            ]));
+        }
+        if text.lines.is_empty() {
+            text.lines.push(Line::from(Span::styled(
+                "no sessions",
+                Style::default().fg(palette::MUTED),
+            )));
+        }
+        *self.session_rects.borrow_mut() = row_rects;
+        frame.render_widget(
+            Paragraph::new(text)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(palette::ACCENT))
+                        .title(Span::styled(
+                            " sessions ",
+                            Style::default()
+                                .fg(palette::ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                        ))
+                        .title_bottom(Span::styled(
+                            " Enter opens · ^click tab ",
+                            Style::default().fg(palette::MUTED),
+                        )),
+                )
+                .wrap(Wrap { trim: true }),
+            panel,
+        );
     }
 
     fn slash_matches(&self) -> Vec<&'static str> {
@@ -1113,27 +3814,29 @@ impl App {
                 .map(|(_, d)| *d)
                 .unwrap_or("")
         };
+        let w = 72u16.min(body_area.width.saturating_sub(2));
+        // One row per command: the border and name column take 16 cells.
+        let room = (w as usize).saturating_sub(16);
         let mut text = Text::default();
         for (i, c) in shown.iter().enumerate() {
             let sel = i == self.slash_index;
             let style = if sel {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .bg(palette::ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(palette::MUTED)
             };
             text.lines.push(Line::from(vec![
                 Span::styled(format!(" {c:<12}"), style),
                 Span::styled(
-                    format!(" {}", desc(c)),
-                    Style::default().fg(Color::DarkGray),
+                    format!(" {}", crate::picker::truncate(desc(c), room)),
+                    Style::default().fg(palette::MUTED),
                 ),
             ]));
         }
         let h = (shown.len() as u16 + 2).min(10);
-        let w = 58u16.min(body_area.width.saturating_sub(2));
         if body_area.height < h + 1 || w < 20 {
             return;
         }
@@ -1145,13 +3848,11 @@ impl App {
         };
         frame.render_widget(ClearWidget, rect);
         frame.render_widget(
-            Paragraph::new(text)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
-                )
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(text).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette::ACCENT)),
+            ),
             rect,
         );
     }
@@ -1159,12 +3860,11 @@ impl App {
     fn draw_completion(&self, _frame: &mut Frame<'_>, _area: Rect) {}
 
     fn dialog_rect(&self, area: Rect) -> Rect {
-        // OpenCode: width 88 (size "large") capped at term_width-2;
-        // top gap = height/4 (not centered vertically).
+        // As wide and tall as the model and provider pickers.
         let w = 88u16.min(area.width.saturating_sub(2)).max(1);
         let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height / 4;
-        let h = area.height.saturating_sub(y + 1).max(1);
+        let h = (area.height / 2 + 1).max(8).min(area.height).max(1);
+        let y = crate::picker::above_editor(area, area.y + area.height / 4, h);
         Rect {
             x,
             y,
@@ -1174,43 +3874,9 @@ impl App {
     }
 
     fn dialog_items(&self) -> Vec<(String, String, bool)> {
-        // (label, hint, current)
+        // (label, hint, current) — retained for the palette only. /models and
+        // /connect use typed rows below.
         match self.dialog {
-            Dialog::Models => self.model_items(),
-            Dialog::ConnectProvider => {
-                let q = self.dialog_query.to_lowercase();
-                let mut out: Vec<(String, String, bool)> = Vec::new();
-                let ready: std::collections::HashSet<String> =
-                    self.agent.providers.ready_ids().into_iter().collect();
-                let mut last_group = String::new();
-                for e in hadal_core::provider::catalog_data::CATALOG {
-                    if !q.is_empty() && !e.id.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let g = provider_group(e.id);
-                    if g != last_group {
-                        out.push((format!("·· {g}"), String::new(), false));
-                        last_group = g.to_string();
-                    }
-                    let has = ready.contains(e.id);
-                    let models_n = self
-                        .agent
-                        .providers
-                        .get(e.id)
-                        .map(|p| p.models().len())
-                        .filter(|n| *n > 0)
-                        .unwrap_or(e.models.len());
-                    let hint = if has {
-                        "connected".into()
-                    } else if models_n == 1 {
-                        "1 model".to_string()
-                    } else {
-                        format!("{models_n} models")
-                    };
-                    out.push((e.id.to_string(), hint, has));
-                }
-                out
-            }
             Dialog::Palette => {
                 let q = self.dialog_query.to_lowercase();
                 COMMANDS
@@ -1225,102 +3891,822 @@ impl App {
         }
     }
 
-    fn model_items(&self) -> Vec<(String, String, bool)> {
-        // Full catalog (models.dev / commandcode / pi sets), grouped by
-        // provider — not just credentialed providers — so the current model
-        // is always findable. Picking one auto-connects its provider.
-        let q = self.dialog_query.to_lowercase();
-        let mut out: Vec<(String, String, bool)> = Vec::new();
+    fn model_rows(&self) -> Vec<crate::picker::Row> {
+        let key = ModelsCacheKey {
+            query: self.dialog_query.clone(),
+            providers: self.agent.providers.ids().len(),
+            current: (self.session.provider.clone(), self.session.model.clone()),
+            prefs_rev: self.prefs_rev,
+        };
+        if let Some((cached, rows)) = self.models_cache.borrow().as_ref() {
+            if cached == &key {
+                return rows.clone();
+            }
+        }
+        let rows = self.build_model_rows();
+        *self.models_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
+
+    fn build_model_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        use std::collections::{BTreeMap, BTreeSet};
+        let q = self.dialog_query.trim().to_lowercase();
         let registry = self.agent.providers.clone();
-        let ready: std::collections::HashSet<String> = registry.ready_ids().into_iter().collect();
+        let _ready: BTreeSet<String> = registry.ids().into_iter().collect();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        // (provider, model, detail)
+        let mut entries: Vec<(String, String, String)> = Vec::new();
+        // Configured providers first, including custom endpoints and their
+        // model map keys, so a saved endpoint is always findable.
+        for (pid, pc) in &self.config.providers {
+            if !pc.enabled {
+                continue;
+            }
+            let mut models: Vec<String> = pc.models.clone();
+            for m in pc.model_map.keys() {
+                if !models.contains(m) {
+                    models.push(m.clone());
+                }
+            }
+            if let Some(p) = registry.get(pid) {
+                let live = p.models();
+                if !live.is_empty() {
+                    models = live;
+                }
+            }
+            if models.is_empty() && !pc.default_model.is_empty() {
+                models.push(pc.default_model.clone());
+            }
+            // The model in use stays listed, even for an endpoint that names none.
+            if *pid == self.session.provider && !models.contains(&self.session.model) {
+                models.insert(0, self.session.model.clone());
+            }
+            for mid in models {
+                if !mid.is_empty() && seen.insert((pid.clone(), mid.clone())) {
+                    entries.push((pid.clone(), mid, pid.clone()));
+                }
+            }
+        }
         for e in hadal_core::provider::catalog_data::CATALOG {
-            let pid = e.id;
-            let is_ready = ready.contains(pid);
-            // models.dev first; fall back to curated preset models.
-            let mut models: Vec<(String, u64)> = e
-                .models
-                .iter()
-                .zip(e.context_windows.iter())
-                .map(|(m, c)| (m.to_string(), *c))
-                .collect();
-            if models.is_empty() {
-                let pc = hadal_core::provider::catalog::catalog_provider_config_for(pid);
-                if let Some(pc) = pc {
-                    models = pc.models.iter().map(|m| (m.clone(), 0)).collect();
-                }
-            }
-            if registry.get(pid).is_some() {
-                // Prefer live registry list (auth.json-added providers).
-                if let Some(p) = registry.get(pid) {
-                    let live: Vec<String> = p.models();
-                    if !live.is_empty() {
-                        models = live.into_iter().map(|m| (m, 0)).collect();
+            if let Some(p) = registry.get(e.id) {
+                let live = p.models();
+                if !live.is_empty() {
+                    for mid in live {
+                        if seen.insert((e.id.to_string(), mid.clone())) {
+                            entries.push((e.id.to_string(), mid, e.id.to_string()));
+                        }
                     }
+                    continue;
                 }
             }
-            let mut group_rows: Vec<(String, String, bool)> = Vec::new();
-            for (mid, cw) in &models {
-                if !q.is_empty()
-                    && !mid.to_lowercase().contains(&q)
-                    && !pid.to_lowercase().contains(&q)
+            for (i, mid) in e.models.iter().enumerate() {
+                if seen.insert((e.id.to_string(), mid.to_string())) {
+                    let _ = i;
+                    entries.push((e.id.to_string(), mid.to_string(), e.id.to_string()));
+                }
+            }
+        }
+        let matches = |pid: &str, mid: &str| {
+            q.is_empty()
+                || pid.to_lowercase().contains(&q)
+                || mid.to_lowercase().contains(&q)
+                || format!("{pid}/{mid}").to_lowercase().contains(&q)
+        };
+        // Favourites.
+        let mut favorite_rows = Vec::new();
+        for fav in &self.prefs.favorites {
+            let (pid, mid) = UiPrefs::split(fav);
+            if pid.is_empty() || !matches(&pid, &mid) {
+                continue;
+            }
+            favorite_rows.push(Row::item(
+                mid.clone(),
+                display_provider(&self.config, &pid),
+                (pid.clone(), mid.clone()),
+                pid == self.session.provider && mid == self.session.model,
+            ));
+        }
+        for r in &mut favorite_rows {
+            r.starred = true;
+        }
+        // Recent (last five distinct).
+        let mut recent_rows = Vec::new();
+        for rec in &self.prefs.recents {
+            let (pid, mid) = UiPrefs::split(rec);
+            if pid.is_empty()
+                || !matches(&pid, &mid)
+                || favorite_rows
+                    .iter()
+                    .any(|r| r.route.as_ref() == Some(&(pid.clone(), mid.clone())))
+            {
+                continue;
+            }
+            recent_rows.push(Row::item(
+                mid.clone(),
+                display_provider(&self.config, &pid),
+                (pid.clone(), mid.clone()),
+                pid == self.session.provider && mid == self.session.model,
+            ));
+        }
+        recent_rows.truncate(5);
+        // Flat search results: exact, prefix, then contains.
+        let mut body_rows = Vec::new();
+        if !q.is_empty() {
+            let mut flat: Vec<(u8, &(String, String, String))> = entries
+                .iter()
+                .filter(|(pid, mid, _)| matches(pid, mid))
+                .map(|e| {
+                    let mid = e.1.to_lowercase();
+                    let rank = if mid == q {
+                        0
+                    } else if mid.starts_with(&q) {
+                        1
+                    } else if e.0.to_lowercase() == q {
+                        2
+                    } else {
+                        3
+                    };
+                    (rank, e)
+                })
+                .collect();
+            flat.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.0.to_lowercase().cmp(&b.1.0.to_lowercase()))
+                    .then_with(|| a.1.1.cmp(&b.1.1))
+            });
+            for (_, (pid, mid, _detail)) in flat {
+                let route = (pid.clone(), mid.clone());
+                if favorite_rows
+                    .iter()
+                    .any(|r| r.route.as_ref() == Some(&route))
+                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
                 {
                     continue;
                 }
-                let cur = pid == self.session.provider && mid == &self.session.model;
-                let hint = if *cw > 0 {
-                    format!("{} ctx", fmt_tokens(*cw))
-                } else if is_ready {
-                    "connected".to_string()
-                } else {
-                    String::new()
+                body_rows.push(Row::item(
+                    mid.clone(),
+                    display_provider(&self.config, pid),
+                    route,
+                    pid == &self.session.provider && mid == &self.session.model,
+                ));
+            }
+        } else {
+            let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            for (pid, mid, _) in &entries {
+                let route = (pid.clone(), mid.clone());
+                if favorite_rows
+                    .iter()
+                    .any(|r| r.route.as_ref() == Some(&route))
+                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
+                {
+                    continue;
+                }
+                groups
+                    .entry(pid.clone())
+                    .or_default()
+                    .push((pid.clone(), mid.clone()));
+            }
+            // Configured providers first, then catalog providers alphabetically.
+            let mut order: Vec<String> = self.config.providers.keys().cloned().collect();
+            order.sort();
+            for pid in groups.keys() {
+                if !order.contains(pid) {
+                    order.push(pid.clone());
+                }
+            }
+            for pid in order {
+                let Some(items) = groups.get(&pid) else {
+                    continue;
                 };
-                group_rows.push((mid.clone(), hint, cur));
-            }
-            if group_rows.is_empty() {
-                continue;
-            }
-            out.push((format!("·· {pid}"), String::new(), false));
-            out.extend(group_rows);
-        }
-        // Drop empty group headers (header immediately followed by header/end).
-        let mut cleaned: Vec<(String, String, bool)> = Vec::new();
-        for it in out {
-            if it.0.starts_with("··")
-                && let Some(last) = cleaned.last()
-                && last.0.starts_with("··")
-            {
-                cleaned.pop();
-            }
-            cleaned.push(it);
-        }
-        if matches!(cleaned.last().map(|l| l.0.starts_with("··")), Some(true)) {
-            cleaned.pop();
-        }
-        cleaned
-    }
-
-    fn draw_dialog(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        // OpenCode backdrop: RGBA(0,0,0,150) — we approximate by blanking
-        // outside cells to black (terminal alpha compositing equivalent).
-        let rect = self.dialog_rect(area);
-        let buf = frame.buffer_mut();
-        for yy in area.y..area.y + area.height {
-            for xx in area.x..area.x + area.width {
-                let inside = xx >= rect.x
-                    && xx < rect.x + rect.width
-                    && yy >= rect.y
-                    && yy < rect.y + rect.height;
-                if !inside {
-                    let cell = &mut buf[(xx, yy)];
-                    cell.set_symbol(" ");
-                    cell.set_style(Style::default().bg(Color::Black));
+                body_rows.push(Row::heading(display_provider(&self.config, &pid)));
+                for (_, mid) in items {
+                    body_rows.push(Row::item(
+                        mid.clone(),
+                        display_provider(&self.config, &pid),
+                        (pid.clone(), mid.clone()),
+                        pid == self.session.provider && mid == &self.session.model,
+                    ));
                 }
             }
         }
-        // Borderless panel on theme background (black), 1-cell top padding.
-        let panel = Block::default().style(Style::default().bg(Color::Black).fg(Color::Gray));
+        let mut out = Vec::new();
+        if !favorite_rows.is_empty() {
+            out.push(Row::heading("Favorites"));
+            out.extend(favorite_rows);
+        }
+        if !recent_rows.is_empty() {
+            out.push(Row::heading("Recent"));
+            out.extend(recent_rows);
+        }
+        out.extend(body_rows);
+        if out.is_empty() {
+            out.push(Row::note(if q.is_empty() {
+                "No models available · Ctrl+A connect"
+            } else {
+                "No results · clear search"
+            }));
+        }
+        out
+    }
+
+    fn connect_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        use std::collections::BTreeSet;
+        let q = self.dialog_query.trim().to_lowercase();
+        let ready: BTreeSet<String> = self.agent.providers.ready_ids().into_iter().collect();
+        let matches = |id: &str| q.is_empty() || id.to_lowercase().contains(&q);
+        let mut out = Vec::new();
+        // Pinned custom endpoint.
+        if matches("custom") || matches("endpoint") || q.is_empty() {
+            out.push(Row::item(
+                "Custom endpoint",
+                "OpenAI-compatible",
+                ("__custom__".into(), String::new()),
+                false,
+            ));
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let popular = [
+            "openai",
+            "anthropic",
+            "google",
+            "openrouter",
+            "deepseek",
+            "groq",
+            "xai",
+            "mistral",
+        ];
+        let mut popular_rows = Vec::new();
+        for id in popular {
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let Some(entry) = hadal_core::provider::catalog::catalog_provider_config_for(id) else {
+                continue;
+            };
+            if !matches(id) {
+                continue;
+            }
+            let (detail, cur) = self.provider_state(id, &ready, &entry);
+            popular_rows.push(Row::item(id, detail, (id.to_string(), String::new()), cur));
+        }
+        let mut service_rows = Vec::new();
+        // Config-managed and custom endpoints first, merged by ID with the
+        // catalog below. A connected custom endpoint must never vanish.
+        let mut configured: Vec<String> = self.config.providers.keys().cloned().collect();
+        configured.sort();
+        for id in configured {
+            if !seen.insert(id.clone()) || !matches(&id) {
+                continue;
+            }
+            let pc = self.config.providers.get(&id).cloned().unwrap_or_default();
+            let (detail, cur) = self.provider_state(&id, &ready, &pc);
+            service_rows.push(Row::item(
+                display_provider(&self.config, &id),
+                detail,
+                (id.clone(), String::new()),
+                cur,
+            ));
+        }
+        let mut ids: Vec<String> = hadal_core::provider::catalog_data::CATALOG
+            .iter()
+            .map(|e| e.id.to_string())
+            .collect();
+        ids.sort();
+        for id in ids {
+            if !seen.insert(id.clone()) || !matches(&id) {
+                continue;
+            }
+            let entry = hadal_core::provider::catalog::catalog_provider_config_for(&id);
+            let Some(entry) = entry else { continue };
+            let (detail, cur) = self.provider_state(&id, &ready, &entry);
+            service_rows.push(Row::item(
+                id.clone(),
+                detail,
+                (id.clone(), String::new()),
+                cur,
+            ));
+        }
+        if !popular_rows.is_empty() {
+            out.push(Row::heading("Popular"));
+            out.extend(popular_rows);
+        }
+        if !service_rows.is_empty() {
+            out.push(Row::heading("Services"));
+            out.extend(service_rows);
+        }
+        if out.is_empty() {
+            out.push(Row::note("No integrations found"));
+        }
+        out
+    }
+
+    fn account_rows(&self) -> Vec<crate::picker::Row> {
+        use crate::picker::Row;
+        let provider = self.account_target.clone().unwrap_or_default();
+        let mut out = Vec::new();
+        out.push(Row::heading(display_provider(&self.config, &provider)));
+        if let Some(pc) = self.config.providers.get(&provider) {
+            if !pc.api_key_env.is_empty() {
+                let present = std::env::var(&pc.api_key_env)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                if present {
+                    out.push(Row::note(format!(
+                        "Using environment {} · saved accounts inactive",
+                        pc.api_key_env
+                    )));
+                }
+            }
+        }
+        out.push(Row::item(
+            "Add account",
+            "paste a key",
+            ("__add__".into(), String::new()),
+            false,
+        ));
+        let accounts = crate::creds::accounts(&provider);
+        if accounts.is_empty() {
+            out.push(Row::note("No saved accounts"));
+        } else {
+            out.push(Row::heading("Connected accounts"));
+            let active = crate::creds::active_account(&provider).map(|a| a.id);
+            for (i, a) in accounts.iter().enumerate() {
+                let label = if a.label.trim().is_empty() {
+                    format!("Account {}", i + 1)
+                } else {
+                    a.label.clone()
+                };
+                let is_active = active.as_deref() == Some(a.id.as_str());
+                let mut row = Row::item(
+                    label,
+                    if is_active { "✓ active" } else { "" },
+                    (a.id.clone(), String::new()),
+                    is_active,
+                );
+                if self.pending_delete.as_deref() == Some(a.id.as_str()) {
+                    row.detail = "Press Ctrl+D again to remove".into();
+                }
+                out.push(row);
+            }
+        }
+        out.push(Row::item(
+            "Browse models",
+            "for this provider",
+            ("__models__".into(), String::new()),
+            false,
+        ));
+        out
+    }
+
+    fn provider_state(
+        &self,
+        id: &str,
+        ready: &std::collections::BTreeSet<String>,
+        entry: &hadal_core::config::ProviderConfig,
+    ) -> (String, bool) {
+        if ready.contains(id) {
+            let accounts = crate::creds::account_count(id);
+            if accounts > 1 {
+                return (
+                    format!("✓ {} accounts", accounts),
+                    id == self.session.provider,
+                );
+            }
+            return ("✓ connected".into(), id == self.session.provider);
+        }
+        if entry.auth_mode == hadal_core::config::AuthMode::None {
+            return ("no key needed".into(), false);
+        }
+        if !entry.api_key_env.is_empty() {
+            let present = std::env::var(&entry.api_key_env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            return (
+                if present {
+                    format!("{} set", entry.api_key_env)
+                } else {
+                    entry.api_key_env.clone()
+                },
+                false,
+            );
+        }
+        ("needs key".into(), false)
+    }
+
+    fn draw_settings(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let w = 88u16.min(area.width.saturating_sub(2)).max(20);
+        let h = (area.height / 2 + 3)
+            .min(area.height.saturating_sub(2))
+            .max(6);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let centred = area.y + area.height.saturating_sub(h) / 2;
+        let y = crate::picker::above_editor(area, centred, h);
+        let panel = Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        frame.render_widget(ClearWidget, panel);
+        let buf = frame.buffer_mut();
+        for yy in panel.y..panel.y + panel.height {
+            for xx in panel.x..panel.x + panel.width {
+                let cell = &mut buf[(xx, yy)];
+                cell.set_symbol(" ");
+                cell.set_style(Style::default());
+            }
+        }
+        let sections = self.settings_sections();
+        let rail = if w >= 88 { 24u16 } else { 0 };
+        if rail > 0 {
+            for (i, name) in sections.iter().enumerate() {
+                let selected = i == self.settings_section;
+                let style = if selected {
+                    crate::picker::accent()
+                } else {
+                    crate::picker::dim()
+                };
+                let label = if selected {
+                    format!("▸ {name}")
+                } else {
+                    format!("  {name}")
+                };
+                frame.buffer_mut().set_string(
+                    panel.x + 1,
+                    panel.y + 1 + i as u16,
+                    truncate(&label, (rail - 2) as usize).as_str(),
+                    style,
+                );
+            }
+        }
+        let list_x = panel.x + rail + if rail > 0 { 1 } else { 4 };
+        let list_w = panel
+            .width
+            .saturating_sub(rail + if rail > 0 { 5 } else { 8 });
+        let search_y = panel.y + 1;
+        let title = if rail > 0 {
+            "Settings"
+        } else {
+            sections[self.settings_section.min(sections.len() - 1)]
+        };
+        frame.buffer_mut().set_string(
+            panel.x + panel.width.saturating_sub(7),
+            search_y,
+            "[esc]",
+            crate::picker::dim(),
+        );
+        let search = if self.settings_query.is_empty() {
+            "› Search settings▌".to_string()
+        } else {
+            format!("› {}▌", self.settings_query)
+        };
+        frame.buffer_mut().set_string(
+            list_x,
+            panel.y + 2,
+            truncate(&search, list_w as usize).as_str(),
+            Style::default(),
+        );
+        let rows = self.settings_rows(self.settings_section);
+        if self.settings_row >= rows.len() {
+            self.settings_row = rows.len().saturating_sub(1);
+        }
+        let visible = (panel.height as usize).saturating_sub(6);
+        let start = self.settings_row.saturating_sub(visible.saturating_sub(1));
+        for (i, row) in rows.iter().enumerate().skip(start).take(visible) {
+            let yy = panel.y + 3 + (i - start) as u16;
+            let selected = i == self.settings_row;
+            let style = if selected {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let bar = if selected { "┃ " } else { "  " };
+            let detail = if row.detail.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", row.detail)
+            };
+            let line = format!("{bar}{}{}", row.label, detail);
+            frame.buffer_mut().set_string(
+                list_x,
+                yy,
+                truncate(&line, list_w as usize).as_str(),
+                style,
+            );
+        }
+        let footer = if let Some((key, text)) = &self.settings_edit {
+            format!(" {key}: {text}▌ · Enter save · Esc cancel ")
+        } else {
+            " Enter edit · Ctrl+R reset · Esc back · ←→ section ".to_string()
+        };
+        frame.buffer_mut().set_string(
+            panel.x + 2,
+            panel.y + panel.height - 2,
+            truncate(&footer, panel.width.saturating_sub(4) as usize).as_str(),
+            Style::default(),
+        );
+        crate::picker::frame_panel(frame, panel, title);
+    }
+
+    fn draw_wizard(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if let Some(err) = self.wizard.error.clone() {
+            self.wizard.error = Some(err);
+        }
+        if self.wizard.step <= 1 {
+            let w = 72u16.min(area.width.saturating_sub(2)).max(24);
+            let h = 16u16.min(area.height.saturating_sub(2)).max(8);
+            let x = area.x + area.width.saturating_sub(w) / 2;
+            let y = area.y + area.height.saturating_sub(h) / 2;
+            let panel = Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            };
+            frame.render_widget(ClearWidget, panel);
+            let buf = frame.buffer_mut();
+            for yy in panel.y..panel.y + panel.height {
+                for xx in panel.x..panel.x + panel.width {
+                    let cell = &mut buf[(xx, yy)];
+                    cell.set_symbol(" ");
+                    cell.set_style(Style::default());
+                }
+            }
+            frame.buffer_mut().set_string(
+                x + w.saturating_sub(7),
+                y + 1,
+                "[esc]",
+                crate::picker::dim(),
+            );
+            if self.wizard.step == 0 {
+                let fields = [
+                    ("Base URL", self.wizard.base_url.clone()),
+                    ("Display name (optional)", self.wizard.display_name.clone()),
+                    (
+                        "API key (optional)",
+                        if self.wizard.key.is_empty() {
+                            String::new()
+                        } else {
+                            "•".repeat(self.wizard.key.chars().count().min(40))
+                        },
+                    ),
+                    ("Compatibility", "OpenAI-compatible".to_string()),
+                    ("Provider ID", self.wizard.provider_id.clone()),
+                ];
+                for (i, (label, value)) in fields.iter().enumerate() {
+                    let yy = y + 3 + i as u16 * 2;
+                    let style = if i == self.wizard.focus && i != 3 {
+                        Style::default().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    let shown = if i == 3 {
+                        format!("{label}: {value}")
+                    } else {
+                        format!("{label}: {value}▌")
+                    };
+                    frame.buffer_mut().set_string(
+                        x + 4,
+                        yy,
+                        truncate(&shown, (w - 8) as usize).as_str(),
+                        style,
+                    );
+                }
+            } else {
+                let fetch = if self.wizard.fetching {
+                    "Fetching models…".to_string()
+                } else if self.wizard.fetch_error.is_some() {
+                    "Retry".to_string()
+                } else {
+                    "Fetch models".to_string()
+                };
+                let rows = [
+                    fetch,
+                    "Enter model ID".to_string(),
+                    "Edit endpoint".to_string(),
+                ];
+                for (i, label) in rows.iter().enumerate() {
+                    let yy = y + 4 + i as u16 * 2;
+                    let style = if i == self.wizard.focus {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    frame.buffer_mut().set_string(
+                        x + 4,
+                        yy,
+                        truncate(label, (w - 8) as usize).as_str(),
+                        style,
+                    );
+                }
+                let detail = self
+                    .wizard
+                    .fetch_error
+                    .clone()
+                    .unwrap_or_else(|| format!("Resolved URL: {}", self.wizard.base_url));
+                frame.buffer_mut().set_string(
+                    x + 4,
+                    y + h - 4,
+                    truncate(&detail, (w - 8) as usize).as_str(),
+                    crate::picker::dim(),
+                );
+            }
+            if let Some(err) = &self.wizard.error {
+                frame.buffer_mut().set_string(
+                    x + 4,
+                    y + h - 3,
+                    truncate(err, (w - 8) as usize).as_str(),
+                    Style::default()
+                        .fg(palette::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            let foot = if self.wizard.step == 0 {
+                "Tab next · Enter continue · Esc back"
+            } else {
+                "Enter choose · Esc back"
+            };
+            frame.buffer_mut().set_string(
+                x + 2,
+                y + h - 2,
+                truncate(foot, (w - 4) as usize).as_str(),
+                crate::picker::dim(),
+            );
+            crate::picker::frame_panel(frame, panel, self.wizard.step_title());
+            return;
+        }
+        // Steps 3 and 4 reuse the typed picker.
+        let rows = if self.wizard.step == 2 {
+            self.wizard_choose_rows()
+        } else {
+            self.wizard_review_rows()
+        };
+        if !rows
+            .get(self.wizard.row)
+            .map(|r| r.selectable())
+            .unwrap_or(false)
+        {
+            self.wizard.row = crate::picker::first_selectable(&rows);
+        }
+        let title = self.wizard.step_title();
+        let footer: &[&str] = if self.wizard.step == 2 {
+            &["space toggle", "enter choose", "esc back"]
+        } else {
+            &["enter default", "enter save", "esc back"]
+        };
+        let error = self.wizard.error.clone();
+        let detail = if self.wizard.step == 2 {
+            format!("{} selected", self.wizard.selected_count())
+        } else {
+            String::new()
+        };
+        let view = crate::picker::View {
+            title,
+            query: &self.wizard.filter,
+            placeholder: "Search models",
+            rows: &rows,
+            index: self.wizard.row,
+            scroll: 0,
+            detail: &detail,
+            footer,
+            error: error.as_deref(),
+        };
+        let hits = crate::picker::draw(frame, area, &view);
+        *self.picker_hits.borrow_mut() = hits;
+        if self.wizard.adding_manual {
+            frame.buffer_mut().set_string(
+                area.x + 4,
+                area.y + area.height.saturating_sub(2),
+                truncate(
+                    &format!("Model ID: {}▌", self.wizard.manual_input),
+                    area.width.saturating_sub(8) as usize,
+                )
+                .as_str(),
+                Style::default().add_modifier(Modifier::BOLD),
+            );
+        }
+    }
+
+    fn draw_dialog(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if self.dialog == Dialog::ModelEditor {
+            let rows = self.editor_rows();
+            if self.editor.row >= rows.len() {
+                self.editor.row = rows.len().saturating_sub(1);
+            }
+            let detail = if let Some((field, text)) = &self.editor.edit {
+                format!("{field}: {text}▌")
+            } else {
+                String::new()
+            };
+            let view = crate::picker::View {
+                title: "Model details",
+                query: "",
+                placeholder: "",
+                rows: &rows,
+                index: self.editor.row,
+                scroll: 0,
+                detail: &detail,
+                footer: &["enter edit", "ctrl+r reset", "esc back"],
+                error: self.editor.error.as_deref(),
+            };
+            let hits = crate::picker::draw(frame, area, &view);
+            *self.picker_hits.borrow_mut() = hits;
+            return;
+        }
+        if self.dialog == Dialog::Settings {
+            self.draw_settings(frame, area);
+            return;
+        }
+        if self.dialog == Dialog::Wizard {
+            self.draw_wizard(frame, area);
+            return;
+        }
+        // Typed pickers own their own geometry and hit map.
+        if matches!(
+            self.dialog,
+            Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+        ) {
+            let rows = match self.dialog {
+                Dialog::Models => self.model_rows(),
+                Dialog::ConnectProvider => self.connect_rows(),
+                _ => self.account_rows(),
+            };
+            if !rows
+                .get(self.dialog_index)
+                .map(|r| r.selectable())
+                .unwrap_or(false)
+            {
+                self.dialog_index = crate::picker::first_selectable(&rows);
+            }
+            if rows.get(self.dialog_index).map(|r| r.selectable()) != Some(true) {
+                self.dialog_index = crate::picker::first_selectable(&rows);
+            }
+            let position = {
+                let selectable: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| if r.selectable() { Some(i) } else { None })
+                    .collect();
+                let at = selectable
+                    .iter()
+                    .position(|i| *i == self.dialog_index)
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                format!("{at}/{}", selectable.len())
+            };
+            let detail = if self.dialog == Dialog::Models {
+                crate::picker::selected_route(&rows, self.dialog_index)
+                    .map(|(p, m)| format!("{p}/{m}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let detail = if detail.is_empty() {
+                position
+            } else {
+                format!("{detail}    {position}")
+            };
+            let footer: &[&str] = match self.dialog {
+                Dialog::Models => &["ctrl+a connect", "ctrl+f favorite", "enter select"],
+                Dialog::ConnectProvider => &["tab next", "enter choose", "esc back"],
+                _ => &["ctrl+r rename", "ctrl+d remove", "enter activate"],
+            };
+            let (title, placeholder) = match self.dialog {
+                Dialog::Models => ("Select model", "Search models"),
+                Dialog::ConnectProvider => ("Connect an integration", "Search providers"),
+                _ => ("Connected accounts", "Search accounts"),
+            };
+            let view = crate::picker::View {
+                title,
+                query: &self.dialog_query,
+                placeholder,
+                rows: &rows,
+                index: self.dialog_index,
+                scroll: self.dialog_scroll,
+                detail: &detail,
+                footer,
+                error: None,
+            };
+            let hits = crate::picker::draw(frame, area, &view);
+            *self.picker_hits.borrow_mut() = hits;
+            return;
+        }
+        let rect = self.dialog_rect(area);
         frame.render_widget(ClearWidget, rect);
-        frame.render_widget(panel, rect);
+        frame.render_widget(
+            Block::default().style(Style::default().fg(palette::MUTED)),
+            rect,
+        );
+        let title = match self.dialog {
+            Dialog::Palette => "Commands",
+            Dialog::AccountLabel => "Account label",
+            Dialog::ConnectKey => "API key",
+            Dialog::Goal => "Session goal",
+            _ => "",
+        };
+        crate::picker::frame_panel(frame, rect, title);
         let inner = Rect {
             x: rect.x + 3,
             y: rect.y + 1,
@@ -1331,6 +4717,22 @@ impl App {
             return;
         }
         match self.dialog {
+            Dialog::AccountLabel => {
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw("label for account · "),
+                        Span::styled(self.dialog_query.clone(), Style::default()),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter save · Esc cancel",
+                        Style::default().fg(palette::MUTED),
+                    )),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
             Dialog::ConnectKey => {
                 let target = self.connect_target.clone().unwrap_or_default();
                 let masked = "•".repeat(self.dialog_query.chars().count().min(48));
@@ -1339,7 +4741,7 @@ impl App {
                         Span::styled(
                             format!("{target}  "),
                             Style::default()
-                                .fg(Color::White)
+                                .fg(palette::TEXT)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(masked),
@@ -1347,7 +4749,7 @@ impl App {
                     Line::from(""),
                     Line::from(Span::styled(
                         "paste key · Enter save · Esc cancel",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(palette::MUTED),
                     )),
                 ];
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1357,12 +4759,12 @@ impl App {
                 let lines = vec![
                     Line::from(vec![
                         Span::raw(self.dialog_query.clone()),
-                        Span::styled("▌", Style::default().fg(Color::White)),
+                        Span::styled("▌", Style::default().fg(palette::TEXT)),
                     ]),
                     Line::from(""),
                     Line::from(Span::styled(
                         "session goal (system prompt) · Enter save · Esc cancel · empty clears",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(palette::MUTED),
                     )),
                 ];
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1372,13 +4774,6 @@ impl App {
         }
         // Header: search input replaces title (new-designs), esc at right.
         let items = self.dialog_items();
-        let title = match self.dialog {
-            Dialog::Models => "Select model",
-            Dialog::ConnectProvider => "Connect a provider",
-            Dialog::Palette => "Commands",
-            _ => "",
-        };
-        let _ = title;
         let limit = (area.height / 2).saturating_sub(6).max(1) as usize;
         let list_h = limit.min(inner.height.saturating_sub(4) as usize).max(1);
         if self.dialog_index >= items.len() && !items.is_empty() {
@@ -1400,13 +4795,13 @@ impl App {
                 _ => "Search",
             };
             text.lines.push(Line::from(vec![
-                Span::styled(ph.to_string(), Style::default().fg(Color::DarkGray)),
-                Span::styled("▌", Style::default().fg(Color::White)),
+                Span::styled(ph.to_string(), Style::default().fg(palette::MUTED)),
+                Span::styled("▌", Style::default().fg(palette::TEXT)),
             ]));
         } else {
             text.lines.push(Line::from(vec![
                 Span::raw(self.dialog_query.clone()),
-                Span::styled("▌", Style::default().fg(Color::White)),
+                Span::styled("▌", Style::default().fg(palette::TEXT)),
             ]));
         }
         text.lines.push(Line::from(""));
@@ -1416,7 +4811,7 @@ impl App {
                 text.lines.push(Line::from(Span::styled(
                     label[2..].trim_start().to_string(),
                     Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(palette::MUTED)
                         .add_modifier(Modifier::BOLD),
                 )));
                 continue;
@@ -1429,19 +4824,19 @@ impl App {
                 (
                     Style::default()
                         .fg(Color::Black)
-                        .bg(Color::White)
+                        .bg(palette::TEXT)
                         .add_modifier(Modifier::BOLD),
                     "┃",
                 )
             } else if cur {
                 (
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette::ACCENT)
                         .add_modifier(Modifier::BOLD),
                     "●",
                 )
             } else {
-                (Style::default().fg(Color::Gray), " ")
+                (Style::default().fg(palette::MUTED), " ")
             };
             let mut spans = vec![
                 Span::styled(format!("{marker} "), row_style),
@@ -1451,8 +4846,11 @@ impl App {
                 let hs = if sel {
                     row_style
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(palette::MUTED)
                 };
+                // One row per entry: cut the description to what is left.
+                let room = (inner.width as usize).saturating_sub(label.chars().count() + 4);
+                let hint = crate::picker::truncate(hint, room);
                 spans.push(Span::styled(format!("  {hint}"), hs));
             }
             text.lines.push(Line::from(spans));
@@ -1461,7 +4859,7 @@ impl App {
         if items.is_empty() {
             text.lines.push(Line::from(Span::styled(
                 "No results found",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(palette::MUTED),
             )));
         }
         // Raised footer band (new-designs): secondary left, primary right.
@@ -1478,7 +4876,7 @@ impl App {
         if !left_hint.is_empty() {
             foot_spans.push(Span::styled(
                 format!(" {left_hint} "),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(palette::MUTED),
             ));
         }
         let foot_right = format!(" {right_hint} ");
@@ -1489,7 +4887,7 @@ impl App {
             .sum::<usize>();
         let pad = inner_w.saturating_sub(used + foot_right.chars().count());
         foot_spans.push(Span::raw(" ".repeat(pad)));
-        foot_spans.push(Span::styled(foot_right, Style::default().fg(Color::White)));
+        foot_spans.push(Span::styled(foot_right, Style::default().fg(palette::TEXT)));
         text.lines.push(Line::from(""));
         text.lines.push(Line::from(foot_spans));
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
@@ -1497,9 +4895,9 @@ impl App {
 
     fn draw_editor(&self, frame: &mut Frame<'_>, area: Rect) {
         let border = if self.pending_approval.is_some() || self.busy {
-            Color::Yellow
+            palette::ACCENT
         } else {
-            Color::Cyan
+            palette::ACCENT
         };
         let prompt = "› ";
         let mut spans: Vec<Span> = Vec::new();
@@ -1513,13 +4911,13 @@ impl App {
                 spans.push(Span::styled(
                     prompt.to_string(),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ));
             } else {
                 spans.push(Span::styled(
                     "  ".to_string(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(palette::MUTED),
                 ));
             }
             spans.push(Span::raw(part.to_string()));
@@ -1529,12 +4927,12 @@ impl App {
                 Span::styled(
                     prompt.to_string(),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     " Message Hadal…  (/help for commands)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(palette::MUTED),
                 ),
             ];
         }
@@ -1569,127 +4967,6 @@ impl App {
         }
     }
 
-    fn draw_status(&self, frame: &mut Frame<'_>, row1: Rect, row2: Rect) {
-        let cwd = display_path(&self.agent.ctx.workspace);
-        let mut left_spans: Vec<Span> =
-            vec![Span::styled(cwd, Style::default().fg(Color::DarkGray))];
-        if let Some(b) = &self.git_branch {
-            left_spans.push(Span::styled(
-                format!("  ⎇ {b}"),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-        if !self.session.system_extra.trim().is_empty() {
-            left_spans.push(Span::styled(
-                format!("  goal: {}", truncate(self.session.system_extra.trim(), 40)),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        if let Some(version) = &self.update_available {
-            left_spans.push(Span::styled(
-                format!("  ↑ {version} · /update"),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(24), Constraint::Length(64)])
-            .split(row1);
-        frame.render_widget(Paragraph::new(Line::from(left_spans)), chunks[0]);
-        let (glyph, gstyle) = self.ring_glyph();
-        let ring_pct = self.ctx_pct();
-        let ring_style = if self.hover_ring {
-            gstyle.add_modifier(Modifier::BOLD)
-        } else {
-            gstyle
-        };
-        let stats = self.stats_line();
-        let ring_text = format!(" {ring_pct:.0}% ");
-        let ring_w = (glyph.chars().count() + ring_text.chars().count()) as u16;
-        let rc = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(ring_w)])
-            .split(chunks[1]);
-        let stats_w = rc[0].width as usize;
-        let stats_fit = if stats.chars().count() > stats_w {
-            truncate(&stats, stats_w.saturating_sub(1))
-        } else {
-            stats.clone()
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                stats_fit,
-                Style::default().fg(Color::DarkGray),
-            ))
-            .alignment(Alignment::Right),
-            rc[0],
-        );
-        *self.ring_rect.borrow_mut() = Some(Rect {
-            x: rc[1].x,
-            y: rc[1].y,
-            width: ring_w,
-            height: 1,
-        });
-        let ring_line = Line::from(vec![
-            Span::styled(glyph, ring_style),
-            Span::styled(
-                ring_text,
-                if self.hover_ring {
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                },
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(ring_line), rc[1]);
-        let cur = self.mode();
-        let btn = format!(" {} ▾ ", cur.label());
-        let btn_w = btn.chars().count() as u16;
-        let chunks2 = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(20), Constraint::Length(btn_w + 2)])
-            .split(row2);
-        let model_line = Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::raw(format!(
-                "{} · {}",
-                self.session.provider, self.session.model
-            )),
-            Span::styled(
-                format!(
-                    "   {} · {}",
-                    display_path(&hadal_core::config::hadal_home()),
-                    short_id(&self.session.id)
-                ),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(model_line), chunks2[0]);
-        *self.approval_rect.borrow_mut() = Some(Rect {
-            x: chunks2[1].x + 1,
-            y: chunks2[1].y,
-            width: btn_w,
-            height: 1,
-        });
-        let btn_style = if self.approval_open {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        };
-        // Draw on row2's own baseline (never a separate dropped row).
-        frame
-            .buffer_mut()
-            .set_string(chunks2[1].x + 1, chunks2[1].y, btn.as_str(), btn_style);
-    }
-
     fn draw_ctx_tooltip(&self, frame: &mut Frame<'_>, area: Rect) {
         let ring = *self.ring_rect.borrow();
         let Some(ring) = ring else { return };
@@ -1712,14 +4989,115 @@ impl App {
         };
         frame.render_widget(ClearWidget, rect);
         frame.render_widget(
-            Paragraph::new(Span::styled(txt, Style::default().fg(Color::White)))
+            Paragraph::new(Span::styled(txt, Style::default().fg(palette::TEXT)))
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
+                        .border_style(Style::default().fg(palette::ACCENT)),
                 )
                 .wrap(Wrap { trim: false })
                 .alignment(Alignment::Center),
+            rect,
+        );
+    }
+
+    fn effort_levels(&self) -> Vec<Effort> {
+        if self.model_meta().supports_effort == Some(true) {
+            vec![
+                Effort::Auto,
+                Effort::Off,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Max,
+            ]
+        } else {
+            vec![Effort::Auto]
+        }
+    }
+
+    fn set_effort(&mut self, effort: Effort) {
+        if effort != Effort::Auto && self.model_meta().supports_effort != Some(true) {
+            self.push(
+                "error",
+                "this model does not declare a reasoning-effort field",
+            );
+            return;
+        }
+        self.session.effort = effort;
+        let sid = self.session.id;
+        let store = self.agent.store.clone();
+        tokio::spawn(async move {
+            let _ = store.set_session_effort(sid, effort).await;
+        });
+        self.config.ui.overrides.effort = Some(effort.key().to_string());
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push("error", format!("could not save default effort: {e}"));
+        }
+        self.push("cmd", format!("effort → {}", effort.label()));
+    }
+
+    fn effort_menu_rect(&self, area: Rect) -> Option<Rect> {
+        let chip = (*self.effort_rect.borrow())?;
+        let levels = self.effort_levels();
+        let rows = levels.len() + if levels.len() == 1 { 1 } else { 0 };
+        let w = 28u16.min(area.width.saturating_sub(4));
+        let h = (rows as u16 + 2).max(3);
+        if area.height < h + 2 {
+            return None;
+        }
+        let mut x = chip.x;
+        if x + w > area.x + area.width {
+            x = (area.x + area.width).saturating_sub(w + 1);
+        }
+        let y = area.y + area.height.saturating_sub(2 + h);
+        Some(Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        })
+    }
+
+    fn draw_effort_menu(&self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(rect) = self.effort_menu_rect(area) else {
+            return;
+        };
+        let levels = self.effort_levels();
+        let mut text = Text::default();
+        for (i, e) in levels.iter().enumerate() {
+            let selected = i == self.effort_highlight;
+            let current = *e == self.session.effort;
+            let mark = if selected { "▸" } else { " " };
+            let check = if current { "✓" } else { " " };
+            let style = if selected {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else if current {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            text.lines.push(Line::from(Span::styled(
+                format!("{mark} {check} {:<7}", e.label()),
+                style,
+            )));
+        }
+        if levels.len() == 1 {
+            text.lines.push(Line::from(Span::styled(
+                "not supported by this model",
+                Style::default().add_modifier(Modifier::DIM),
+            )));
+        }
+        frame.render_widget(ClearWidget, rect);
+        frame.render_widget(
+            Paragraph::new(text)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" effort ")
+                        .border_style(Style::default()),
+                )
+                .wrap(Wrap { trim: false }),
             rect,
         );
     }
@@ -1772,14 +5150,14 @@ impl App {
             let style = if selected {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .bg(palette::ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else if is_cur {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(palette::ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(palette::MUTED)
             };
             text.lines.push(Line::from(Span::styled(
                 format!("{mark} {check} {} ", m.label()),
@@ -1789,7 +5167,7 @@ impl App {
         let _ = cur;
         text.lines.push(Line::from(Span::styled(
             " ↑↓ Enter · click · Esc ",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(palette::MUTED),
         )));
         frame.render_widget(ClearWidget, rect);
         frame.render_widget(
@@ -1798,7 +5176,7 @@ impl App {
                     Block::default()
                         .borders(Borders::ALL)
                         .title(" approval ")
-                        .border_style(Style::default().fg(Color::Cyan)),
+                        .border_style(Style::default().fg(palette::ACCENT)),
                 )
                 .wrap(Wrap { trim: false }),
             rect,
@@ -1806,70 +5184,128 @@ impl App {
     }
 
     fn draw_approval(&self, frame: &mut Frame<'_>, area: Rect, item: &ApprovalItem) {
-        let w = (area.width.saturating_sub(8)).min(92);
-        let h = 9u16;
-        let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height.saturating_sub(h) / 2;
+        let width = area.width.saturating_sub(4).min(92);
+        let inner = width.saturating_sub(4).max(1);
+        let high = hadal_core::agent::smart_is_high_risk(&item.req.name, &item.req.arguments);
+        let muted = Style::default().fg(palette::MUTED);
+        let accent = Style::default()
+            .fg(palette::ACCENT)
+            .add_modifier(Modifier::BOLD);
+        let rows = |line: &Line<'static>| {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner)
+        };
+
+        let head = [
+            Line::from(vec![
+                Span::styled(format!("Allow {}?", item.req.name), accent),
+                Span::styled(if high { "  high risk" } else { "" }, muted),
+            ]),
+            Line::from(""),
+        ];
+        let foot = [
+            Line::from(""),
+            Line::from(Span::styled(item.req.reason.clone(), muted)),
+            Line::from(vec![
+                Span::styled("[y] Allow", accent),
+                Span::raw("   "),
+                Span::styled("[n] Deny", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled("   Enter allows · Esc denies", muted),
+            ]),
+        ];
+        // Everything the call will do, as much of it as the screen can hold.
+        // The keys always stay visible.
+        let fixed: usize = head.iter().chain(&foot).map(&rows).sum();
+        let room = (area.height as usize).saturating_sub(fixed + 2).max(1);
+        let details = call_details(&item.req.arguments);
+        let total: usize = details.iter().map(|l| rows(l)).sum();
+        let mut body = Vec::new();
+        let mut used = 0;
+        for line in details {
+            let n = rows(&line);
+            if used + n > room.saturating_sub(usize::from(total > room)) {
+                break;
+            }
+            used += n;
+            body.push(line);
+        }
+        if total > used {
+            body.push(Line::from(Span::styled(
+                format!("… {} more rows not shown", total - used),
+                accent,
+            )));
+            used += 1;
+        }
+
+        let height = ((fixed + used + 2) as u16).min(area.height);
         let rect = Rect {
-            x,
-            y,
-            width: w,
-            height: h,
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
         };
         frame.render_widget(ClearWidget, rect);
-        let risk = if hadal_core::agent::smart_is_high_risk(&item.req.name, &item.req.arguments) {
-            "high risk"
-        } else {
-            "tool call"
-        };
-        let mut text = Text::default();
-        text.lines.push(Line::from(vec![
-            Span::styled(
-                "Approve? ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(risk.to_string(), Style::default().fg(Color::DarkGray)),
-        ]));
-        text.lines.push(Line::from(""));
-        text.lines.push(Line::from(format!(
-            "{} {}",
-            item.req.name,
-            truncate(&item.req.arguments.to_string(), 220)
-        )));
-        text.lines.push(Line::from(Span::styled(
-            item.req.reason.clone(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        text.lines.push(Line::from(""));
-        text.lines.push(Line::from(vec![
-            Span::styled(
-                "[y] Allow",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("    "),
-            Span::styled(
-                "[n] Deny",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "    · Enter allow · Esc deny",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
+        let text: Vec<Line> = head.into_iter().chain(body).chain(foot).collect();
         frame.render_widget(
             Paragraph::new(text)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow)),
+                        .padding(ratatui::widgets::Padding::horizontal(1))
+                        .border_style(Style::default().fg(palette::ACCENT)),
                 )
                 .wrap(Wrap { trim: false }),
             rect,
         );
+    }
+
+    fn attach_image(&mut self, arg: &str) {
+        use hadal_core::attachment::{self, MAX_IMAGES_PER_MESSAGE};
+        if arg.trim().is_empty() {
+            self.push(
+                "error",
+                "usage: /image <path> · png, jpg, jpeg, webp or gif · 5 MB max",
+            );
+            return;
+        }
+        if self.queued_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            self.push(
+                "error",
+                format!(
+                    "{} images per message max · send this turn first",
+                    MAX_IMAGES_PER_MESSAGE
+                ),
+            );
+            return;
+        }
+        match attachment::ingest(&self.paths.home, &self.cwd, arg) {
+            Ok(a) => {
+                let label = attachment::placeholder(&a);
+                self.queued_images.push(a);
+                self.push(
+                    "cmd",
+                    format!(
+                        "attached {label} · {} of {} queued",
+                        self.queued_images.len(),
+                        MAX_IMAGES_PER_MESSAGE
+                    ),
+                );
+            }
+            Err(e) => self.push("error", format!("image refused: {e}")),
+        }
+    }
+
+    /// The one vision check, shared by the send path and its tests.
+    fn image_support_error(&self) -> Option<String> {
+        if self.model_meta().supports_vision == Some(true) {
+            None
+        } else {
+            Some(format!(
+                "model {}/{} cannot receive images · set Vision to Yes in /models → Model editor, or switch models",
+                self.session.provider, self.session.model
+            ))
+        }
     }
 
     async fn handle_command(&mut self, text: &str) {
@@ -1880,8 +5316,11 @@ impl App {
             "/quit" | "/exit" => self.run_action("/quit").await,
             "/clear" => self.run_action("/clear").await,
             "/status" => self.run_action("/status").await,
+            "/backup" => self.run_action("/backup").await,
+            "/doctor" => self.run_action("/doctor").await,
             "/new" => self.run_action("/new").await,
             "/sessions" => self.run_action("/sessions").await,
+            "/image" | "/attach" => self.attach_image(arg),
             "/thinking" => self.run_action("/thinking").await,
             "/compact" => self.run_action("/compact").await,
             "/connect" => self.run_action("/connect").await,
@@ -1933,6 +5372,23 @@ impl App {
                     self.run_action("/models").await;
                 } else {
                     self.switch_model_arg(arg).await;
+                }
+            }
+            "/effort" => {
+                if arg.is_empty() {
+                    self.run_action("/effort").await;
+                } else if let Some(e) = Effort::parse(arg) {
+                    self.set_effort(e);
+                } else {
+                    self.push("error", "effort expects auto, low, medium, high or max");
+                }
+            }
+            "/settings" => self.start_settings(),
+            "/dir" | "/cd" | "/directory" => {
+                if arg.is_empty() {
+                    self.start_dir();
+                } else {
+                    self.change_dir(arg).await;
                 }
             }
             "/providers" | "/provider" => {
@@ -2005,21 +5461,9 @@ impl App {
     }
 }
 
-#[allow(dead_code)]
-pub async fn run_tui(
-    agent: std::sync::Arc<Agent>,
-    bus: broadcast::Sender<AgentEvent>,
-    session_id: Option<Uuid>,
-    yes: bool,
-) -> Result<()> {
-    let _ = yes;
-    let (approval_tx, approval_rx) = mpsc::channel::<ApprovalItem>(16);
-    let (_approver, mode_handle) = approver_with_mode(approval_tx);
-    run_tui_with_rx(agent, bus, session_id, approval_rx, mode_handle).await
-}
-
 pub async fn run_tui_with_rx(
     agent: std::sync::Arc<Agent>,
+    paths: Paths,
     bus: broadcast::Sender<AgentEvent>,
     session_id: Option<Uuid>,
     approval_rx: mpsc::Receiver<ApprovalItem>,
@@ -2036,13 +5480,14 @@ pub async fn run_tui_with_rx(
     let sessions = agent.store.list_sessions(50).await.unwrap_or_default();
     let mut app = App::new(
         agent.clone(),
+        paths,
         bus.clone(),
         session,
         sessions,
         approval_rx,
         mode_handle,
     );
-    app.refresh_git();
+    app.refresh_context_window();
     app.load_transcript(&app.session.clone()).await?;
 
     if update_checks_enabled() {
@@ -2074,44 +5519,145 @@ pub async fn run_tui_with_rx(
     result
 }
 
+fn update_checks_enabled() -> bool {
+    !matches!(
+        std::env::var("HADAL_NO_UPDATE_CHECK").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     agent: std::sync::Arc<Agent>,
 ) -> Result<()> {
-    let mut turn_handle: Option<tokio::task::JoinHandle<hadal_core::Result<Uuid>>> = None;
+    let mut turn_handles: std::collections::HashMap<
+        Uuid,
+        tokio::task::JoinHandle<hadal_core::Result<Uuid>>,
+    > = std::collections::HashMap::new();
     let mut event_rx = app.bus.subscribe();
+    let mut lagged = false;
+    // The branch is a subprocess (~50 ms). Resolve it off the draw path and
+    // refresh it every five seconds instead of after every turn.
+    let (git_tx, mut git_rx) = mpsc::channel::<Option<String>>(4);
+    let git_ws = app.agent.ctx.workspace.clone();
+    tokio::spawn(async move {
+        loop {
+            let ws = git_ws.clone();
+            let branch = tokio::task::spawn_blocking(move || git_branch_of(&ws))
+                .await
+                .ok()
+                .flatten();
+            if git_tx.send(branch).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let mut needs_draw = true;
+    let mut last_tick = Instant::now();
+    // While a reply streams, redraw at most ~30 times a second; keys and mouse
+    // still redraw at once.
+    let mut last_draw = Instant::now();
+    let mut typed = false;
     loop {
         if app.quit {
             break;
         }
+        // Only an active turn needs the once-a-second duration tick. Idle
+        // screens stay byte-identical: events alone invalidate them.
+        let ticking = app.needs_tick();
+        if ticking && last_tick.elapsed() >= Duration::from_secs(1) {
+            needs_draw = true;
+            last_tick = Instant::now();
+        }
+        while let Ok(branch) = git_rx.try_recv() {
+            if app.git_branch != branch {
+                app.git_branch = branch;
+                needs_draw = true;
+            }
+        }
         while let Ok(ev) = app.update_rx.try_recv() {
             app.handle_update_event(ev);
+            needs_draw = true;
         }
         if app.pending_reload {
             app.pending_reload = false;
             let sess = app.session.clone();
             app.load_transcript(&sess).await.ok();
+            needs_draw = true;
         }
-        if app.pending_approval.is_none()
-            && let Some(action) = app.pending_action.take()
-        {
-            if let Some(rest) = action.strip_prefix("__switch:") {
-                if let Some((provider, model)) = rest.split_once('/') {
-                    app.switch_route(provider, model).await;
+        if app.dialog == Dialog::Wizard && app.wizard_poll() {
+            needs_draw = true;
+        }
+        if app.pending_approval.is_none() {
+            if let Some(action) = app.pending_action.take() {
+                if let Some(rest) = action.strip_prefix("__switch:") {
+                    if let Some((provider, model)) = rest.split_once('/') {
+                        app.switch_route(provider, model).await;
+                    }
+                } else {
+                    app.run_action(&action).await;
                 }
-            } else {
-                app.run_action(&action).await;
-            }
-        }
-        while let Ok(item) = app.approval_rx.try_recv() {
-            if app.pending_approval.is_none() {
-                app.pending_approval = Some(item);
+                needs_draw = true;
             }
         }
         loop {
-            match event_rx.try_recv() {
-                Ok(AgentEvent::Delta { text, .. }) => {
+            match app.approval_rx.try_recv() {
+                Ok(item) => {
+                    let sid = item.req.session_id;
+                    if sid == app.session.id {
+                        if app.pending_approval.is_none() {
+                            app.pending_approval = Some(item);
+                        }
+                    } else if let Some(session) = app.tabs.iter().find(|s| s.id == sid).cloned() {
+                        let tab = app
+                            .hidden
+                            .entry(sid)
+                            .or_insert_with(|| TabUi::blank(session));
+                        if tab.pending_approval.is_none() {
+                            tab.pending_approval = Some(item);
+                        }
+                        tab.unread = true;
+                    }
+                    needs_draw = true;
+                }
+                Err(_) => break,
+            }
+        }
+        // Taken before the events are drained: a turn that has ended by now
+        // has sent all of them.
+        let finished: Vec<Uuid> = turn_handles
+            .iter()
+            .filter(|(_, h)| h.is_finished())
+            .map(|(sid, _)| *sid)
+            .collect();
+        loop {
+            let ev = match event_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    lagged = true;
+                    continue;
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            };
+            if let AgentEvent::TurnStarted {
+                turn_id,
+                session_id,
+            } = &ev
+            {
+                app.turn_sessions.insert(*turn_id, *session_id);
+                if let Some(t) = app.tabs.iter_mut().find(|s| s.id == *session_id) {
+                    let _ = t;
+                }
+            }
+            if let Some(sid) = app.event_session(&ev) {
+                app.enter_hidden_tab(sid);
+            }
+            match ev {
+                AgentEvent::Delta { text, .. } => {
+                    needs_draw = true;
                     if !app.thinking_buf.trim().is_empty() {
                         if !matches!(app.lines.back().map(|l| l.kind), Some("thinking")) {
                             app.push("thinking", app.thinking_buf.clone());
@@ -2124,17 +5670,16 @@ async fn run_loop(
                     app.busy = true;
                     app.status = "streaming".into();
                     app.stream_chars += text.len() as u64;
-                    app.stream_buf.push_str(&text);
-                    let buf = app.stream_buf.clone();
                     if matches!(app.lines.back().map(|l| l.kind), Some("assistant-stream")) {
                         if let Some(last) = app.lines.back_mut() {
-                            last.text = buf;
+                            last.text.push_str(&text);
                         }
                     } else {
-                        app.push("assistant-stream", buf);
+                        app.push("assistant-stream", text.clone());
                     }
                 }
-                Ok(AgentEvent::Reasoning { text, .. }) => {
+                AgentEvent::Reasoning { text, .. } => {
+                    needs_draw = true;
                     if app.turn_started.is_none() {
                         app.turn_started = Some(Instant::now());
                     }
@@ -2142,48 +5687,48 @@ async fn run_loop(
                     app.status = "thinking".into();
                     app.stream_chars += text.len() as u64;
                     app.thinking_buf.push_str(&text);
-                    let buf = app.thinking_buf.clone();
                     if matches!(app.lines.back().map(|l| l.kind), Some("thinking")) {
                         if let Some(last) = app.lines.back_mut() {
-                            last.text = buf;
+                            last.text.push_str(&text);
                             last.expanded = app.show_thinking;
                         }
                     } else if app.show_thinking {
-                        let mut tl = TurnLine::new("thinking", buf);
+                        let mut tl = TurnLine::new("thinking", text.clone());
                         tl.expanded = true;
                         app.lines.push_back(tl);
                     } else {
-                        app.push("thinking", buf);
+                        app.push("thinking", text.clone());
                     }
                 }
-                Ok(AgentEvent::ToolCall {
+                AgentEvent::ToolCall {
                     name, arguments, ..
-                }) => {
+                } => {
+                    needs_draw = true;
                     if !app.thinking_buf.trim().is_empty()
                         && !matches!(app.lines.back().map(|l| l.kind), Some("thinking"))
                     {
                         app.push("thinking", app.thinking_buf.clone());
                     }
                     app.thinking_buf.clear();
-                    app.push(
-                        "tool",
-                        format!("{} {}", name, truncate(&arguments.to_string(), 360)),
-                    );
+                    app.push("tool", tool_line(&name, &arguments));
                     app.status = "tool".into();
                 }
-                Ok(AgentEvent::ToolResult {
-                    name,
-                    output,
-                    is_error,
-                    duration_ms,
-                    ..
-                }) => {
+                AgentEvent::ToolResult {
+                    output, is_error, ..
+                } => {
+                    needs_draw = true;
+                    let output = app.short_paths(&truncate(output.trim(), 2000));
                     app.push(
-                        if is_error { "error" } else { "tool-result" },
-                        format!("{name} ({duration_ms}ms): {}", truncate(output.trim(), 600)),
+                        if is_error {
+                            "tool-error"
+                        } else {
+                            "tool-result"
+                        },
+                        output,
                     );
                 }
-                Ok(AgentEvent::Usage { usage, .. }) => {
+                AgentEvent::Usage { usage, .. } => {
+                    needs_draw = true;
                     app.total_in += usage.input_tokens;
                     app.total_out += usage.output_tokens;
                     app.total_cached += usage.cached_tokens;
@@ -2192,72 +5737,89 @@ async fn run_loop(
                             Some(usage.cached_tokens as f64 / usage.input_tokens as f64 * 100.0);
                     }
                 }
-                Ok(AgentEvent::TurnFinished {
+                AgentEvent::TurnFinished {
                     duration_ms,
                     steps,
                     usage,
                     ..
-                }) => {
+                } => {
+                    needs_draw = true;
                     if !app.thinking_buf.trim().is_empty()
                         && !matches!(app.lines.back().map(|l| l.kind), Some("thinking"))
                     {
                         app.push("thinking", app.thinking_buf.clone());
                     }
                     app.thinking_buf.clear();
-                    if !app.stream_buf.trim().is_empty() {
-                        if matches!(app.lines.back().map(|l| l.kind), Some("assistant-stream")) {
-                            if let Some(last) = app.lines.back_mut() {
-                                last.kind = "assistant";
-                            }
-                        } else {
-                            app.push("assistant", app.stream_buf.clone());
-                        }
-                    } else {
-                        let sess = app.session.clone();
-                        if let Ok(msgs) = agent.store.list_messages(sess.id).await {
-                            for m in msgs.iter().rev().take(4) {
-                                if m.role == Role::Assistant && !m.content.trim().is_empty() {
-                                    app.push("assistant", m.content.clone());
-                                    break;
-                                }
-                            }
+                    if let Some(last) = app.lines.back_mut() {
+                        if last.kind == "assistant-stream" {
+                            last.kind = "assistant";
                         }
                     }
-                    app.stream_buf.clear();
                     app.busy = false;
                     app.status = "ready".into();
                     if duration_ms > 0 {
                         app.last_tps = usage.output_tokens as f64 / (duration_ms as f64 / 1000.0);
                     }
                     app.turn_started = None;
+                    let s = if steps == 1 { "" } else { "s" };
                     app.push(
                         "system",
-                        format!(
-                            "done · {duration_ms}ms · {steps} steps · {} in / {} out · {:.0} tok/s",
-                            usage.input_tokens, usage.output_tokens, app.last_tps
-                        ),
+                        if app.last_tps > 0.0 {
+                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out · {:.0} tok/s", usage.input_tokens, usage.output_tokens, app.last_tps)
+                        } else {
+                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out", usage.input_tokens, usage.output_tokens)
+                        },
                     );
-                    app.refresh_git();
                 }
-                Ok(AgentEvent::Error { message, .. }) => {
+                AgentEvent::Error { message, .. } => {
+                    needs_draw = true;
                     app.busy = false;
-                    app.status = "error".into();
+                    app.status = match app.status.as_str() {
+                        "stopping" => "stopped",
+                        _ => "error",
+                    }
+                    .into();
                     app.turn_started = None;
                     app.push("error", message);
                 }
-                Ok(AgentEvent::Title { title, .. }) => {
-                    app.session.title = title;
+                AgentEvent::Title { title, .. } => {
+                    needs_draw = true;
+                    app.session.title = title.clone();
+                    if let Some(t) = app.tabs.iter_mut().find(|s| s.id == app.session.id) {
+                        t.title = title;
+                    }
                 }
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(broadcast::error::TryRecvError::Closed) => break,
+                _ => {
+                    needs_draw = true;
+                }
+            }
+            app.exit_hidden_tab();
+        }
+        for sid in finished {
+            if let Some(h) = turn_handles.remove(&sid) {
+                let error = match h.await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(format!("turn crashed: {e}")),
+                };
+                app.finalize_tab(sid, lagged, error).await;
+                needs_draw = true;
             }
         }
+        if turn_handles.is_empty() {
+            lagged = false;
+        }
 
-        terminal.draw(|f| app.draw(f))?;
+        if needs_draw && (typed || !app.busy || last_draw.elapsed() >= Duration::from_millis(33)) {
+            terminal.draw(|f| app.draw(f))?;
+            needs_draw = false;
+            typed = false;
+            last_draw = Instant::now();
+        }
 
-        if event::poll(Duration::from_millis(50))? {
+        if event::poll(Duration::from_millis(if app.needs_tick() { 8 } else { 50 }))? {
+            needs_draw = true;
+            typed = true;
             let ev = event::read()?;
             match ev {
                 Event::Mouse(me) => {
@@ -2265,10 +5827,23 @@ async fn run_loop(
                     let row = me.row;
                     let ring = *app.ring_rect.borrow();
                     let btn = *app.approval_rect.borrow();
+                    let model_chip = *app.model_rect.borrow();
+                    let effort_chip = *app.effort_rect.borrow();
                     let inside = |r: Rect| {
                         col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
                     };
                     app.hover_ring = ring.map(inside).unwrap_or(false);
+                    app.hover_model = model_chip.map(inside).unwrap_or(false);
+                    app.hover_effort = effort_chip.map(inside).unwrap_or(false);
+                    let plus_rect = *app.plus_rect.borrow();
+                    app.hover_plus = plus_rect.map(inside).unwrap_or(false);
+                    let row_hits: Vec<(Rect, Uuid)> =
+                        app.session_rects.borrow().iter().cloned().collect();
+                    app.hover_session = row_hits
+                        .iter()
+                        .find(|(r, _)| inside(*r))
+                        .map(|(_, sid)| *sid);
+                    let ctrl = me.modifiers.contains(KeyModifiers::CONTROL);
                     let area_now = terminal
                         .size()
                         .map(|sz| Rect {
@@ -2280,73 +5855,216 @@ async fn run_loop(
                         .unwrap_or_default();
                     match me.kind {
                         MouseEventKind::Moved => {
-                            if app.approval_open
-                                && let Some(mr) = app.approval_menu_rect(area_now)
-                            {
-                                for (i, off) in [1u16, 2, 3].iter().enumerate() {
-                                    if row == mr.y + off && col >= mr.x && col < mr.x + mr.width {
-                                        app.approval_highlight = i;
+                            if app.approval_open {
+                                if let Some(mr) = app.approval_menu_rect(area_now) {
+                                    for (i, off) in [1u16, 2, 3].iter().enumerate() {
+                                        if row == mr.y + off && col >= mr.x && col < mr.x + mr.width
+                                        {
+                                            app.approval_highlight = i;
+                                        }
+                                    }
+                                }
+                            }
+                            if app.effort_open {
+                                if let Some(mr) = app.effort_menu_rect(area_now) {
+                                    let levels = app.effort_levels().len();
+                                    for i in 0..levels {
+                                        if row == mr.y + 1 + i as u16
+                                            && col >= mr.x
+                                            && col < mr.x + mr.width
+                                        {
+                                            app.effort_highlight = i;
+                                        }
                                     }
                                 }
                             }
                         }
+                        MouseEventKind::ScrollDown => {
+                            if app.dialog == Dialog::Settings {
+                                let n = app.settings_rows(app.settings_section).len();
+                                if n > 0 {
+                                    app.settings_row = (app.settings_row + 1).min(n - 1);
+                                }
+                            } else if matches!(
+                                app.dialog,
+                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                            ) {
+                                let rows = match app.dialog {
+                                    Dialog::Models => app.model_rows(),
+                                    Dialog::ConnectProvider => app.connect_rows(),
+                                    _ => app.account_rows(),
+                                };
+                                app.dialog_index = crate::picker::step(&rows, app.dialog_index, 1);
+                            } else {
+                                app.scroll_chat(3);
+                            }
+                        }
+                        MouseEventKind::ScrollUp => {
+                            if app.dialog == Dialog::Settings {
+                                app.settings_row = app.settings_row.saturating_sub(1);
+                            } else if matches!(
+                                app.dialog,
+                                Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                            ) {
+                                let rows = match app.dialog {
+                                    Dialog::Models => app.model_rows(),
+                                    Dialog::ConnectProvider => app.connect_rows(),
+                                    _ => app.account_rows(),
+                                };
+                                app.dialog_index = crate::picker::step(&rows, app.dialog_index, -1);
+                            } else {
+                                app.scroll_chat(-3);
+                            }
+                        }
                         MouseEventKind::Down(MouseButton::Left) => {
                             // Dialog rows first (when open): click to select,
-                            // double-click effect = pick immediately.
+                            // single click picks, matching OpenCode.
                             if app.dialog != Dialog::None
                                 && app.dialog != Dialog::ConnectKey
                                 && app.dialog != Dialog::Goal
+                                && app.dialog != Dialog::ModelEditor
+                                && app.dialog != Dialog::AccountLabel
                             {
-                                let rect = app.dialog_rect(area_now);
-                                if col >= rect.x
-                                    && col < rect.x + rect.width
-                                    && row >= rect.y + 3
-                                    && row < rect.y + rect.height.saturating_sub(2)
-                                {
-                                    let idx = app.dialog_scroll + (row - rect.y - 3) as usize;
-                                    if idx < app.dialog_items().len() {
-                                        app.dialog_index = idx;
-                                        if app.dialog == Dialog::Palette {
-                                            let items = app.dialog_items();
-                                            if let Some((label, _, _)) = items.get(idx) {
-                                                app.pending_action = Some(label.clone());
-                                            }
-                                            app.close_dialog();
-                                        } else {
-                                            // single click picks (OpenCode-style)
-                                            let _pick = idx;
-                                            app.pending_action = None;
-                                            // run pick now via a marker action
-                                            app.dialog_index = idx;
-                                            // fallthrough to keyboard-less pick:
-                                            // reuse apply by setting pending flag through action name
-                                            let items = app.dialog_items();
-                                            let pick = next_selectable(&items, idx).unwrap_or(idx);
-                                            app.dialog_index = pick;
-                                            if let Some((label, _, _)) = items.get(pick) {
-                                                let label = label.clone();
-                                                if app.dialog == Dialog::Models {
-                                                    if let Some((provider, model)) =
-                                                        label.split_once('/')
+                                if app.dialog == Dialog::Wizard {
+                                    let hit = app
+                                        .picker_hits
+                                        .borrow()
+                                        .iter()
+                                        .enumerate()
+                                        .find_map(|(i, r)| r.filter(|r| inside(*r)).map(|_| i));
+                                    if let Some(idx) = hit {
+                                        app.wizard.row = idx;
+                                        if app.wizard.step >= 2 {
+                                            // Single click chooses the same action Enter does.
+                                            if app.wizard.step == 2 {
+                                                let rows = app.wizard_choose_rows();
+                                                if let Some((kind, id)) =
+                                                    crate::picker::selected_route(&rows, idx)
+                                                {
+                                                    if kind == "__model__" {
+                                                        app.wizard_toggle_model(&id);
+                                                    } else if kind == "__review__"
+                                                        && !app.wizard.selected.is_empty()
                                                     {
-                                                        let p2 = provider.to_string();
-                                                        let m2 = model.to_string();
-                                                        app.close_dialog();
-                                                        // switch via pending reload trick: use run_action route through switch inline is async - schedule with a named pending op encoded in pending_action is not enough; do it with a blocking spawn marker below.
-                                                        // Simplest: store intent and let loop top handle via pending_action values "__switch:<p>/<m>" / "__connect:<id>"
-                                                        app.pending_action =
-                                                            Some(format!("__switch:{p2}/{m2}"));
+                                                        app.wizard.step = 3;
+                                                        app.wizard.row =
+                                                            crate::picker::first_selectable(
+                                                                &app.wizard_review_rows(),
+                                                            );
+                                                    } else if kind == "__manual__" {
+                                                        app.wizard.adding_manual = true;
+                                                        app.wizard.manual_input.clear();
                                                     }
-                                                } else if app.dialog == Dialog::ConnectProvider {
-                                                    app.connect_target = Some(label);
-                                                    app.dialog = Dialog::ConnectKey;
-                                                    app.dialog_query.clear();
+                                                }
+                                            } else if app.wizard.step == 3 {
+                                                let rows = app.wizard_review_rows();
+                                                if let Some((kind, id)) =
+                                                    crate::picker::selected_route(&rows, idx)
+                                                {
+                                                    match kind.as_str() {
+                                                        "__save__" => app.wizard_save(),
+                                                        "__test__" => app.wizard_test(),
+                                                        "__back__" => app.wizard.step = 2,
+                                                        "__default__" => {
+                                                            app.wizard.default_model = Some(id)
+                                                        }
+                                                        _ => {}
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                     continue;
                                 }
+                                if matches!(app.dialog, Dialog::Models | Dialog::ConnectProvider) {
+                                    let hit = app
+                                        .picker_hits
+                                        .borrow()
+                                        .iter()
+                                        .enumerate()
+                                        .find_map(|(i, r)| r.filter(|r| inside(*r)).map(|_| i));
+                                    if let Some(idx) = hit {
+                                        app.dialog_index = idx;
+                                        app.picker_search_focus = false;
+                                        app.apply_dialog_pick().await;
+                                        continue;
+                                    }
+                                } else {
+                                    let rect = app.dialog_rect(area_now);
+                                    if col >= rect.x
+                                        && col < rect.x + rect.width
+                                        && row >= rect.y + 3
+                                        && row < rect.y + rect.height.saturating_sub(2)
+                                    {
+                                        let idx = app.dialog_scroll + (row - rect.y - 3) as usize;
+                                        if idx < app.dialog_items().len() {
+                                            app.dialog_index = idx;
+                                            if app.dialog == Dialog::Palette {
+                                                let items = app.dialog_items();
+                                                if let Some((label, _, _)) = items.get(idx) {
+                                                    app.pending_action = Some(label.clone());
+                                                }
+                                                app.close_dialog();
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Settings: rail and row clicks.
+                            if app.dialog == Dialog::Settings {
+                                let w = 88u16.min(area_now.width.saturating_sub(2)).max(20);
+                                let h = (area_now.height / 2 + 3)
+                                    .min(area_now.height.saturating_sub(2))
+                                    .max(6);
+                                let x = area_now.x + area_now.width.saturating_sub(w) / 2;
+                                let y = area_now.y + area_now.height.saturating_sub(h) / 2;
+                                let panel = Rect {
+                                    x,
+                                    y,
+                                    width: w,
+                                    height: h,
+                                };
+                                let rail = if w >= 88 { 24u16 } else { 0 };
+                                if inside(panel) {
+                                    if rail > 0 && col < panel.x + rail && row > panel.y {
+                                        let idx = (row - panel.y - 1) as usize;
+                                        if idx < app.settings_sections().len() {
+                                            app.settings_section = idx;
+                                            app.settings_row = 0;
+                                        }
+                                        continue;
+                                    }
+                                    let list_x = panel.x + rail + if rail > 0 { 1 } else { 4 };
+                                    if col >= list_x && row >= panel.y + 3 {
+                                        let visible = (panel.height as usize).saturating_sub(6);
+                                        let start = app
+                                            .settings_row
+                                            .saturating_sub(visible.saturating_sub(1));
+                                        let idx = start + (row - panel.y - 3) as usize;
+                                        let n = app.settings_rows(app.settings_section).len();
+                                        if idx < n {
+                                            app.settings_row = idx;
+                                            let key = app
+                                                .settings_rows(app.settings_section)
+                                                .get(idx)
+                                                .and_then(|r| r.route.clone())
+                                                .map(|(_, k)| k)
+                                                .unwrap_or_default();
+                                            app.settings_activate(&key);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Tab strip clicks, including the add-tab button.
+                            if app.click_tab_strip(col, row) {
+                                continue;
+                            }
+                            // Session rows: plain click switches this view,
+                            // Ctrl+click opens or focuses a tab.
+                            if app.click_session_row(col, row, ctrl) {
+                                continue;
                             }
                             // Slash menu rows
                             {
@@ -2368,7 +6086,7 @@ async fn run_loop(
                                     let my = 1 + body_h.saturating_sub(h + 1);
                                     if col >= 2
                                         && col < 2 + w
-                                        && row > my
+                                        && row >= my + 1
                                         && row < my + 1 + shown as u16
                                     {
                                         let i = (row - my - 1) as usize;
@@ -2385,19 +6103,54 @@ async fn run_loop(
                             // Collapsible blocks (thinking / tool-result): click header toggles.
                             {
                                 let rows_snapshot = app.block_rows.borrow().clone();
-                                let body_top = 1u16;
+                                let body_top = app.body_top.get();
+                                let scroll = app.chat_scroll.get();
                                 for (trow, li) in rows_snapshot {
-                                    let screen_row = body_top + trow.saturating_sub(app.scroll);
-                                    if row == screen_row && col < area_now.width.saturating_sub(34)
+                                    let screen_row = body_top + trow.saturating_sub(scroll);
+                                    if trow >= scroll
+                                        && row == screen_row
+                                        && col < area_now.width.saturating_sub(34)
                                     {
-                                        if let Some(line) = app.lines.get_mut(li)
-                                            && line.collapsible()
-                                        {
-                                            line.expanded = !line.expanded;
+                                        if let Some(line) = app.lines.get_mut(li) {
+                                            if line.collapsible() {
+                                                line.expanded = !line.expanded;
+                                            }
                                         }
                                         break;
                                     }
                                 }
+                            }
+                            if app.effort_open {
+                                let mut picked: Option<Effort> = None;
+                                if let Some(mr) = app.effort_menu_rect(area_now) {
+                                    let levels = app.effort_levels();
+                                    for (i, e) in levels.iter().enumerate() {
+                                        if row == mr.y + 1 + i as u16
+                                            && col >= mr.x
+                                            && col < mr.x + mr.width
+                                        {
+                                            picked = Some(*e);
+                                        }
+                                    }
+                                }
+                                if let Some(e) = picked {
+                                    app.set_effort(e);
+                                }
+                                app.effort_open = false;
+                                continue;
+                            }
+                            if model_chip.map(inside).unwrap_or(false) {
+                                app.run_action("/models").await;
+                                continue;
+                            }
+                            if effort_chip.map(inside).unwrap_or(false) {
+                                app.effort_open = true;
+                                app.effort_highlight = app
+                                    .effort_levels()
+                                    .iter()
+                                    .position(|e| *e == app.session.effort)
+                                    .unwrap_or(0);
+                                continue;
                             }
                             if app.approval_open {
                                 let mut picked: Option<ApprovalChoice> = None;
@@ -2443,62 +6196,257 @@ async fn run_loop(
                             continue;
                         }
                         match app.dialog {
-                            Dialog::Models | Dialog::ConnectProvider | Dialog::Palette => match key
-                                .code
-                            {
-                                KeyCode::Esc => app.close_dialog(),
-                                KeyCode::Up => {
-                                    let items = app.dialog_items();
-                                    if let Some(i) = items
-                                        .iter()
-                                        .enumerate()
-                                        .take(app.dialog_index)
-                                        .rev()
-                                        .find(|(_, (l, _, _))| !l.starts_with("··"))
-                                        .map(|(i, _)| i)
+                            Dialog::Models
+                            | Dialog::ConnectProvider
+                            | Dialog::Accounts
+                            | Dialog::Palette => {
+                                let typed = matches!(
+                                    app.dialog,
+                                    Dialog::Models | Dialog::ConnectProvider | Dialog::Accounts
+                                );
+                                let rows = match app.dialog {
+                                    Dialog::Models => app.model_rows(),
+                                    Dialog::ConnectProvider => app.connect_rows(),
+                                    Dialog::Accounts => app.account_rows(),
+                                    _ => Vec::new(),
+                                };
+                                match key.code {
+                                    KeyCode::Esc => app.close_dialog(),
+                                    KeyCode::Up => {
+                                        if typed {
+                                            app.dialog_index =
+                                                crate::picker::step(&rows, app.dialog_index, -1);
+                                        } else {
+                                            app.dialog_index = app.dialog_index.saturating_sub(1);
+                                        }
+                                    }
+                                    KeyCode::Down => {
+                                        if typed {
+                                            app.dialog_index =
+                                                crate::picker::step(&rows, app.dialog_index, 1);
+                                        } else {
+                                            let n = app.dialog_items().len();
+                                            if n > 0 {
+                                                app.dialog_index =
+                                                    (app.dialog_index + 1).min(n - 1);
+                                            }
+                                        }
+                                    }
+                                    KeyCode::PageUp => {
+                                        if typed {
+                                            for _ in 0..10 {
+                                                app.dialog_index = crate::picker::step(
+                                                    &rows,
+                                                    app.dialog_index,
+                                                    -1,
+                                                );
+                                            }
+                                        } else {
+                                            app.dialog_index = app.dialog_index.saturating_sub(10);
+                                        }
+                                    }
+                                    KeyCode::PageDown => {
+                                        if typed {
+                                            for _ in 0..10 {
+                                                app.dialog_index =
+                                                    crate::picker::step(&rows, app.dialog_index, 1);
+                                            }
+                                        } else {
+                                            let n = app.dialog_items().len();
+                                            if n > 0 {
+                                                app.dialog_index =
+                                                    (app.dialog_index + 10).min(n - 1);
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Tab | KeyCode::BackTab => {
+                                        if typed {
+                                            app.picker_search_focus = !app.picker_search_focus;
+                                        }
+                                    }
+                                    KeyCode::Home => {
+                                        if typed {
+                                            app.dialog_index =
+                                                crate::picker::first_selectable(&rows);
+                                        }
+                                    }
+                                    KeyCode::End => {
+                                        if typed {
+                                            if let Some(last) =
+                                                rows.iter().rposition(|r| r.selectable())
+                                            {
+                                                app.dialog_index = last;
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        if app.dialog == Dialog::Palette {
+                                            let items = app.dialog_items();
+                                            if let Some((label, _, _)) = items.get(app.dialog_index)
+                                            {
+                                                app.pending_action = Some(label.clone());
+                                            }
+                                            app.close_dialog();
+                                        } else {
+                                            app.apply_dialog_pick().await;
+                                        }
+                                    }
+                                    KeyCode::Backspace => {
+                                        app.dialog_query.pop();
+                                        app.dialog_index = 0;
+                                        app.dialog_scroll = 0;
+                                    }
+                                    KeyCode::Char('a') | KeyCode::Char('A')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
-                                        app.dialog_index = i;
+                                        if app.dialog == Dialog::Models
+                                            || app.dialog == Dialog::ConnectProvider
+                                        {
+                                            app.open_dialog(Dialog::ConnectProvider, "");
+                                        } else {
+                                            app.dialog_query.push('a');
+                                        }
                                     }
-                                }
-                                KeyCode::Down => {
-                                    if let Some(i) =
-                                        next_selectable(&app.dialog_items(), app.dialog_index + 1)
+                                    KeyCode::Char('f') | KeyCode::Char('F')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
-                                        app.dialog_index = i;
+                                        if app.dialog == Dialog::Models {
+                                            if let Some((pid, mid)) = crate::picker::selected_route(
+                                                &app.model_rows(),
+                                                app.dialog_index,
+                                            ) {
+                                                app.prefs.toggle_favorite(&pid, &mid);
+                                                app.prefs_rev = app.prefs_rev.wrapping_add(1);
+                                                save_ui_prefs(&app.paths, &app.prefs);
+                                            }
+                                        }
                                     }
-                                }
-                                KeyCode::PageUp => {
-                                    app.dialog_index = app.dialog_index.saturating_sub(10);
-                                }
-                                KeyCode::PageDown => {
-                                    let n = app.dialog_items().len();
-                                    if n > 0 {
-                                        app.dialog_index = (app.dialog_index + 10).min(n - 1);
+                                    KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if app.dialog == Dialog::Accounts {
+                                            if let Some((id, _)) = crate::picker::selected_route(
+                                                &app.account_rows(),
+                                                app.dialog_index,
+                                            ) {
+                                                if !id.starts_with("__") {
+                                                    let provider = app
+                                                        .account_target
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    let label = crate::creds::accounts(&provider)
+                                                        .into_iter()
+                                                        .find(|a| a.id == id)
+                                                        .map(|a| a.label)
+                                                        .unwrap_or_default();
+                                                    app.pending_delete = None;
+                                                    app.rename_target = Some(id);
+                                                    app.account_target = Some(provider);
+                                                    app.connect_target = Some(
+                                                        app.account_target
+                                                            .clone()
+                                                            .unwrap_or_default(),
+                                                    );
+                                                    app.dialog = Dialog::AccountLabel;
+                                                    app.dialog_query = label;
+                                                    app.cursor = app.dialog_query.chars().count();
+                                                }
+                                            }
+                                        }
                                     }
+                                    KeyCode::Char('d') | KeyCode::Char('D')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if app.dialog == Dialog::Accounts {
+                                            if let Some((id, _)) = crate::picker::selected_route(
+                                                &app.account_rows(),
+                                                app.dialog_index,
+                                            ) {
+                                                if !id.starts_with("__") {
+                                                    if app.pending_delete.as_deref()
+                                                        == Some(id.as_str())
+                                                    {
+                                                        let provider = app
+                                                            .account_target
+                                                            .clone()
+                                                            .unwrap_or_default();
+                                                        match crate::creds::remove_account(
+                                                            &provider, &id,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                let _ = agent
+                                                                    .reload_provider(&provider);
+                                                                app.pending_delete = None;
+                                                                app.dialog_index = 0;
+                                                                app.push("cmd", "account removed");
+                                                            }
+                                                            Err(e) => app.push(
+                                                                "error",
+                                                                format!(
+                                                                    "could not remove account: {e}"
+                                                                ),
+                                                            ),
+                                                        }
+                                                    } else {
+                                                        app.pending_delete = Some(id);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Char(ch) => {
+                                        if typed && !app.picker_search_focus {
+                                            continue;
+                                        }
+                                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && !key.modifiers.contains(KeyModifiers::ALT)
+                                        {
+                                            app.dialog_query.push(ch);
+                                            app.dialog_index = 0;
+                                            app.dialog_scroll = 0;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Dialog::AccountLabel => match key.code {
+                                KeyCode::Esc => {
+                                    app.dialog = Dialog::Accounts;
+                                    app.dialog_query.clear();
                                 }
                                 KeyCode::Enter => {
-                                    if app.dialog == Dialog::Palette {
-                                        let items = app.dialog_items();
-                                        if let Some((label, _, _)) = items.get(app.dialog_index) {
-                                            app.pending_action = Some(label.clone());
+                                    let provider = app
+                                        .account_target
+                                        .clone()
+                                        .or_else(|| app.connect_target.clone())
+                                        .unwrap_or_default();
+                                    let id = app.rename_target.clone();
+                                    if let Some(account_id) = id {
+                                        match crate::creds::rename_account(
+                                            &provider,
+                                            &account_id,
+                                            &app.dialog_query,
+                                        ) {
+                                            Ok(()) => app.push("cmd", "account renamed"),
+                                            Err(e) => app.push(
+                                                "error",
+                                                format!("could not rename account: {e}"),
+                                            ),
                                         }
-                                        app.close_dialog();
-                                    } else {
-                                        app.apply_dialog_pick().await;
                                     }
+                                    app.rename_target = None;
+                                    app.dialog_query.clear();
+                                    app.dialog = Dialog::Accounts;
                                 }
                                 KeyCode::Backspace => {
                                     app.dialog_query.pop();
-                                    app.dialog_index = app.first_dialog_selectable();
-                                    app.dialog_scroll = 0;
                                 }
-                                KeyCode::Char(ch)
+                                KeyCode::Char(ch) => {
                                     if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                                {
-                                    app.dialog_query.push(ch);
-                                    app.dialog_index = app.first_dialog_selectable();
-                                    app.dialog_scroll = 0;
+                                        && !key.modifiers.contains(KeyModifiers::ALT)
+                                    {
+                                        app.dialog_query.push(ch);
+                                    }
                                 }
                                 _ => {}
                             },
@@ -2510,11 +6458,7 @@ async fn run_loop(
                                 KeyCode::Enter => {
                                     let key_text = app.dialog_query.trim().to_string();
                                     let target = app.connect_target.clone().unwrap_or_default();
-                                    if target.is_empty() || target.starts_with("··") {
-                                        app.push("error", "pick a provider row first");
-                                        app.dialog = Dialog::ConnectProvider;
-                                        app.dialog_query.clear();
-                                    } else if key_text.is_empty() {
+                                    if key_text.is_empty() {
                                         app.push("error", "empty key — Esc to cancel");
                                     } else {
                                         match store_auth_key(&target, &key_text) {
@@ -2522,27 +6466,37 @@ async fn run_loop(
                                                 match agent.reload_provider(&target) {
                                                     Ok(()) => app.push(
                                                         "cmd",
-                                                        format!("connected {target} — pick a model with /models"),
+                                                        format!("connected {target} · key saved without verification"),
                                                     ),
                                                     Err(e) => app.push(
                                                         "error",
                                                         format!("saved key but provider failed to load: {e}"),
                                                     ),
                                                 }
+                                                app.dialog_query.clear();
+                                                let back_to_accounts = app.connect_add;
+                                                if back_to_accounts {
+                                                    app.account_target = Some(target.clone());
+                                                    app.dialog = Dialog::Accounts;
+                                                    app.dialog_index = 0;
+                                                } else {
+                                                    app.close_dialog();
+                                                }
                                             }
-                                            Err(e) => app.push("error", format!("could not save key: {e}")),
+                                            Err(e) => app
+                                                .push("error", format!("could not save key: {e}")),
                                         }
-                                        app.close_dialog();
                                     }
                                 }
                                 KeyCode::Backspace => {
                                     app.dialog_query.pop();
                                 }
-                                KeyCode::Char(ch)
+                                KeyCode::Char(ch) => {
                                     if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                                {
-                                    app.dialog_query.push(ch);
+                                        && !key.modifiers.contains(KeyModifiers::ALT)
+                                    {
+                                        app.dialog_query.push(ch);
+                                    }
                                 }
                                 _ => {}
                             },
@@ -2566,17 +6520,418 @@ async fn run_loop(
                                 KeyCode::Backspace => {
                                     app.dialog_query.pop();
                                 }
-                                KeyCode::Char(ch)
+                                KeyCode::Char(ch) => {
                                     if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                                        && !key.modifiers.contains(KeyModifiers::ALT)
+                                    {
+                                        app.dialog_query.push(ch);
+                                    }
+                                }
+                                _ => {}
+                            },
+                            Dialog::ModelEditor => {
+                                if let Some((_, text)) = &mut app.editor.edit {
+                                    match key.code {
+                                        KeyCode::Esc => app.editor.edit = None,
+                                        KeyCode::Enter => app.editor_commit(),
+                                        KeyCode::Backspace => {
+                                            text.pop();
+                                        }
+                                        KeyCode::Char(ch) => {
+                                            if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                                                text.push(ch);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    continue;
+                                }
+                                match key.code {
+                                    KeyCode::Esc => {
+                                        let back = app.editor.return_to.take();
+                                        app.dialog = back.unwrap_or(Dialog::Settings);
+                                    }
+                                    KeyCode::Up => {
+                                        app.editor.row = app.editor.row.saturating_sub(1);
+                                    }
+                                    KeyCode::Down => {
+                                        let n = app.editor_rows().len();
+                                        if n > 0 {
+                                            app.editor.row = (app.editor.row + 1).min(n - 1);
+                                        }
+                                    }
+                                    KeyCode::Enter => app.editor_activate(),
+                                    KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.editor_reset();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Dialog::Wizard => {
+                                if app.wizard.adding_manual {
+                                    match key.code {
+                                        KeyCode::Esc => {
+                                            app.wizard.adding_manual = false;
+                                            app.wizard.manual_input.clear();
+                                        }
+                                        KeyCode::Enter => {
+                                            let id = app.wizard.manual_input.trim().to_string();
+                                            if !id.is_empty() && !id.chars().any(|c| c.is_control())
+                                            {
+                                                if !app.wizard.manual.contains(&id) {
+                                                    app.wizard.manual.push(id.clone());
+                                                }
+                                                if !app.wizard.selected.contains(&id) {
+                                                    app.wizard.selected.push(id.clone());
+                                                }
+                                                if app.wizard.default_model.is_none() {
+                                                    app.wizard.default_model = Some(id);
+                                                }
+                                            }
+                                            app.wizard.manual_input.clear();
+                                            app.wizard.adding_manual = false;
+                                        }
+                                        KeyCode::Backspace => {
+                                            app.wizard.manual_input.pop();
+                                        }
+                                        KeyCode::Char(ch) => {
+                                            if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                                                app.wizard.manual_input.push(ch);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    continue;
+                                }
+                                match app.wizard.step {
+                                    0 => match key.code {
+                                        KeyCode::Esc => app.close_dialog(),
+                                        KeyCode::Tab => {
+                                            let mut f = (app.wizard.focus + 1) % 5;
+                                            if f == 3 {
+                                                f = 4;
+                                            }
+                                            app.wizard.focus = f;
+                                        }
+                                        KeyCode::BackTab => {
+                                            let mut f = (app.wizard.focus + 4) % 5;
+                                            if f == 3 {
+                                                f = 2;
+                                            }
+                                            app.wizard.focus = f;
+                                        }
+                                        KeyCode::Enter => app.wizard_continue(),
+                                        KeyCode::Backspace => match app.wizard.focus {
+                                            0 => {
+                                                app.wizard.base_url.pop();
+                                            }
+                                            1 => {
+                                                app.wizard.display_name.pop();
+                                            }
+                                            2 => {
+                                                app.wizard.key.pop();
+                                            }
+                                            4 => {
+                                                app.wizard.provider_id.pop();
+                                            }
+                                            _ => {}
+                                        },
+                                        KeyCode::Char(ch) => {
+                                            if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                                                match app.wizard.focus {
+                                                    0 => app.wizard.base_url.push(ch),
+                                                    1 => app.wizard.display_name.push(ch),
+                                                    2 => app.wizard.key.push(ch),
+                                                    4 => app.wizard.provider_id.push(ch),
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                    1 => match key.code {
+                                        KeyCode::Esc => app.close_dialog(),
+                                        KeyCode::Up => {
+                                            app.wizard.focus = app.wizard.focus.saturating_sub(1);
+                                        }
+                                        KeyCode::Down => {
+                                            app.wizard.focus = (app.wizard.focus + 1).min(2);
+                                        }
+                                        KeyCode::Enter => match app.wizard.focus {
+                                            0 => app.wizard_fetch(),
+                                            1 => {
+                                                app.wizard.step = 2;
+                                                app.wizard.adding_manual = true;
+                                                app.wizard.manual_input.clear();
+                                            }
+                                            _ => {
+                                                app.wizard.step = 0;
+                                                app.wizard.focus = 0;
+                                            }
+                                        },
+                                        _ => {}
+                                    },
+                                    2 => {
+                                        let rows = app.wizard_choose_rows();
+                                        match key.code {
+                                            KeyCode::Esc => {
+                                                app.wizard.step = 1;
+                                                app.wizard.focus = 0;
+                                            }
+                                            KeyCode::Up => {
+                                                app.wizard.row =
+                                                    crate::picker::step(&rows, app.wizard.row, -1);
+                                            }
+                                            KeyCode::Down => {
+                                                app.wizard.row =
+                                                    crate::picker::step(&rows, app.wizard.row, 1);
+                                            }
+                                            KeyCode::Char(' ') => {
+                                                if let Some((kind, id)) =
+                                                    crate::picker::selected_route(
+                                                        &rows,
+                                                        app.wizard.row,
+                                                    )
+                                                {
+                                                    if kind == "__model__" {
+                                                        app.wizard_toggle_model(&id);
+                                                    }
+                                                }
+                                            }
+                                            KeyCode::Enter => {
+                                                if let Some((kind, id)) =
+                                                    crate::picker::selected_route(
+                                                        &rows,
+                                                        app.wizard.row,
+                                                    )
+                                                {
+                                                    match kind.as_str() {
+                                                        "__manual__" => {
+                                                            app.wizard.adding_manual = true;
+                                                            app.wizard.manual_input.clear();
+                                                        }
+                                                        "__review__" => {
+                                                            if !app.wizard.selected.is_empty() {
+                                                                app.wizard.step = 3;
+                                                                app.wizard.row =
+                                                                    crate::picker::first_selectable(
+                                                                        &app.wizard_review_rows(),
+                                                                    );
+                                                            }
+                                                        }
+                                                        "__all__" => {
+                                                            let q =
+                                                                app.wizard.filter.to_lowercase();
+                                                            let all = app.wizard.all_models();
+                                                            let shown: Vec<String> = all
+                                                                .into_iter()
+                                                                .filter(|m| {
+                                                                    q.is_empty()
+                                                                        || m.to_lowercase()
+                                                                            .contains(&q)
+                                                                })
+                                                                .collect();
+                                                            let every = shown.iter().all(|m| {
+                                                                app.wizard.selected.contains(m)
+                                                            });
+                                                            for m in shown {
+                                                                if every {
+                                                                    app.wizard
+                                                                        .selected
+                                                                        .retain(|x| *x != m);
+                                                                } else if !app
+                                                                    .wizard
+                                                                    .selected
+                                                                    .contains(&m)
+                                                                {
+                                                                    app.wizard.selected.push(m);
+                                                                }
+                                                            }
+                                                            if app.wizard.selected.is_empty() {
+                                                                app.wizard.default_model = None;
+                                                            }
+                                                        }
+                                                        "__model__" => {
+                                                            app.wizard_toggle_model(&id);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            KeyCode::Backspace => {
+                                                app.wizard.filter.pop();
+                                                app.wizard.row = 0;
+                                            }
+                                            KeyCode::Char(ch) => {
+                                                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                                                    app.wizard.filter.push(ch);
+                                                    app.wizard.row = 0;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    _ => {
+                                        let rows = app.wizard_review_rows();
+                                        match key.code {
+                                            KeyCode::Esc => {
+                                                app.wizard.step = 2;
+                                                app.wizard.row = crate::picker::first_selectable(
+                                                    &app.wizard_choose_rows(),
+                                                );
+                                            }
+                                            KeyCode::Up => {
+                                                app.wizard.row =
+                                                    crate::picker::step(&rows, app.wizard.row, -1);
+                                            }
+                                            KeyCode::Down => {
+                                                app.wizard.row =
+                                                    crate::picker::step(&rows, app.wizard.row, 1);
+                                            }
+                                            KeyCode::Enter => {
+                                                if let Some((kind, id)) =
+                                                    crate::picker::selected_route(
+                                                        &rows,
+                                                        app.wizard.row,
+                                                    )
+                                                {
+                                                    match kind.as_str() {
+                                                        "__save__" => app.wizard_save(),
+                                                        "__test__" => app.wizard_test(),
+                                                        "__back__" => {
+                                                            app.wizard.step = 2;
+                                                            app.wizard.row =
+                                                                crate::picker::first_selectable(
+                                                                    &app.wizard_choose_rows(),
+                                                                );
+                                                        }
+                                                        "__default__" => {
+                                                            app.wizard.default_model = Some(id);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            Dialog::Settings => match key.code {
+                                KeyCode::Esc => {
+                                    if app.settings_edit.take().is_some() {
+                                    } else {
+                                        app.close_dialog();
+                                        app.settings_query.clear();
+                                    }
+                                }
+                                KeyCode::Left => {
+                                    app.settings_section = app.settings_section.saturating_sub(1);
+                                    app.settings_row = 0;
+                                }
+                                KeyCode::Right => {
+                                    let n = app.settings_sections().len();
+                                    app.settings_section = (app.settings_section + 1).min(n - 1);
+                                    app.settings_row = 0;
+                                }
+                                KeyCode::Tab => {
+                                    let n = app.settings_sections().len();
+                                    app.settings_section = (app.settings_section + 1) % n;
+                                    app.settings_row = 0;
+                                }
+                                KeyCode::BackTab => {
+                                    let n = app.settings_sections().len();
+                                    app.settings_section = (app.settings_section + n - 1) % n;
+                                    app.settings_row = 0;
+                                }
+                                KeyCode::Up => {
+                                    if app.settings_edit.is_none() {
+                                        app.settings_row = app.settings_row.saturating_sub(1);
+                                    }
+                                }
+                                KeyCode::Down => {
+                                    if app.settings_edit.is_none() {
+                                        let n = app.settings_rows(app.settings_section).len();
+                                        if n > 0 {
+                                            app.settings_row = (app.settings_row + 1).min(n - 1);
+                                        }
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    if app.settings_edit.is_some() {
+                                        app.settings_commit_edit();
+                                    } else {
+                                        let rows = app.settings_rows(app.settings_section);
+                                        if let Some((_, key)) =
+                                            rows.get(app.settings_row).and_then(|r| r.route.clone())
+                                        {
+                                            app.settings_activate(&key);
+                                        }
+                                    }
+                                }
+                                KeyCode::Char('r') | KeyCode::Char('R')
+                                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                 {
-                                    app.dialog_query.push(ch);
+                                    let rows = app.settings_rows(app.settings_section);
+                                    if let Some((_, key)) =
+                                        rows.get(app.settings_row).and_then(|r| r.route.clone())
+                                    {
+                                        app.settings_reset(&key);
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if let Some((_, text)) = &mut app.settings_edit {
+                                        text.pop();
+                                    } else {
+                                        app.settings_query.pop();
+                                    }
+                                }
+                                KeyCode::Char(ch) => {
+                                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                        && !key.modifiers.contains(KeyModifiers::ALT)
+                                    {
+                                        if let Some((_, text)) = &mut app.settings_edit {
+                                            text.push(ch);
+                                        } else {
+                                            app.settings_query.push(ch);
+                                            app.settings_row = 0;
+                                        }
+                                    }
                                 }
                                 _ => {}
                             },
                             Dialog::None => {}
                         }
                         continue;
+                    }
+                    if app.effort_open && app.pending_approval.is_none() {
+                        let levels = app.effort_levels();
+                        match key.code {
+                            KeyCode::Up => {
+                                app.effort_highlight = app.effort_highlight.saturating_sub(1);
+                                continue;
+                            }
+                            KeyCode::Down => {
+                                app.effort_highlight =
+                                    (app.effort_highlight + 1).min(levels.len().saturating_sub(1));
+                                continue;
+                            }
+                            KeyCode::Enter => {
+                                if let Some(e) = levels.get(app.effort_highlight).copied() {
+                                    app.set_effort(e);
+                                }
+                                app.effort_open = false;
+                                continue;
+                            }
+                            KeyCode::Esc => {
+                                app.effort_open = false;
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     if app.approval_open && app.pending_approval.is_none() {
                         let modes = [
@@ -2594,7 +6949,7 @@ async fn run_loop(
                                 continue;
                             }
                             KeyCode::Enter => {
-                                let m = modes[app.approval_highlight];
+                                let m = modes[app.approval_highlight as usize];
                                 app.set_mode(m);
                                 app.approval_open = false;
                                 continue;
@@ -2629,10 +6984,62 @@ async fn run_loop(
                         app.quit = true;
                         break;
                     }
+                    // Tabs. Modal commands already took precedence above.
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Tab)
+                    {
+                        app.cycle_tab(1);
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::BackTab)
+                    {
+                        app.cycle_tab(-1);
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::ALT)
+                        && matches!(key.code, KeyCode::Down)
+                    {
+                        app.cycle_tab(1);
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Up)
+                    {
+                        app.cycle_tab(-1);
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+                    {
+                        app.close_tab();
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.modifiers.contains(KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
+                    {
+                        app.restore_tab();
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        if let KeyCode::Char(ch) = key.code {
+                            if ('1'..='9').contains(&ch) {
+                                let idx = ch as usize - '1' as usize;
+                                app.goto_tab(idx);
+                                continue;
+                            }
+                        }
+                    }
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
                     {
                         app.open_dialog(Dialog::Palette, "");
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+                    {
+                        app.run_action("/models").await;
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2646,12 +7053,7 @@ async fn run_loop(
                     match app.focus {
                         Focus::Chat => match key.code {
                             KeyCode::F(2) => {
-                                app.approval_open = !app.approval_open;
-                                app.approval_highlight = match app.mode() {
-                                    ApprovalChoice::Smart => 0,
-                                    ApprovalChoice::Full => 1,
-                                    ApprovalChoice::Ask => 2,
-                                };
+                                app.run_action("/models").await;
                             }
                             KeyCode::Tab => {
                                 let m = app.slash_matches();
@@ -2682,18 +7084,49 @@ async fn run_loop(
                                     app.run_action(pick).await;
                                     continue;
                                 }
-                                let text = app.input.trim().to_string();
-                                if text.is_empty() {
+                                let mut text = app.input.trim().to_string();
+                                if text.is_empty() && app.queued_images.is_empty() {
                                     continue;
                                 }
                                 app.input.clear();
                                 app.cursor = 0;
-                                if text.starts_with('/') {
+                                let pasted = pasted_image_path(&text);
+                                if text.starts_with('/') && pasted.is_none() {
                                     app.handle_command(&text).await;
                                     continue;
                                 }
-                                app.push("user", text.clone());
-                                app.stream_buf.clear();
+                                let mut attachments: Vec<Attachment> =
+                                    std::mem::take(&mut app.queued_images);
+                                if let Some(path) = pasted {
+                                    match hadal_core::attachment::ingest(
+                                        &app.paths.home,
+                                        &app.cwd,
+                                        &path,
+                                    ) {
+                                        Ok(a) => {
+                                            text.clear();
+                                            attachments.push(a);
+                                        }
+                                        Err(e) => {
+                                            app.push("error", format!("image refused: {e}"));
+                                            app.queued_images = attachments;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if !attachments.is_empty() {
+                                    if let Some(err) = app.image_support_error() {
+                                        app.push("error", err);
+                                        app.queued_images = attachments;
+                                        continue;
+                                    }
+                                }
+                                if !text.is_empty() {
+                                    app.push("user", text.clone());
+                                }
+                                for a in &attachments {
+                                    app.push("image", hadal_core::attachment::placeholder(a));
+                                }
                                 app.stream_chars = 0;
                                 app.busy = true;
                                 app.status = "working".into();
@@ -2701,9 +7134,10 @@ async fn run_loop(
                                 let agent2 = agent.clone();
                                 let bus2 = app.bus.clone();
                                 let sid = app.session.id;
-                                turn_handle = Some(tokio::spawn(async move {
-                                    agent2.run_turn(sid, text, bus2).await
-                                }));
+                                let handle = tokio::spawn(async move {
+                                    agent2.run_turn_attached(sid, text, attachments, bus2).await
+                                });
+                                turn_handles.insert(sid, handle);
                             }
                             KeyCode::Esc => {
                                 if app.busy {
@@ -2740,22 +7174,17 @@ async fn run_loop(
                                 app.cursor = app.input.chars().count();
                             }
                             KeyCode::PageUp => {
-                                app.scroll = app.scroll.saturating_sub(10);
-                                app.follow_bottom = false;
+                                app.scroll_chat_page(-1);
                             }
                             KeyCode::PageDown => {
-                                app.scroll = app.scroll.saturating_add(10);
-                                if app.scroll + 10 >= app.lines.len() as u16 {
-                                    app.follow_bottom = true;
-                                }
+                                app.scroll_chat_page(1);
                             }
                             KeyCode::Up => {
                                 let n = app.slash_matches().len();
                                 if n > 0 {
                                     app.slash_index = app.slash_index.saturating_sub(1);
                                 } else {
-                                    app.scroll = app.scroll.saturating_sub(1);
-                                    app.follow_bottom = false;
+                                    app.scroll_chat(-1);
                                 }
                             }
                             KeyCode::Down => {
@@ -2764,10 +7193,7 @@ async fn run_loop(
                                     app.slash_index =
                                         (app.slash_index + 1).min(n.saturating_sub(1));
                                 } else {
-                                    app.scroll = app.scroll.saturating_add(1);
-                                    if app.scroll + 1 >= app.lines.len() as u16 {
-                                        app.follow_bottom = true;
-                                    }
+                                    app.scroll_chat(1);
                                 }
                             }
                             KeyCode::Char(ch) => {
@@ -2793,8 +7219,12 @@ async fn run_loop(
                                     q.is_empty()
                                         || s.title.to_lowercase().contains(&q.to_lowercase())
                                 }) {
-                                    app.session = s.clone();
-                                    app.pending_reload = true;
+                                    let sid = s.id;
+                                    let session = s.clone();
+                                    app.open_tab(session);
+                                    if !app.switch_to(sid) {
+                                        app.pending_reload = true;
+                                    }
                                     app.focus = Focus::Chat;
                                 }
                             }
@@ -2802,14 +7232,10 @@ async fn run_loop(
                                 app.session_filter.push(ch);
                             }
                             KeyCode::Up => {
-                                app.scroll = app.scroll.saturating_sub(1);
-                                app.follow_bottom = false;
+                                app.scroll_chat(-1);
                             }
                             KeyCode::Down => {
-                                app.scroll = app.scroll.saturating_add(1);
-                                if app.scroll + 1 >= app.lines.len() as u16 {
-                                    app.follow_bottom = true;
-                                }
+                                app.scroll_chat(1);
                             }
                             _ => {}
                         },
@@ -2818,68 +7244,185 @@ async fn run_loop(
                 _ => {}
             }
         }
-        if let Some(h) = &turn_handle
-            && h.is_finished()
-        {
-            let sess = app.session.clone();
-            app.load_transcript(&sess).await.ok();
-            app.busy = false;
-            if app.status == "working" || app.status == "tool" || app.status == "streaming" {
-                app.status = "ready".into();
-            }
-            app.turn_started = None;
-            turn_handle = None;
-        }
     }
-    if let Some(h) = turn_handle {
+    for (_, h) in turn_handles {
         let _ = h.await;
     }
     Ok(())
 }
 
-fn provider_group(id: &str) -> &'static str {
-    match id {
-        "anthropic" | "claude-oauth" | "commandcode-anthropic" => "Anthropic / Claude",
-        "openai" | "openai-codex" | "openai-responses" | "opencode" | "opencode-zen"
-        | "opencode-go" => "OpenAI / OpenCode",
-        "commandcode" => "CommandCode",
-        "google" | "gemini" => "Google",
-        "deepseek" => "DeepSeek",
-        "openrouter" => "OpenRouter",
-        "ollama" | "ollama-cloud" | "lmstudio" | "vllm" => "Local",
-        _ => "Other",
+fn store_auth_key(provider: &str, key: &str) -> std::result::Result<(), String> {
+    // A key saved from /connect becomes one account in the private store.
+    crate::creds::add_account(provider, "", key).map(|_| ())
+}
+
+fn section_name(sections: &[&'static str], i: usize) -> &'static str {
+    sections.get(i).copied().unwrap_or("")
+}
+
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path
     }
 }
 
-fn update_checks_enabled() -> bool {
-    !matches!(
-        std::env::var("HADAL_NO_UPDATE_CHECK").ok().as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    )
+/// Trim, reject credentials/query/fragments, keep the path case and add `/v1`
+/// once when the endpoint has no path.
+fn normalize_base_url(raw: &str) -> std::result::Result<String, String> {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return Err("Enter a base URL with a host".into());
+    }
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Enter a base URL with a host".into());
+    }
+    if s.contains('@') {
+        return Err("Remove credentials and query parameters".into());
+    }
+    if s.contains('?') || s.contains('#') {
+        return Err("Remove credentials and query parameters".into());
+    }
+    let rest = s.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let host = rest.split('/').next().unwrap_or("");
+    if host.trim().is_empty() {
+        return Err("Enter a base URL with a host".into());
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    let after_scheme = s.split_once("://").map(|(_, r)| r).unwrap_or("");
+    if !after_scheme.contains('/') {
+        s.push_str("/v1");
+    }
+    Ok(s)
 }
 
-fn store_auth_key(provider: &str, key: &str) -> std::result::Result<(), String> {
-    let dir = hadal_core::config::hadal_home();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("auth.json");
-    let mut store: serde_json::Value = std::fs::read_to_string(&path)
+fn valid_provider_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    id.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn unique_provider_id(cfg: &Config, base: &str) -> String {
+    if !cfg.providers.contains_key(base) {
+        return base.to_string();
+    }
+    for n in 2..100 {
+        let id = format!("{base}-{n}");
+        if !cfg.providers.contains_key(&id) {
+            return id;
+        }
+    }
+    format!("{base}-{}", cfg.providers.len() + 1)
+}
+
+fn host_label(base_url: &str) -> String {
+    base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url)
+        .split('/')
+        .next()
+        .unwrap_or("Endpoint")
+        .to_string()
+}
+
+/// A key must not cross plain HTTP to a remote host. Loopback is fine.
+fn key_over_remote_http(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if !lower.starts_with("http://") {
+        return false;
+    }
+    let host = lower
+        .trim_start_matches("http://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    !(host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host.ends_with(".localhost"))
+}
+
+fn fetch_error_copy(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "Timed out after 5s".into()
+    } else if lower.contains("401") || lower.contains("403") {
+        "Access denied · Check key or permissions".into()
+    } else if lower.contains("404") || lower.contains("405") {
+        "Model listing unavailable · Check base URL".into()
+    } else if lower.contains("429") {
+        "Rate limited · Try later".into()
+    } else if lower.contains("500") || lower.contains("502") || lower.contains("503") {
+        "Server unavailable".into()
+    } else if lower.contains("json") || lower.contains("parse") || lower.contains("models response")
+    {
+        "Couldn’t read model list".into()
+    } else if lower.contains("no ids") || lower.contains("empty") {
+        "No models returned".into()
+    } else if lower.contains("connect") || lower.contains("unreachable") || lower.contains("dns") {
+        "Couldn’t reach server".into()
+    } else {
+        "Couldn’t reach server".into()
+    }
+}
+
+fn source(set_here: bool) -> String {
+    if set_here {
+        "Set here".to_string()
+    } else {
+        "Default".to_string()
+    }
+}
+
+fn bool_label(v: bool) -> String {
+    if v { "On".into() } else { "Off".into() }
+}
+
+fn cycle(values: &[&str], current: Option<&str>) -> String {
+    let cur = current.unwrap_or(values.first().copied().unwrap_or(""));
+    let pos = values.iter().position(|v| v.eq_ignore_ascii_case(cur));
+    let next = match pos {
+        Some(i) => values[(i + 1) % values.len()],
+        None => values[0],
+    };
+    next.to_string()
+}
+
+fn display_provider(cfg: &Config, id: &str) -> String {
+    cfg.providers
+        .get(id)
+        .map(|pc| {
+            if pc.display_name.trim().is_empty() {
+                id.to_string()
+            } else {
+                pc.display_name.clone()
+            }
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn prefs_path(paths: &Paths) -> std::path::PathBuf {
+    paths.home.join("ui.json")
+}
+
+fn load_ui_prefs(paths: &Paths) -> UiPrefs {
+    std::fs::read_to_string(prefs_path(paths))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if let Some(obj) = store.as_object_mut() {
-        obj.insert(
-            provider.to_string(),
-            serde_json::json!({ "type": "api", "key": key }),
-        );
+        .unwrap_or_default()
+}
+
+fn save_ui_prefs(paths: &Paths, prefs: &UiPrefs) {
+    if let Ok(text) = serde_json::to_string_pretty(prefs) {
+        let _ = hadal_core::config::write_atomic(&prefs_path(paths), text.as_bytes());
     }
-    let text = serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
 fn insert_char(app: &mut App, ch: char) {
@@ -2905,43 +7448,245 @@ fn prev_char_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Scale the pufferfish block-art to fit (max_w, max_h). Terminal cells are
-/// ~2x taller than wide, so rows are dropped to keep the aspect ratio.
-/// Returns the original art when it already fits (the common wide case).
-fn scaled_puffer(max_w: usize, max_h: usize) -> Vec<String> {
-    let src: Vec<&str> = PUFFER_ART.to_vec();
-    let w = src.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    let h = src.len();
-    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+/// Block-letter wordmark used when the pufferfish cannot be drawn: a pane
+/// too short for the smallest fish mask, or a terminal where half blocks are
+/// not wanted. 45 columns wide, so narrower panes use the plain text hint.
+const HADAL_WORDMARK: &[&str] = &[
+    "▄▄▄   ▄▄▄   ▄▄▄▄   ▄▄▄▄▄▄     ▄▄▄▄   ▄▄▄",
+    "███   ███ ▄██▀▀██▄ ███▀▀██▄ ▄██▀▀██▄ ███",
+    "█████████ ███  ███ ███  ███ ███  ███ ███",
+    "███▀▀▀███ ███▀▀███ ███  ███ ███▀▀███ ███",
+    "███   ███ ███  ███ ██████▀  ███  ███ ████████",
+];
+
+/// Pick the largest pre-rendered half-block mask that fits inside
+/// (max_w, max_h). Each mask was built offline from the reference artwork
+/// (50% coverage, two vertical samples per cell), so runtime never
+/// resamples, stretches or upscales the fish: it only steps down to the
+/// next ready-made grid. Empty means even the smallest mask would not fit;
+/// the caller then falls back to the plain "hadal" wordmark and /help hint.
+fn splash_art(max_w: usize, max_h: usize) -> Vec<String> {
+    if max_w == 0 || max_h == 0 {
         return Vec::new();
     }
-    // Terminal cells are ~2x taller than wide, so a pixel-faithful render
-    // needs out_h ~= out_w * (h/w) / 2. One uniform scale drives both axes;
-    // source rows are sampled at 2x the column density. The fish stays
-    // round at every terminal size — it only ever gets smaller.
-    let scale = (max_w as f64 / w as f64)
-        .min((max_h as f64 * 2.0) / h as f64)
-        .min(1.0);
-    let out_w = ((w as f64 * scale).floor() as usize).max(1);
-    let out_h = (((h as f64 * scale) / 2.0).floor() as usize).max(1);
-    let col_step = w as f64 / out_w as f64;
-    let row_step = h as f64 / out_h as f64;
-    let mut out: Vec<String> = Vec::new();
-    let mut r = 0.0f64;
-    while (r as usize) < h {
-        let line = src[r as usize];
-        let cells: Vec<char> = line.chars().collect();
-        let mut row = String::with_capacity(out_w);
-        let mut c = 0.0f64;
-        while (c as usize) < w {
-            let idx = (c as usize).min(cells.len().saturating_sub(1));
-            row.push(if idx < cells.len() { cells[idx] } else { ' ' });
-            c += col_step;
+    for mask in PUFFER_MASKS {
+        let w = mask.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        if w <= max_w && mask.len() <= max_h {
+            return mask.iter().map(|l| (*l).to_string()).collect();
         }
-        out.push(row.trim_end().to_string());
-        r += row_step.max(0.5);
     }
+    Vec::new()
+}
+
+/// Lay the splash out inside one pane: art centred as a single block, then
+/// a blank row and the two hint rows. The art is centred once on both axes
+/// so its outline never shifts from line to line.
+fn splash_layout(area: Rect) -> (Vec<String>, Rect, Rect, bool) {
+    let max_w = area.width.saturating_sub(1) as usize;
+    let max_h = area.height.saturating_sub(3) as usize;
+    let mut art = splash_art(max_w, max_h);
+    let mut wordmark = false;
+    if art.is_empty() {
+        let w = HADAL_WORDMARK
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        if w <= max_w && HADAL_WORDMARK.len() <= max_h {
+            art = HADAL_WORDMARK.iter().map(|l| (*l).to_string()).collect();
+            wordmark = true;
+        }
+    }
+    let art_h = (art.len() as u16).min(area.height);
+    let top = area.height.saturating_sub(art_h.saturating_add(3)) / 2;
+    let art_rect = Rect {
+        x: area.x,
+        y: area.y.saturating_add(top),
+        width: area.width,
+        height: art_h,
+    };
+    let hint_y = art_rect.y.saturating_add(art_rect.height);
+    let hints = Rect {
+        x: area.x,
+        y: hint_y,
+        width: area.width,
+        height: (area.y + area.height).saturating_sub(hint_y),
+    };
+    (art, art_rect, hints, wordmark)
+}
+
+fn draw_splash(frame: &mut Frame<'_>, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (art, art_rect, hints, wordmark) = splash_layout(area);
+    if !art.is_empty() && art_rect.height > 0 {
+        let art_w = art.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let pad = (area.width as usize).saturating_sub(art_w) / 2;
+        let indent = " ".repeat(pad);
+        let style = if wordmark {
+            Style::default().fg(palette::ACCENT)
+        } else {
+            Style::default()
+        };
+        let lines: Vec<Line> = art
+            .iter()
+            .map(|row| Line::from(Span::styled(format!("{indent}{row}"), style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), art_rect);
+    }
+    if hints.height > 0 {
+        let mut text = Text::default();
+        text.lines.push(Line::from(""));
+        if area.width >= 56 {
+            text.lines.push(Line::from(vec![
+                Span::styled(
+                    "hadal",
+                    Style::default()
+                        .fg(palette::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " · inflated and ready  ·  type below, or ",
+                    Style::default().fg(palette::MUTED),
+                ),
+                Span::styled("/help", Style::default().fg(palette::ACCENT)),
+                Span::styled(" for commands", Style::default().fg(palette::MUTED)),
+            ]));
+            text.lines.push(Line::from(Span::styled(
+                "hover the context ring · click approval ▾ to switch",
+                Style::default().fg(palette::MUTED),
+            )));
+        } else {
+            text.lines.push(Line::from(vec![
+                Span::styled(
+                    "hadal",
+                    Style::default()
+                        .fg(palette::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · type ", Style::default().fg(palette::MUTED)),
+                Span::styled("/help", Style::default().fg(palette::ACCENT)),
+            ]));
+            text.lines.push(Line::from(Span::styled(
+                "click approval ▾",
+                Style::default().fg(palette::MUTED),
+            )));
+        }
+        frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), hints);
+    }
+}
+
+/// One transcript line for a tool call: its name and what it acts on.
+fn tool_line(name: &str, args: &serde_json::Value) -> String {
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let subject = match (text("command"), text("url"), text("query"), text("path")) {
+        (Some(command), ..) => command.to_string(),
+        (_, Some(url), ..) => url.to_string(),
+        (_, _, Some(query), path) => {
+            format!(
+                "{query}{}",
+                path.map(|p| format!(" in {p}")).unwrap_or_default()
+            )
+        }
+        (.., Some(path)) => path.to_string(),
+        _ if args.as_object().is_none_or(|o| o.is_empty()) => String::new(),
+        _ => args.to_string(),
+    };
+    format!("{name}  {}", truncate(subject.trim(), 360))
+}
+
+/// Every argument of a tool call, laid out to be read before approving it.
+fn call_details(args: &serde_json::Value) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    add_details(&mut out, args, "");
     out
+}
+
+fn add_details(out: &mut Vec<Line<'static>>, value: &serde_json::Value, indent: &str) {
+    let Some(object) = value.as_object() else {
+        out.extend(split_rows(&format!("{indent}{value}"), Style::default()));
+        return;
+    };
+    // The command or target first, then whatever goes into it.
+    let lead = ["command", "path", "method", "url", "old_text"];
+    let first = lead.iter().filter_map(|k| object.get_key_value(*k));
+    let rest = object.iter().filter(|(k, _)| !lead.contains(&k.as_str()));
+    for (key, value) in first.chain(rest) {
+        let sign = match key.as_str() {
+            "old_text" => Some("- "),
+            "new_text" => Some("+ "),
+            _ => None,
+        };
+        match (value, sign) {
+            (serde_json::Value::String(text), Some(sign)) => {
+                for line in text.lines() {
+                    let style = Style::default().fg(palette::MUTED);
+                    let style = if sign == "+ " {
+                        Style::default()
+                    } else {
+                        style
+                    };
+                    out.extend(split_rows(&format!("{indent}{sign}{line}"), style));
+                }
+            }
+            (serde_json::Value::String(text), None) if key == "command" => {
+                out.extend(split_rows(&format!("{indent}$ {text}"), Style::default()));
+            }
+            (serde_json::Value::String(text), None) if text.contains('\n') => {
+                out.extend(split_rows(&format!("{indent}{key}:"), Style::default()));
+                let body = text.lines().map(|l| format!("{indent}  {l}"));
+                out.extend(split_rows(
+                    &body.collect::<Vec<_>>().join("\n"),
+                    Style::default(),
+                ));
+            }
+            (serde_json::Value::String(text), None) => {
+                out.extend(split_rows(
+                    &format!("{indent}{key}: {text}"),
+                    Style::default(),
+                ));
+            }
+            (serde_json::Value::Array(items), _) => {
+                out.extend(split_rows(&format!("{indent}{key}:"), Style::default()));
+                for item in items {
+                    add_details(out, item, &format!("{indent}  "));
+                }
+            }
+            _ => out.extend(split_rows(
+                &format!("{indent}{key}: {value}"),
+                Style::default(),
+            )),
+        }
+    }
+}
+
+fn pasted_image_path(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\n') {
+        return None;
+    }
+    let quoted =
+        (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''));
+    let inner = if quoted && t.len() >= 2 {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
+    // Unquoted prose that happens to end in .png is still prose.
+    if !quoted && inner.contains(char::is_whitespace) {
+        return None;
+    }
+    let ext = Path::new(inner)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        Some(inner.to_string())
+    } else {
+        None
+    }
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -2954,6 +7699,12 @@ fn truncate(s: &str, n: usize) -> String {
         }
         format!("{}…", &s[..end])
     }
+}
+
+/// One measured width rule for every footer chip: brackets, one space, arrow.
+/// No interior padding, so `[Low ▾]` and `[High ▾]` never look different.
+fn chip(label: &str) -> String {
+    format!("[{label} ▾]")
 }
 
 fn fmt_tokens(n: u64) -> String {
@@ -2971,13 +7722,60 @@ fn short_id(id: &Uuid) -> String {
 }
 
 fn display_path(ws: &Path) -> String {
-    let s = ws.to_string_lossy().to_string();
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(rest) = s.strip_prefix(&home)
-    {
-        return format!("~{rest}");
+    // Windows canonicalize returns `\\?\C:\...`; strip the verbatim prefix so
+    // home-relative shortening works and the footer never shows `//?/C:/`.
+    let text = ws.to_string_lossy().to_string();
+    let ws_norm = text.strip_prefix(r"\\?\").map(std::path::PathBuf::from);
+    let ws = ws_norm.as_deref().unwrap_or(ws);
+    let home = hadal_core::config::home_dir();
+    let hh = hadal_core::config::hadal_home();
+    let clean = |p: &Path| {
+        p.components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                std::path::Component::ParentDir => Some("..".to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    // Hadal home first: `~/.hadal/workspace` reads better than
+    // `~\.hadal/workspace` and must not become `.\.hadal`.
+    if ws == hh || ws.starts_with(&hh) {
+        let rel = ws.strip_prefix(&hh).map(clean).unwrap_or_default();
+        return if rel.is_empty() {
+            "~/.hadal".to_string()
+        } else {
+            format!("~/.hadal/{rel}")
+        };
     }
-    truncate(&s, 42)
+    if ws == home || ws.starts_with(&home) {
+        let rel = ws.strip_prefix(&home).map(clean).unwrap_or_default();
+        return if rel.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rel}")
+        };
+    }
+    // Not under home: keep the drive/root and use forward slashes.
+    ws.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn truncate_left(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let tail: String = chars[chars.len() - (max.saturating_sub(1))..]
+        .iter()
+        .collect();
+    format!("…{tail}")
 }
 
 fn git_branch_of(ws: &Path) -> Option<String> {
@@ -3005,6 +7803,723 @@ fn git_branch_of(ws: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> (App, Terminal<ratatui::backend::TestBackend>) {
+        let dir = std::env::temp_dir().join(format!(
+            "hadal-tui-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = Paths::from_home(dir);
+        paths.ensure().unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "desk".into(),
+            hadal_core::config::ProviderConfig {
+                base_url: "http://127.0.0.1:9911/v1".into(),
+                auth_mode: hadal_core::config::AuthMode::None,
+                default_model: "mock-1".into(),
+                models: vec!["mock-1".into()],
+                ..Default::default()
+            },
+        );
+        cfg.save(&paths).unwrap();
+        let registry =
+            std::sync::Arc::new(hadal_core::provider::ProviderRegistry::from_config(&cfg).unwrap());
+        let store = std::sync::Arc::new(SqliteStore::open_memory().unwrap());
+        let tools = std::sync::Arc::new(hadal_core::tools::default_registry());
+        let ctx = hadal_core::tools::ToolCtx::new(
+            paths.workspace.clone(),
+            Vec::new(),
+            64_000,
+            Duration::from_secs(120),
+            Vec::new(),
+        );
+        let agent = std::sync::Arc::new(Agent::new(
+            registry,
+            store,
+            tools,
+            cfg.agent.clone(),
+            ctx,
+            std::sync::Arc::new(hadal_core::agent::AutoApprover),
+            ("desk".into(), "mock-1".into()),
+        ));
+        let session = {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(agent.create_session("Test"))
+        }
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (approver, mode_handle) = approver_with_mode(tx);
+        let _ = approver;
+        let (bus, _) = tokio::sync::broadcast::channel(8);
+        let mut app = App::new(agent, paths, bus, session, Vec::new(), rx, mode_handle);
+        app.refresh_context_window();
+        let terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        (app, terminal)
+    }
+
+    fn line_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        let mut out = String::new();
+        for x in 0..buffer.area.width {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+        out
+    }
+
+    #[test]
+    fn model_editor_override_beats_detected_and_resets() {
+        let (mut app, _terminal) = test_app();
+        app.editor = EditorState {
+            provider: "desk".into(),
+            model: "mock-1".into(),
+            ..Default::default()
+        };
+        app.editor_set("context_window", Some(512_000));
+        assert_eq!(
+            app.agent
+                .providers
+                .model_meta("desk", "mock-1")
+                .context_window,
+            Some(512_000)
+        );
+        app.editor_set("context_window", None);
+        assert_ne!(
+            app.agent
+                .providers
+                .model_meta("desk", "mock-1")
+                .context_window,
+            Some(512_000)
+        );
+    }
+
+    #[test]
+    fn shell_and_http_switches_reach_the_agent() {
+        let (mut app, _) = test_app();
+        for (key, tool) in [("shell", "shell"), ("http", "http_fetch")] {
+            app.settings_cycle(key);
+            assert!(app.agent.tools.get(tool).is_none(), "{key} off");
+            app.settings_cycle(key);
+            assert!(app.agent.tools.get(tool).is_some(), "{key} on");
+            app.settings_cycle(key);
+            app.settings_reset(key);
+            assert!(app.agent.tools.get(tool).is_some(), "{key} reset");
+        }
+    }
+
+    #[test]
+    fn tabs_keep_separate_transcripts() {
+        let (mut app, _terminal) = test_app();
+        let first = app.session.id;
+        app.push("user", "first tab text");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let second = rt.block_on(app.agent.create_session("Second")).unwrap();
+        app.open_tab(second.clone());
+        assert!(!app.switch_to(second.id));
+        app.push("user", "second tab text");
+        assert!(app.switch_to(first));
+        let text: Vec<&str> = app.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(text.contains(&"first tab text"));
+        assert!(!text.contains(&"second tab text"));
+    }
+
+    #[test]
+    fn models_dialog_covers_the_splash() {
+        let (mut app, mut terminal) = test_app();
+        app.open_dialog(Dialog::Models, "");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let geo = crate::picker::geometry(Rect::new(0, 0, 80, 24));
+        for y in geo.panel.y..geo.panel.y + geo.panel.height {
+            for x in geo.panel.x..geo.panel.x + geo.panel.width {
+                let sym = buf[(x, y)].symbol();
+                assert!(
+                    !matches!(sym, "▀" | "▄" | "█"),
+                    "splash glyph {sym:?} at ({x},{y}) inside the panel"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_replies_end_on_screen_at_every_size() {
+        for (w, h) in [(80u16, 24u16), (100, 30), (120, 40)] {
+            for bytes in [4_000usize, 25_600] {
+                let (mut app, mut terminal) = test_app();
+                terminal.backend_mut().resize(w, h);
+                terminal.resize(Rect::new(0, 0, w, h)).unwrap();
+                app.push("user", "count this");
+                let mut body = "lorem ipsum dolor sit amet ".repeat(bytes / 25 + 1);
+                body.push_str("HB3999 FINAL-MARKER");
+                app.push("assistant", body);
+                terminal.draw(|f| app.draw(f)).unwrap();
+                let buf = terminal.backend().buffer();
+                let all: Vec<String> = (0..h).map(|y| line_text(buf, y)).collect();
+                assert!(
+                    all.iter().any(|l| l.contains("FINAL-MARKER")),
+                    "end marker off screen at {w}x{h}, {bytes} bytes: {all:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_scroll_holds_until_the_bottom() {
+        let (mut app, mut terminal) = test_app();
+        let mut body = "line ".repeat(2000);
+        body.push_str("FINAL-MARKER");
+        app.push("assistant", body);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.follow_bottom);
+        app.scroll_chat_page(-1);
+        assert!(!app.follow_bottom, "page up must stop following");
+        app.scroll_chat_page(1);
+        app.scroll_chat_page(1);
+        app.scroll_chat(u16::MAX as isize);
+        assert!(app.follow_bottom, "reaching the bottom resumes following");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let all: Vec<String> = (0..24).map(|y| line_text(buf, y)).collect();
+        assert!(all.iter().any(|l| l.contains("FINAL-MARKER")));
+    }
+
+    #[test]
+    #[ignore = "manual timing probe"]
+    fn key_echo_median_at_4k() {
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let (mut app, mut terminal) = test_app();
+            terminal.backend_mut().resize(w, h);
+            terminal.resize(Rect::new(0, 0, w, h)).unwrap();
+            app.lines.clear();
+            for i in 0..4000usize {
+                app.push(
+                    if i % 2 == 0 { "assistant" } else { "tool" },
+                    format!("entry {i} with some ordinary reply text"),
+                );
+            }
+            let mut samples: Vec<f64> = Vec::new();
+            for _ in 0..40 {
+                app.input.push('x');
+                app.cursor = app.input.chars().count();
+                let t = Instant::now();
+                terminal.draw(|f| app.draw(f)).unwrap();
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            eprintln!("key echo median {w}x{h}: {median:.2} ms (4k history)");
+        }
+    }
+
+    fn screen(terminal: &Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_result_sits_under_its_call_and_says_something() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("tool", "shell  echo hi");
+        app.push(
+            "tool-result",
+            "exit_code: 0\nduration_ms: 3\n--- stdout ---\nhi\n",
+        );
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows = screen(&terminal);
+        let call = rows
+            .iter()
+            .position(|r| r.contains("shell  echo hi"))
+            .unwrap();
+        assert!(rows[call + 1].contains("▸ hi"), "{}", rows[call + 1]);
+    }
+
+    #[test]
+    fn tool_calls_read_as_text_not_json() {
+        let args = serde_json::json!({"command": "echo hi"});
+        assert_eq!(tool_line("shell", &args), "shell  echo hi");
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_text": "one", "new_text": "two"}],
+        });
+        assert_eq!(tool_line("apply_patch", &args), "apply_patch  a.txt");
+        let shown: Vec<String> = call_details(&args).iter().map(|l| l.to_string()).collect();
+        assert_eq!(shown, ["path: a.txt", "edits:", "  - one", "  + two"]);
+    }
+
+    #[test]
+    fn finishing_a_turn_keeps_what_its_events_put_on_screen() {
+        let (mut app, _) = test_app();
+        app.lines.clear();
+        app.push("assistant", "the reply");
+        app.push("system", "done · 5ms");
+        let sid = app.session.id;
+        let rt = test_runtime();
+        rt.block_on(app.finalize_tab(sid, false, None));
+        rt.block_on(app.finalize_tab(sid, false, Some("boom".into())));
+        let lines: Vec<_> = app.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ["the reply", "done · 5ms", "boom"]);
+    }
+
+    #[test]
+    fn newlines_and_indentation_survive_in_the_transcript() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("user", "u-first\nu-second");
+        app.push("assistant", "alpha\n\n\tbravo");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows = screen(&terminal);
+        let row = |word: &str| rows.iter().position(|r| r.contains(word)).unwrap();
+        assert_eq!(row("u-second"), row("u-first") + 1);
+        assert_eq!(row("bravo"), row("alpha") + 2);
+        assert!(rows[row("bravo")].contains("    bravo"));
+    }
+
+    #[test]
+    fn a_streaming_reply_stays_pinned_to_its_last_line() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("assistant-stream", "line 0");
+        for i in 1..300 {
+            let text = &mut app.lines.back_mut().unwrap().text;
+            if i % 5 == 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!("\nline {i}"));
+            if i % 7 == 0 {
+                text.push_str(&" long words that wrap".repeat(12));
+            }
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
+        assert!(screen(&terminal).iter().any(|r| r.contains("line 299")));
+        // Measuring only the new lines gives the same total as measuring all.
+        let incremental = app.wrap_cache.borrow().total;
+        app.wrap_cache.borrow_mut().clear();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.wrap_cache.borrow().total, incremental);
+    }
+
+    #[test]
+    #[ignore = "manual timing probe"]
+    fn long_reply_draw_cost() {
+        let (mut app, mut terminal) = test_app();
+        for paragraphs in [50usize, 250, 1000] {
+            app.lines.clear();
+            app.wrap_cache.borrow_mut().clear();
+            let block = "Some ordinary reply text with `code` and a few more words to wrap.\n\n```rust\nlet x = 1;\n```\n\n";
+            app.push("assistant-stream", block.repeat(paragraphs));
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let mut samples = Vec::new();
+            for _ in 0..20 {
+                app.lines.back_mut().unwrap().text.push_str(" more");
+                let t = Instant::now();
+                terminal.draw(|f| app.draw(f)).unwrap();
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            let bytes = app.lines.back().unwrap().text.len();
+            println!("streaming draw, {bytes} bytes: {:.2} ms", samples[10]);
+        }
+    }
+
+    #[test]
+    fn idle_never_requests_a_tick() {
+        let (mut app, mut terminal) = test_app();
+        app.busy = false;
+        app.turn_started = None;
+        app.pending_approval = None;
+        assert!(!app.needs_tick(), "idle must not tick");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.push("assistant", "hello");
+        assert!(!app.needs_tick(), "finishing a reply returns to idle");
+        app.busy = true;
+        app.turn_started = Some(Instant::now());
+        assert!(app.needs_tick(), "active turn advances its clock");
+    }
+
+    fn assert_no_green(buf: &ratatui::buffer::Buffer, what: &str) {
+        let banned = [
+            Color::Green,
+            Color::LightGreen,
+            Color::Yellow,
+            Color::LightYellow,
+            Color::Red,
+            Color::LightRed,
+        ];
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let fg = buf[(x, y)].fg;
+                assert!(
+                    !banned.contains(&fg),
+                    "{what}: banned colour {fg:?} at ({x},{y})"
+                );
+                if let Color::Rgb(r, g, b) = fg {
+                    assert!(
+                        !(g > r + 16 && g > b + 16),
+                        "{what}: green tint at ({x},{y})"
+                    );
+                    assert!(
+                        !(r > 160 && g > 160 && b < 80),
+                        "{what}: lime tint at ({x},{y})"
+                    );
+                }
+                let bg = buf[(x, y)].bg;
+                if let Color::Rgb(r, g, b) = bg {
+                    assert!(
+                        !(g > r + 16 && g > b + 16),
+                        "{what}: green background at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_has_no_green_on_any_screen() {
+        let (mut app, mut terminal) = test_app();
+        app.push("user", "hello");
+        app.push("cmd", "/doctor ok");
+        app.push("error", "something failed");
+        app.push("assistant", "reply body stays high contrast");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_no_green(terminal.backend().buffer(), "transcript");
+
+        app.open_dialog(Dialog::Models, "");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_no_green(terminal.backend().buffer(), "models picker");
+
+        app.close_dialog();
+        app.start_settings();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_no_green(terminal.backend().buffer(), "settings");
+    }
+
+    #[test]
+    fn resumed_session_shows_the_last_id() {
+        let (mut app, mut terminal) = test_app();
+        // Leftover offset from the previous session (the old bug).
+        app.scroll = 2010;
+        app.follow_bottom = true;
+        app.lines.clear();
+        app.wrap_cache.borrow_mut().clear();
+        app.push("user", "old turn");
+        app.push("assistant", "HB2010");
+        for i in 0..300 {
+            app.push("assistant", format!("filler reply {i}"));
+        }
+        app.push("user", "new turn");
+        app.push("assistant", "HB3999");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let all: Vec<String> = (0..24).map(|y| line_text(buf, y)).collect();
+        assert!(
+            all.iter().any(|l| l.contains("HB3999")),
+            "last message not shown on resume: {all:?}"
+        );
+        assert!(
+            !all.iter().any(|l| l.contains("HB2010")),
+            "stale first message still on screen: {all:?}"
+        );
+    }
+
+    #[test]
+    fn status_rows_are_clean_at_80_columns() {
+        let (mut app, mut terminal) = test_app();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let all: Vec<String> = (0..24).map(|y| line_text(buf, y)).collect();
+        let chip_row = all
+            .iter()
+            .find(|l| l.contains("[desk/mock-1"))
+            .cloned()
+            .expect("model chip missing");
+        assert!(
+            chip_row.contains("[Auto"),
+            "effort chip missing: {chip_row:?}"
+        );
+        assert!(
+            !all.iter().any(|l| l.contains("~/.hadal ·")),
+            "session id leaked"
+        );
+        assert!(
+            !chip_row.contains("ready"),
+            "footer duplicates header state"
+        );
+        assert!(
+            !chip_row.contains("cache"),
+            "empty cache in footer: {chip_row:?}"
+        );
+        // Chips and approval fit inside the terminal.
+        let m = app.model_rect.borrow().unwrap();
+        let e = app.effort_rect.borrow().unwrap();
+        let a = app.approval_rect.borrow().unwrap();
+        assert!(m.x + m.width <= 80);
+        assert!(e.x + e.width <= 80);
+        assert!(a.x + a.width <= 80);
+        assert!(m.x + m.width <= e.x, "model chip overlaps effort chip");
+        assert!(e.x + e.width <= a.x, "effort chip overlaps approval chip");
+    }
+
+    #[test]
+    fn full_app_draws_at_every_size() {
+        for (w, h) in [
+            (80u16, 24u16),
+            (100, 30),
+            (120, 40),
+            (60, 20),
+            (100, 12),
+            (100, 11),
+            (60, 8),
+        ] {
+            let (mut app, mut terminal) = test_app();
+            terminal.backend_mut().resize(w, h);
+            terminal.resize(Rect::new(0, 0, w, h)).unwrap();
+            // Three tabs: the strip plus its spacer eats two body rows.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            for name in ["Second", "Third"] {
+                let s = rt.block_on(app.agent.create_session(name)).unwrap();
+                app.open_tab(s);
+            }
+            // Splash first: the first frame of a fresh session is the risky one.
+            terminal
+                .draw(|f| app.draw(f))
+                .unwrap_or_else(|e| panic!("splash draw failed at {w}x{h}: {e}"));
+            app.push("user", "hello");
+            app.push("assistant", "reply");
+            terminal
+                .draw(|f| app.draw(f))
+                .unwrap_or_else(|e| panic!("draw failed at {w}x{h}: {e}"));
+        }
+    }
+
+    #[test]
+    fn tabs_close_and_restore_keep_one_session() {
+        let (mut app, _terminal) = test_app();
+        let first = app.session.id.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let second = rt.block_on(app.agent.create_session("Second")).unwrap();
+        app.open_tab(second.clone());
+        let _ = app.switch_to(second.id);
+        assert_eq!(app.tabs.len(), 2);
+
+        // Ctrl+W closes the active tab and switches to the neighbour.
+        assert!(app.close_tab());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.closed_tabs.len(), 1);
+        assert_eq!(app.session.id, first);
+
+        // Ctrl+Shift+T restores it as the active tab.
+        app.restore_tab();
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.session.id, second.id);
+        assert!(app.closed_tabs.is_empty());
+
+        // The last tab is never closed.
+        assert!(app.close_tab());
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.close_tab(), "last tab must stay open");
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn tab_strip_is_accented_with_a_blank_spacer() {
+        let (mut app, mut terminal) = test_app();
+        app.config.ui.overrides.tabs = Some("on".into());
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let lines: Vec<String> = (0..24).map(|y| line_text(buf, y)).collect();
+        assert!(
+            lines[0].contains("Test"),
+            "tab strip missing title: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].trim().is_empty(),
+            "no blank row under the strip: {:?}",
+            lines[1]
+        );
+        assert!(
+            !lines[2].contains("Test"),
+            "header repeats the tab title: {:?}",
+            lines[2]
+        );
+        // Selected tab is cyan text, never a reversed/filled slab.
+        let x = lines[0].find("Test").unwrap() as u16;
+        let cell = &buf[(x, 0)];
+        assert_eq!(cell.fg, palette::ACCENT, "selected tab is not the accent");
+        assert!(
+            !cell.modifier.contains(Modifier::REVERSED),
+            "tab chip is a solid slab"
+        );
+        assert_eq!(cell.bg, Color::Reset, "tab chip paints a background");
+    }
+
+    #[test]
+    fn effort_chips_use_one_width_rule() {
+        let (mut app, mut terminal) = test_app();
+        app.editor = EditorState {
+            provider: "desk".into(),
+            model: "mock-1".into(),
+            ..Default::default()
+        };
+        app.editor_set("supports_effort", Some(1));
+        for (effort, label) in [
+            (Effort::Auto, "Auto"),
+            (Effort::Off, "Off"),
+            (Effort::Low, "Low"),
+            (Effort::Medium, "Medium"),
+            (Effort::High, "High"),
+            (Effort::Max, "Max"),
+        ] {
+            app.session.effort = effort;
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let row = (0..24)
+                .map(|y| line_text(buf, y))
+                .find(|l| l.contains("[desk/mock-1"))
+                .expect("model chip missing");
+            let want = chip(label);
+            assert!(row.contains(&want), "{label}: {:?} missing {want:?}", row);
+            assert!(
+                !row.contains(&format!("[{label}  ")),
+                "{label}: interior padding in {:?}",
+                row
+            );
+            let m = app.model_rect.borrow().unwrap();
+            let e = app.effort_rect.borrow().unwrap();
+            assert_eq!(
+                e.width as usize,
+                want.chars().count(),
+                "{label}: chip width"
+            );
+            assert_eq!(e.x, m.x + m.width + 1, "{label}: chip gap is not one cell");
+        }
+    }
+
+    #[test]
+    fn long_model_and_effort_chips_fit_80_columns() {
+        let (mut app, mut terminal) = test_app();
+        let provider = "provider-with-a-long-name";
+        let model = "model-with-a-very-long-context-id-128k-preview";
+        app.session.provider = provider.into();
+        app.session.model = model.into();
+        app.editor = EditorState {
+            provider: provider.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        app.editor_set("supports_effort", Some(1));
+        app.session.effort = Effort::Max;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = (0..24)
+            .map(|y| line_text(buf, y))
+            .find(|l| l.contains("[provider-with"))
+            .expect("model chip missing");
+        assert!(row.contains(&chip("Max")), "effort chip missing: {row:?}");
+        assert!(!row.contains("  ▾"), "double space in chips: {row:?}");
+        let m = app.model_rect.borrow().unwrap();
+        let e = app.effort_rect.borrow().unwrap();
+        let a = app.approval_rect.borrow().unwrap();
+        assert!(m.x + m.width <= e.x, "model overlaps effort");
+        assert!(e.x + e.width <= a.x, "effort overlaps approval");
+        assert!(m.x + m.width <= 80 && e.x + e.width <= 80 && a.x + a.width <= 80);
+        assert!(m.width >= 8, "model chip got squeezed away: {}", m.width);
+    }
+
+    #[test]
+    fn zero_state_hides_empty_stats() {
+        let (mut app, mut terminal) = test_app();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let all: Vec<String> = (0..24).map(|y| line_text(buf, y)).collect();
+        let text = all.join("\n");
+        assert!(!text.contains("cache"), "cache shown with no usage");
+        assert!(!text.contains("tok/s"), "TPS shown while idle");
+        assert!(!text.contains("R0"), "raw cached counter shown");
+        assert!(
+            app.ring_rect.borrow().is_none(),
+            "zero context ring still paints"
+        );
+        assert!(!text.contains("0%"), "zero context percent shown");
+
+        // A session that drops back to zero must clear the old hit rect.
+        app.ctx_window = 1_000;
+        app.total_in = 5;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.ring_rect.borrow().is_some(), "ring hidden while in use");
+        app.total_in = 0;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(
+            app.ring_rect.borrow().is_none(),
+            "stale ring rect survived a zero session"
+        );
+    }
+
+    #[test]
+    fn picker_rows_fit_and_last_row_is_hittable() {
+        use crate::picker::{Row, View};
+        let rows: Vec<Row> = (0..120)
+            .map(|i| {
+                Row::item(
+                    format!("vendor/model-{i}-long-context"),
+                    format!("provider-{i}"),
+                    (format!("provider-{i}"), format!("model-{i}")),
+                    i == 4,
+                )
+            })
+            .collect();
+        for (w, h) in [(80u16, 24u16), (100, 30), (120, 40)] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let mut last: Option<Rect> = None;
+            terminal
+                .draw(|f| {
+                    let view = View {
+                        title: "Select model",
+                        query: "",
+                        placeholder: "Search models",
+                        rows: &rows,
+                        index: rows.len() - 1,
+                        scroll: rows.len() - 1,
+                        detail: "provider-119/model-119    120/120",
+                        footer: &["ctrl+a connect", "ctrl+f favorite", "enter select"],
+                        error: None,
+                    };
+                    last = crate::picker::draw(f, f.area(), &view)
+                        .get(rows.len() - 1)
+                        .copied()
+                        .flatten();
+                })
+                .unwrap();
+            assert!(last.is_some(), "last row is not hittable at {w}x{h}");
+        }
+    }
+    use ratatui::backend::TestBackend;
+    #[test]
+    fn display_path_hides_verbatim_prefix_and_left_truncates() {
+        let p = display_path(Path::new(r"\\?\C:\Users\someone\project"));
+        assert!(!p.contains("//?/"), "{p}");
+        assert!(p.ends_with("project"));
+        assert_eq!(truncate_left("abcdef", 4), "…def");
+    }
+
     #[test]
     fn cursor_helpers() {
         assert_eq!(char_byte_at("a🐡b", 1), 1);
@@ -3021,7 +8536,7 @@ mod tests {
         assert_eq!(fmt_tokens(1_200_000), "1.2M");
     }
     #[test]
-    fn approval_parse_modes() {
+    fn approval_parse() {
         assert_eq!(ApprovalChoice::parse("smart"), Some(ApprovalChoice::Smart));
         assert_eq!(
             ApprovalChoice::parse("full access"),
@@ -3031,43 +8546,692 @@ mod tests {
             ApprovalChoice::parse("always-ask"),
             Some(ApprovalChoice::Ask)
         );
-        assert_eq!(ApprovalChoice::Full.label(), "Full Access");
     }
     #[test]
-    fn puffer_scale_preserves_aspect_and_fits() {
-        for (mw, mh) in [
-            (200usize, 60usize),
-            (120, 40),
-            (86, 33),
-            (80, 24),
-            (40, 20),
-            (20, 10),
-        ] {
-            let out = scaled_puffer(mw, mh);
-            assert!(!out.is_empty(), "empty at {mw}x{mh}");
+    fn puffer_masks_keep_cell_aspect_and_never_upscale() {
+        // Half-block masks are built for 1x2 cells: width / rows ~= 2.36.
+        for mask in PUFFER_MASKS {
+            let w = mask.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            let h = mask.len();
+            assert!(w > 0 && h > 0, "empty mask");
+            let ratio = w as f64 / h as f64;
             assert!(
-                out.len() <= mh + 1,
-                "too tall at {mw}x{mh}: {} rows",
-                out.len()
-            );
-            let w = out.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-            assert!(w <= mw, "too wide at {mw}x{mh}: {w}");
-            // aspect preserved: out_w/out_h ~= src_w/src_h within 25%
-            let sw = PUFFER_ART
-                .iter()
-                .map(|l| l.chars().count())
-                .max()
-                .unwrap_or(0) as f64;
-            let sh = PUFFER_ART.len() as f64;
-            let ratio = (w as f64 / out.len() as f64) / (2.0 * sw / sh);
-            assert!(
-                (0.75..=1.3).contains(&ratio),
-                "aspect warped at {mw}x{mh}: ratio {ratio:.2}"
+                (2.2..=2.6).contains(&ratio),
+                "mask {w}x{h} warps cells: {ratio:.2}"
             );
         }
+        // The biggest terminal still gets the natural 78-column art, never more.
+        for (mw, mh) in [(78usize, 33usize), (120, 40), (200, 60), (500, 500)] {
+            let out = splash_art(mw, mh);
+            assert!(!out.is_empty(), "no art at {mw}x{mh}");
+            let w = out.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            assert!(w <= mw, "too wide at {mw}x{mh}: {w}");
+            assert!(out.len() <= mh, "too tall at {mw}x{mh}: {} rows", out.len());
+            assert!(w <= 78, "upscaled past natural size at {mw}x{mh}: {w}");
+        }
     }
+
+    #[test]
+    fn puffer_steps_down_on_small_terminals() {
+        // Pane sizes the app hands the splash at these terminal sizes.
+        let cases = [
+            ((78usize, 17usize), (30usize, 13usize)),
+            ((98, 23), (44, 19)),
+            ((86, 33), (68, 29)),
+            ((166, 53), (78, 33)),
+        ];
+        for ((pw, ph), (want_w, want_h)) in cases {
+            let out = splash_art(pw - 1, ph - 3);
+            let w = out.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            assert_eq!(
+                (w, out.len()),
+                (want_w, want_h),
+                "wrong tier at pane {pw}x{ph}"
+            );
+        }
+        assert!(splash_art(17, 14).is_empty(), "tiny pane should fall back");
+    }
+
+    fn fish_rows(width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_splash(f, f.area())).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn is_fish(sym: &str) -> bool {
+        matches!(sym, "█" | "▀" | "▄")
+    }
+
+    fn fish_bounds(rows: &[String]) -> Option<(usize, usize, usize, usize)> {
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        let mut found = false;
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                if is_fish(&ch.to_string()) {
+                    found = true;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        found.then_some((min_x, max_x, min_y, max_y))
+    }
+
+    #[test]
+    fn splash_renders_centred_at_standard_sizes() {
+        // Body-pane sizes at 80x24, 100x30, 120x40 and 200x60.
+        let cases = [
+            ((78u16, 17u16), (30usize, 13usize)),
+            ((98, 23), (44, 19)),
+            ((86, 33), (68, 29)),
+            ((166, 53), (78, 33)),
+        ];
+        for ((w, h), (art_w, art_h)) in cases {
+            let rows = fish_rows(w, h);
+            let (min_x, max_x, min_y, max_y) =
+                fish_bounds(&rows).unwrap_or_else(|| panic!("no fish at {w}x{h}"));
+            assert_eq!(
+                (max_x - min_x + 1, max_y - min_y + 1),
+                (art_w, art_h),
+                "wrong art box at {w}x{h}"
+            );
+            let left = min_x;
+            let right = w as usize - 1 - max_x;
+            assert!(
+                left.abs_diff(right) <= 1,
+                "not horizontally centred at {w}x{h}: {left} vs {right}"
+            );
+            // artwork plus blank and two hint rows is centred vertically too
+            let group_top = min_y;
+            let group_bottom = (h as usize).saturating_sub(max_y + 4);
+            assert!(
+                group_top.abs_diff(group_bottom) <= 1,
+                "not vertically centred at {w}x{h}: {group_top} vs {group_bottom}"
+            );
+            let below = rows
+                .iter()
+                .skip(max_y + 1)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                below.contains("hadal"),
+                "hint missing below the fish at {w}x{h}"
+            );
+            assert!(below.contains("/help"), "/help hint missing at {w}x{h}");
+            // every art row starts at the same block x, so the outline never drifts
+            let art = splash_art(w.saturating_sub(1) as usize, h.saturating_sub(3) as usize);
+            let art_w = art.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            let pad = (w as usize).saturating_sub(art_w) / 2;
+            for (i, line) in art.iter().enumerate() {
+                let indent = line.chars().take_while(|c| *c == ' ').count();
+                let expected = pad + indent;
+                let actual = rows[min_y + i]
+                    .chars()
+                    .position(|c| is_fish(&c.to_string()))
+                    .unwrap_or(expected);
+                assert_eq!(actual, expected, "row {i} shifted at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn wordmark_fallback_renders_and_clears_the_editor() {
+        // 60 columns is narrower than the puffer's smallest mask width at
+        // this height, so the block wordmark is used instead.
+        let rows = fish_rows(60, 10);
+        let (min_x, max_x, min_y, max_y) =
+            fish_bounds(&rows).unwrap_or_else(|| panic!("no wordmark at 60x10"));
+        assert_eq!(
+            (max_x - min_x + 1, max_y - min_y + 1),
+            (45, 5),
+            "wordmark cropped"
+        );
+        let below = rows
+            .iter()
+            .skip(max_y + 1)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(below.contains("hadal"), "wordmark hint line missing");
+        assert!(below.contains("/help"), "/help hint missing");
+
+        // Same fallback inside a body pane with an editor below it.
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_splash(
+                    f,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 80,
+                        height: 10,
+                    },
+                );
+                f.render_widget(
+                    Paragraph::new("> "),
+                    Rect {
+                        x: 0,
+                        y: 10,
+                        width: 80,
+                        height: 3,
+                    },
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 10..14u16 {
+            for x in 0..80u16 {
+                assert!(
+                    !is_fish(buf[(x, y)].symbol()),
+                    "wordmark overlapped the editor at y={y}"
+                );
+            }
+        }
+        assert!(buf[(0, 10)].symbol().contains('>'), "editor not drawn");
+    }
+
+    #[test]
+    fn splash_tiny_terminal_uses_wordmark_and_resize_refits() {
+        let rows = fish_rows(18, 17);
+        assert!(fish_bounds(&rows).is_none(), "tiny pane still drew art");
+        let text = rows.join(" ");
+        assert!(text.contains("hadal"), "wordmark missing on tiny pane");
+        assert!(text.contains("/help"), "/help hint missing on tiny pane");
+
+        let backend = TestBackend::new(86, 33);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_splash(f, f.area())).unwrap();
+        terminal.backend_mut().resize(78, 17);
+        terminal.resize(Rect::new(0, 0, 78, 17)).unwrap();
+        terminal.draw(|f| draw_splash(f, f.area())).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..17)
+            .map(|y| {
+                (0..78)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let (min_x, max_x, min_y, max_y) = fish_bounds(&rows).expect("no fish after resize");
+        assert_eq!(
+            (max_x - min_x + 1, max_y - min_y + 1),
+            (30, 13),
+            "resize did not refit"
+        );
+    }
+
+    #[test]
+    fn splash_stays_inside_its_pane() {
+        // Wide layout: body pane 86 wide, then a 32-column sidebar and an editor strip.
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let body = Rect {
+                    x: 1,
+                    y: 1,
+                    width: 86,
+                    height: 33,
+                };
+                draw_splash(f, body);
+                let sidebar = Rect {
+                    x: 87,
+                    y: 1,
+                    width: 32,
+                    height: 33,
+                };
+                f.render_widget(Paragraph::new("side"), sidebar);
+                let editor = Rect {
+                    x: 1,
+                    y: 34,
+                    width: 118,
+                    height: 3,
+                };
+                f.render_widget(Paragraph::new("> "), editor);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..40u16 {
+            for x in 0..120u16 {
+                let sym = buf[(x, y)].symbol();
+                if is_fish(sym) {
+                    assert!(x >= 1 && x < 87, "fish leaked into sidebar at x={x}");
+                    assert!(y >= 1 && y < 34, "fish leaked into editor at y={y}");
+                }
+            }
+        }
+        assert!(buf[(87, 1)].symbol().contains('s'), "sidebar not drawn");
+    }
+
+    #[test]
+    #[ignore = "manual timing probe"]
+    fn streaming_append_cost() {
+        let delta = "abcd";
+        let n = 4096;
+        let start = std::time::Instant::now();
+        let mut old = String::new();
+        for _ in 0..n {
+            old.push_str(delta);
+            std::hint::black_box(old.clone());
+        }
+        let old_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let start = std::time::Instant::now();
+        let mut new = String::new();
+        for _ in 0..n {
+            new.push_str(delta);
+        }
+        std::hint::black_box(&new);
+        let new_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("stream append: old {old_ms:.3} ms, new {new_ms:.3} ms for {n} deltas");
+        assert!(new_ms < old_ms, "append did not beat the prefix clone");
+    }
+
     #[test]
     fn fmt_tokens_large() {
         assert_eq!(fmt_tokens(1_500_000), "1.5M");
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Create sessions, open each as a tab and refresh the sidebar list.
+    fn seed_sessions(app: &mut App, names: &[&str]) -> Vec<Uuid> {
+        let rt = test_runtime();
+        let mut ids = vec![app.session.id];
+        for name in names {
+            let s = rt.block_on(app.agent.create_session(name)).unwrap();
+            ids.push(s.id);
+            app.open_tab(s);
+        }
+        app.sessions = rt
+            .block_on(app.agent.store.list_sessions(50))
+            .unwrap_or_default();
+        ids
+    }
+
+    fn draw_at(
+        app: &mut App,
+        terminal: &mut Terminal<ratatui::backend::TestBackend>,
+        w: u16,
+        h: u16,
+    ) {
+        terminal.backend_mut().resize(w, h);
+        terminal.resize(Rect::new(0, 0, w, h)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+    }
+
+    #[test]
+    fn click_plus_opens_a_tab_at_80x24() {
+        let (mut app, mut terminal) = test_app();
+        seed_sessions(&mut app, &["Second", "Third"]);
+        draw_at(&mut app, &mut terminal, 80, 24);
+
+        let plus = app.plus_rect.borrow().expect("add-tab button has no rect");
+        assert_eq!(plus.width, 3, "hit area must include one cell of padding");
+        assert!(plus.x + plus.width <= 80, "plus must fit 80 columns");
+
+        let before = app.tabs.len();
+        assert!(
+            app.click_tab_strip(plus.x, plus.y),
+            "click on + not consumed"
+        );
+        let action = app
+            .pending_action
+            .take()
+            .expect("click on + queued no action");
+        assert_eq!(action, "/new");
+        test_runtime().block_on(app.run_action(&action));
+        assert_eq!(app.tabs.len(), before + 1, "click on + did not add a tab");
+        assert_eq!(app.session.id, app.tabs.last().unwrap().id);
+    }
+
+    #[test]
+    fn plus_hit_area_maps_to_exactly_one_action() {
+        let (mut app, mut terminal) = test_app();
+        seed_sessions(&mut app, &["Second", "Third"]);
+        draw_at(&mut app, &mut terminal, 80, 24);
+        let plus = app.plus_rect.borrow().expect("add-tab button has no rect");
+        // Directly left and right of the button are separate targets.
+        app.pending_action = None;
+        assert!(!app.click_tab_strip(plus.x + plus.width, plus.y));
+        assert!(app.pending_action.is_none(), "miss queued an action");
+        assert!(app.click_tab_strip(plus.x, plus.y));
+        assert_eq!(app.pending_action.as_deref(), Some("/new"));
+        // A second click is a second action, never a stacked duplicate.
+        assert!(app.click_tab_strip(plus.x + 2, plus.y));
+        assert_eq!(app.pending_action.as_deref(), Some("/new"));
+    }
+
+    #[test]
+    fn sidebar_click_switches_the_current_view() {
+        let (mut app, mut terminal) = test_app();
+        let ids = seed_sessions(&mut app, &["Second"]);
+        let first = ids[0];
+        let second = ids[1];
+        assert!(!app.switch_to(second));
+        draw_at(&mut app, &mut terminal, 120, 40);
+
+        let row = (*app.session_rects.borrow())
+            .iter()
+            .find(|(_, sid)| *sid == first)
+            .map(|(r, _)| *r)
+            .expect("first session row missing");
+        assert!(app.click_session_row(row.x + 2, row.y, false));
+        assert_eq!(app.session.id, first, "plain click did not switch the view");
+        assert!(app.focus == Focus::Chat);
+    }
+
+    #[test]
+    fn ctrl_click_focuses_an_open_tab_without_duplicating() {
+        let (mut app, mut terminal) = test_app();
+        let ids = seed_sessions(&mut app, &["Second"]);
+        let first = ids[0];
+        let second = ids[1];
+        assert!(!app.switch_to(second));
+        draw_at(&mut app, &mut terminal, 120, 40);
+        let tabs_before = app.tabs.len();
+
+        let row = (*app.session_rects.borrow())
+            .iter()
+            .find(|(_, sid)| *sid == first)
+            .map(|(r, _)| *r)
+            .expect("first session row missing");
+        assert!(app.click_session_row(row.x + 2, row.y, true));
+        assert_eq!(app.session.id, first, "Ctrl+click did not focus the tab");
+        assert_eq!(app.tabs.len(), tabs_before, "Ctrl+click duplicated a tab");
+
+        // A session that is not open yet gets one new tab, not two.
+        let third = test_runtime()
+            .block_on(app.agent.create_session("Third"))
+            .unwrap();
+        app.sessions = test_runtime()
+            .block_on(app.agent.store.list_sessions(50))
+            .unwrap_or_default();
+        assert!(!app.tabs.iter().any(|s| s.id == third.id));
+        draw_at(&mut app, &mut terminal, 120, 40);
+        let row = (*app.session_rects.borrow())
+            .iter()
+            .find(|(_, sid)| *sid == third.id)
+            .map(|(r, _)| *r)
+            .expect("third session row missing");
+        assert!(app.click_session_row(row.x + 2, row.y, true));
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        assert_eq!(app.session.id, third.id);
+        assert!(app.click_session_row(row.x + 2, row.y, true));
+        assert_eq!(app.tabs.len(), tabs_before + 1, "re-click duplicated");
+    }
+
+    #[test]
+    fn click_on_empty_or_filtered_sidebar_does_nothing() {
+        let (mut app, mut terminal) = test_app();
+        seed_sessions(&mut app, &["Second"]);
+        app.session_filter = "definitely-no-such-session".into();
+        draw_at(&mut app, &mut terminal, 120, 40);
+        assert!(
+            app.session_rects.borrow().is_empty(),
+            "filtered sidebar still had rows"
+        );
+        let before = app.session.id;
+        assert!(!app.click_session_row(118, 6, false));
+        assert_eq!(app.session.id, before);
+    }
+
+    #[test]
+    fn session_row_rects_clear_after_resize() {
+        let (mut app, mut terminal) = test_app();
+        seed_sessions(&mut app, &["Second"]);
+        draw_at(&mut app, &mut terminal, 120, 40);
+        assert!(
+            !app.session_rects.borrow().is_empty(),
+            "wide sidebar had no rows"
+        );
+        assert!(app.plus_rect.borrow().is_some());
+        draw_at(&mut app, &mut terminal, 80, 24);
+        assert!(
+            app.session_rects.borrow().is_empty(),
+            "row rects survived the resize"
+        );
+    }
+
+    #[test]
+    fn narrow_sessions_panel_rows_are_clickable() {
+        let (mut app, mut terminal) = test_app();
+        let ids = seed_sessions(&mut app, &["Second"]);
+        assert!(!app.switch_to(ids[1]));
+        // /sessions focus in a narrow pane draws the panel list.
+        app.focus = Focus::Sessions;
+        draw_at(&mut app, &mut terminal, 80, 24);
+        let row = (*app.session_rects.borrow())
+            .iter()
+            .find(|(_, sid)| *sid == ids[0])
+            .map(|(r, _)| *r)
+            .expect("narrow panel row missing");
+        assert!(app.click_session_row(row.x + 2, row.y, false));
+        assert_eq!(app.session.id, ids[0]);
+        assert!(app.focus == Focus::Chat);
+    }
+
+    #[test]
+    fn plus_stays_clickable_with_overflow_at_80() {
+        let (mut app, mut terminal) = test_app();
+        let names: Vec<String> = (2..=13).map(|i| format!("s{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        seed_sessions(&mut app, &refs);
+        // A middle tab keeps both overflow counters on screen.
+        assert!(!app.switch_to(app.tabs[6].id));
+        draw_at(&mut app, &mut terminal, 80, 24);
+
+        let plus = app.plus_rect.borrow().expect("add-tab button has no rect");
+        assert!(plus.x + plus.width <= 80, "plus does not fit 80 columns");
+        let buf = terminal.backend().buffer();
+        let row_text = line_text(buf, plus.y);
+        let found = row_text.chars().position(|c| c == '+');
+        assert_eq!(
+            found,
+            Some((plus.x + 1) as usize),
+            "plus glyph moved: {row_text:?}"
+        );
+        let tail: String = row_text
+            .chars()
+            .skip((plus.x + plus.width) as usize)
+            .collect();
+        assert!(
+            tail.contains('›'),
+            "overflow counter missing or overlapped: {row_text:?}"
+        );
+        assert!(
+            !tail.trim_start().starts_with('+'),
+            "plus painted twice: {row_text:?}"
+        );
+        assert!(app.click_tab_strip(plus.x + 1, plus.y));
+        assert_eq!(app.pending_action.as_deref(), Some("/new"));
+    }
+
+    #[test]
+    fn tab_strip_plus_sits_next_to_the_last_tab() {
+        for w in [80u16, 120] {
+            let (mut app, mut terminal) = test_app();
+            seed_sessions(&mut app, &["Second", "Third"]);
+            draw_at(&mut app, &mut terminal, w, 40);
+            let tabs = (*app.tab_rects.borrow()).clone();
+            let plus = app.plus_rect.borrow().expect("add-tab button has no rect");
+            assert_eq!(tabs.len(), 3, "three tabs must be visible at {w} cols");
+            let last = tabs.last().unwrap().0;
+            assert_eq!(
+                plus.x,
+                last.x + last.width,
+                "plus is not next to the last tab at {w} cols"
+            );
+            assert!(plus.x + plus.width <= w, "plus clipped at {w} cols");
+            let strip_end = plus.x + plus.width;
+            eprintln!(
+                "tab strip at {w}x40: {} tabs, {strip_end} cells used, plus at x={}",
+                tabs.len(),
+                plus.x
+            );
+            for (r, _) in &tabs {
+                assert!(r.x + r.width <= plus.x, "tab overlaps the plus at {w} cols");
+            }
+        }
+    }
+
+    const TEST_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+
+    fn write_test_image(app: &App, name: &str) -> std::path::PathBuf {
+        let dir = app.paths.home.join("test images");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, TEST_PNG).unwrap();
+        path
+    }
+
+    #[test]
+    fn four_images_accepted_and_fifth_refused() {
+        let (mut app, _terminal) = test_app();
+        let path = write_test_image(&app, "puffer one.png");
+        let quoted = format!("\"{}\"", path.display());
+        for _ in 0..4 {
+            app.attach_image(&quoted);
+        }
+        assert_eq!(app.queued_images.len(), 4, "four images must be accepted");
+        app.attach_image(&quoted);
+        assert_eq!(app.queued_images.len(), 4, "the fifth image was accepted");
+        let last = app.lines.back().unwrap();
+        assert_eq!(last.kind, "error");
+        assert!(
+            last.text.contains("4 images per message max"),
+            "unclear cap message: {}",
+            last.text
+        );
+        // A pasted path with spaces is recognised and resolves.
+        assert_eq!(
+            pasted_image_path(&quoted).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert!(pasted_image_path("look at puffer.png").is_none());
+    }
+
+    #[test]
+    fn oversize_image_is_refused_with_its_size() {
+        let (mut app, _terminal) = test_app();
+        let path = app.paths.home.join("huge.png");
+        std::fs::write(&path, vec![0u8; 6 * 1024 * 1024]).unwrap();
+        app.attach_image(path.to_string_lossy().as_ref());
+        assert!(app.queued_images.is_empty());
+        let last = app.lines.back().unwrap();
+        assert_eq!(last.kind, "error");
+        assert!(
+            last.text.contains("6.0 MB") && last.text.contains("max 5.0 MB"),
+            "size or limit missing: {}",
+            last.text
+        );
+    }
+
+    #[test]
+    fn non_vision_model_refuses_before_any_request() {
+        let (mut app, _terminal) = test_app();
+        let rt = test_runtime();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut pc = hadal_core::config::ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            auth_mode: hadal_core::config::AuthMode::None,
+            default_model: "mock-1".into(),
+            models: vec!["mock-1".into()],
+            ..Default::default()
+        };
+        pc.enabled = true;
+        let provider = hadal_core::provider::build_provider("desk", &pc).unwrap();
+        app.agent.providers.upsert("desk", provider, true);
+        assert_eq!(
+            app.agent
+                .providers
+                .model_meta("desk", "mock-1")
+                .supports_vision,
+            None,
+            "test model must not claim vision"
+        );
+        let path = write_test_image(&app, "no-vision.png");
+        app.attach_image(path.to_string_lossy().as_ref());
+        let attachment = app.queued_images.pop().unwrap();
+        let (bus, _) = tokio::sync::broadcast::channel(8);
+        let err = rt
+            .block_on(app.agent.run_turn_attached(
+                app.session.id,
+                "look".into(),
+                vec![attachment],
+                bus,
+            ))
+            .expect_err("non-vision model accepted an image");
+        assert!(
+            err.to_string().contains("cannot receive images")
+                && err.to_string().contains("/models"),
+            "refusal does not say how to enable vision: {err}"
+        );
+        let accepted = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await
+        });
+        assert!(accepted.is_err(), "a request reached the provider");
+    }
+
+    #[test]
+    fn resume_shows_image_placeholder_and_keeps_the_reference() {
+        let (mut app, _terminal) = test_app();
+        let rt = test_runtime();
+        let path = write_test_image(&app, "resume pixel.png");
+        let a = hadal_core::attachment::ingest(
+            &app.paths.home,
+            &app.cwd,
+            path.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        let expected = hadal_core::attachment::placeholder(&a);
+        let mut msg = hadal_core::model::ChatMessage::user("what is this?");
+        msg.attachments = vec![a.clone()];
+        rt.block_on(app.agent.store.append_message(app.session.id, &msg))
+            .unwrap();
+        let stored = rt
+            .block_on(app.agent.store.list_messages(app.session.id))
+            .unwrap();
+        assert_eq!(
+            stored.last().unwrap().attachments.first().unwrap().path,
+            a.path,
+            "attachment reference was lost"
+        );
+        let sess = app.session.clone();
+        rt.block_on(app.load_transcript(&sess)).unwrap();
+        let rendered = app
+            .lines
+            .iter()
+            .find(|l| l.kind == "image")
+            .map(|l| l.text.clone());
+        assert_eq!(rendered.as_deref(), Some(expected.as_str()));
     }
 }

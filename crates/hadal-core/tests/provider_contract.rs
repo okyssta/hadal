@@ -6,8 +6,9 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
 use hadal_core::config::ProviderKind;
-use hadal_core::model::{ChatMessage, ChatRequest};
+use hadal_core::model::{Attachment, ChatMessage, ChatRequest};
 use hadal_core::provider::{build_provider, catalog};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -121,8 +122,8 @@ async fn every_preset_builds_sends_its_wire_format_and_parses() {
         pc.api_key_env = String::new();
         let (url, server) = serve(pc.kind).await;
         pc.base_url = url;
-        let provider = build_provider(&id, &pc)
-            .unwrap_or_else(|e| panic!("{id}: build failed: {e}"));
+        let provider =
+            build_provider(&id, &pc).unwrap_or_else(|e| panic!("{id}: build failed: {e}"));
         let model = pc.default_model.clone();
         let req = ChatRequest {
             model: model.clone(),
@@ -131,6 +132,7 @@ async fn every_preset_builds_sends_its_wire_format_and_parses() {
             temperature: Some(0.0),
             max_tokens: Some(16),
             cache_hint: false,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let collect = tokio::spawn(async move {
@@ -185,10 +187,7 @@ async fn every_preset_builds_sends_its_wire_format_and_parses() {
             "{id}: no key header in {:?}",
             captured.headers
         );
-        assert!(
-            !captured.body.is_empty(),
-            "{id}: empty request body"
-        );
+        assert!(!captured.body.is_empty(), "{id}: empty request body");
         assert!(
             outcome.content.contains("ok") || streamed.contains("ok"),
             "{id}: response not parsed, outcome={:?} streamed={:?}",
@@ -230,8 +229,8 @@ async fn final_sse_frame_without_blank_line_is_parsed() {
         pc.api_key_env = String::new();
         let (url, server) = serve_payload(payload.to_string()).await;
         pc.base_url = url;
-        let provider = build_provider(&id, &pc)
-            .unwrap_or_else(|e| panic!("{id}: build failed: {e}"));
+        let provider =
+            build_provider(&id, &pc).unwrap_or_else(|e| panic!("{id}: build failed: {e}"));
         let req = ChatRequest {
             model: pc.default_model.clone(),
             messages: vec![ChatMessage::user("hello")],
@@ -239,6 +238,7 @@ async fn final_sse_frame_without_blank_line_is_parsed() {
             temperature: Some(0.0),
             max_tokens: Some(16),
             cache_hint: false,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let collect = tokio::spawn(async move {
@@ -269,4 +269,136 @@ async fn final_sse_frame_without_blank_line_is_parsed() {
             streamed
         );
     }
+}
+
+/// A real 1×1 PNG. Providers must receive it base64-encoded in their own shape.
+const PNG_1X1: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn decode_data_url(url: &str) -> (String, Vec<u8>) {
+    let rest = url
+        .strip_prefix("data:")
+        .unwrap_or_else(|| panic!("image url is not a data URL: {url}"));
+    let (mime, data) = rest.split_once(";base64,").expect("data URL has no base64");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap_or_else(|e| panic!("bad base64: {e}"));
+    (mime.to_string(), bytes)
+}
+
+#[tokio::test]
+async fn image_attachments_use_each_wire_format() {
+    let path = std::env::temp_dir().join(format!(
+        "hadal-wire-image-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, PNG_1X1).unwrap();
+    let attachment = Attachment {
+        path: path.to_string_lossy().to_string(),
+        filename: "pixel.png".into(),
+        mime_type: "image/png".into(),
+        width: 1,
+        height: 1,
+        bytes: PNG_1X1.len() as u64,
+    };
+
+    for kind in [
+        ProviderKind::Openai,
+        ProviderKind::Responses,
+        ProviderKind::Anthropic,
+        ProviderKind::Gemini,
+    ] {
+        let (id, mut pc) = catalog::default_providers()
+            .into_iter()
+            .find(|(_, p)| p.kind == kind)
+            .unwrap_or_else(|| panic!("{kind:?}: no preset"));
+        pc.enabled = true;
+        pc.api_key = Some("test-key".into());
+        pc.api_key_env = String::new();
+        let (url, server) = serve(kind).await;
+        pc.base_url = url;
+        let provider = build_provider(&id, &pc).unwrap();
+        let mut msg = ChatMessage::user("what is this?");
+        msg.attachments = vec![attachment.clone()];
+        let req = ChatRequest {
+            model: pc.default_model.clone(),
+            messages: vec![msg],
+            tools: Vec::new(),
+            temperature: Some(0.0),
+            max_tokens: Some(16),
+            cache_hint: false,
+            reasoning_effort: None,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let collect = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        provider
+            .stream_chat(req, tx)
+            .await
+            .unwrap_or_else(|e| panic!("{kind:?}: stream failed: {e}"));
+        collect.await.unwrap();
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap_or_else(|_| panic!("{kind:?}: server did not finish"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&captured.body).unwrap();
+
+        let (mime, bytes, shape) = match kind {
+            ProviderKind::Openai => {
+                let parts = body["messages"][0]["content"].as_array().unwrap();
+                let image = parts
+                    .iter()
+                    .find(|p| p["type"] == "image_url")
+                    .expect("openai image_url block missing");
+                assert!(image["image_url"]["url"].is_string());
+                let (m, b) = decode_data_url(image["image_url"]["url"].as_str().unwrap());
+                (m, b, "messages[0].content[].image_url.url")
+            }
+            ProviderKind::Responses => {
+                let parts = body["input"][0]["content"].as_array().unwrap();
+                let image = parts
+                    .iter()
+                    .find(|p| p["type"] == "input_image")
+                    .expect("responses input_image block missing");
+                let (m, b) = decode_data_url(image["image_url"].as_str().unwrap());
+                (m, b, "input[0].content[].input_image")
+            }
+            ProviderKind::Anthropic => {
+                let blocks = body["messages"][0]["content"].as_array().unwrap();
+                let image = blocks
+                    .iter()
+                    .find(|p| p["type"] == "image")
+                    .expect("anthropic image block missing");
+                let (m, b) = decode_data_url(&format!(
+                    "data:{};base64,{}",
+                    image["source"]["media_type"].as_str().unwrap(),
+                    image["source"]["data"].as_str().unwrap()
+                ));
+                (m, b, "messages[0].content[].image.source")
+            }
+            ProviderKind::Gemini => {
+                let parts = body["contents"][0]["parts"].as_array().unwrap();
+                let image = parts
+                    .iter()
+                    .find(|p| p.get("inline_data").is_some())
+                    .expect("gemini inline_data missing");
+                let inline = &image["inline_data"];
+                let (m, b) = decode_data_url(&format!(
+                    "data:{};base64,{}",
+                    inline["mime_type"].as_str().unwrap(),
+                    inline["data"].as_str().unwrap()
+                ));
+                (m, b, "contents[0].parts[].inline_data")
+            }
+        };
+        assert_eq!(mime, "image/png", "{kind:?}: wrong mime in {shape}");
+        assert_eq!(bytes, PNG_1X1, "{kind:?}: base64 did not round-trip");
+        eprintln!("{kind:?} image shape: {shape}");
+    }
+    let _ = std::fs::remove_file(&path);
 }

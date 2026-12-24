@@ -16,7 +16,7 @@ repository = "https://github.com/okyssta/hadal"
 [workspace.dependencies]
 anyhow = "1"
 crossterm = "0.28"
-ratatui = "0.29"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -36,3 +36,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# A smaller, faster release binary. Keep the default `panic = "unwind"`: the
+# agent loop catches a panicking tool.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

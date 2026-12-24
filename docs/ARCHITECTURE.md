@@ -50,9 +50,9 @@ Provider errors propagate as `HadalError::Provider` / `Upstream`; the turn emits
 async fn stream_chat(&self, req: ChatRequest, tx: Sender<ProviderEvent>) -> Result<ChatOutcome>;
 ```
 
-- **OpenAI-compatible** (`openai.rs`): `/chat/completions`, `stream: true`, optional `stream_options.include_usage`, tool-call deltas accumulated by index, reasoning fields (`reasoning_content`, `reasoning`), non-SSE JSON fallback.
-- **Anthropic** (`anthropic.rs`): `/v1/messages`, system block, tool_use/tool_result conversion, `input_json_delta` assembly, cache breakpoints on system + last tool when `cache_hint`.
-- **Gemini** (`gemini.rs`): `streamGenerateContent?alt=sse`, `systemInstruction`, `functionCall`/`functionResponse`, usage metadata.
+- **OpenAI-compatible** (`openai.rs`): `/chat/completions`, `stream: true`, optional `stream_options.include_usage`, tool-call deltas accumulated by index, reasoning fields (`reasoning_content`, `reasoning`; sent back to DeepSeek and Kimi), non-SSE JSON fallback.
+- **Anthropic** (`anthropic.rs`): `/v1/messages`, system block, tool_use/tool_result conversion, `input_json_delta` assembly, cache breakpoints on system, last tool and last message when `cache_hint`. Claude 4.6+ gets adaptive thinking with `output_config.effort`; older models get a thinking budget. Signed thinking blocks are replayed within the turn.
+- **Gemini** (`gemini.rs`): `streamGenerateContent?alt=sse`, `systemInstruction`, `functionCall`/`functionResponse`, tool schemas in `parametersJsonSchema`, thought signatures replayed within the turn, usage metadata.
 - **OpenAI Responses** (`responses.rs`): `/responses` streaming for ChatGPT/Codex subscription endpoints.
 
 Shared:
@@ -80,7 +80,7 @@ OpenClaw and AG-UI client tools when configured.
 
 Path safety: lexical normalization then canonicalization of the longest existing prefix; the result must start with the workspace or an allowed root. This rejects `..` and symlink escapes.
 
-Shell safety: `sh -c` in the workspace, output cap, timeout, process group, denylist, and a conservative read-only classifier (single command, no metacharacters, known program) so `ls`/`git status` do not trigger approval while `rm` does.
+Shell safety: `sh -c` in the workspace, output cap, timeout, process group, denylist, and a conservative read-only classifier (single command, no metacharacters, known program named without a path, no flag or argument that writes or runs something) so `ls`/`git status` do not trigger approval while `rm`, `find -delete` and `env rm` do. A read-only command also asks when it would dump the environment (`env`, `printenv`) or read outside the workspace and allowed roots. This is a check on the command text, not a sandbox. `tools.shell_enabled` and `tools.http_enabled` remove `shell` and `http_fetch` from the model's tool list.
 
 `ToolCtx` carries workspace, roots, limits, HTTP client and optional memory/skills services. It is cloned per agent, cheap.
 

@@ -5,12 +5,12 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::config::{ProviderConfig, ProviderKind};
+use crate::config::{AuthMode, ProviderConfig, ProviderKind};
 use crate::error::{HadalError, Result};
 use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
 
 use super::sse::SseDecoder;
-use super::{api_key_for, http_client, send_with_retry, truncate};
+use super::{api_key_for, http_client, is_openai_reasoning, send_with_retry, truncate};
 
 pub struct OpenAiProvider {
     id: String,
@@ -22,6 +22,9 @@ pub struct OpenAiProvider {
     models: Vec<String>,
     include_usage: bool,
     key_header: String,
+    /// Local endpoints with `auth_mode = "none"` must not receive any
+    /// Authorization header, even a placeholder.
+    keyless: bool,
     client: reqwest::Client,
 }
 
@@ -37,6 +40,7 @@ impl OpenAiProvider {
             models: pc.models.clone(),
             include_usage: pc.include_usage,
             key_header: pc.api_key_header.clone(),
+            keyless: pc.auth_mode == AuthMode::None,
             client: http_client()?,
         })
     }
@@ -50,23 +54,50 @@ impl OpenAiProvider {
     }
 
     fn build_request(&self, req: &ChatRequest, stream: bool) -> Result<reqwest::RequestBuilder> {
-        let key = self.key.as_ref().ok_or_else(|| {
-            HadalError::Config(format!("provider '{}' has no API key set", self.id))
-        })?;
+        let key = if self.keyless {
+            None
+        } else {
+            Some(self.key.as_ref().ok_or_else(|| {
+                HadalError::Config(format!("provider '{}' has no API key set", self.id))
+            })?)
+        };
+        // DeepSeek and Kimi reject a tool request whose earlier replies lost
+        // their reasoning. Other APIs reject the unknown field.
+        let route = format!("{} {}", self.base_url, req.model).to_ascii_lowercase();
+        let wants_reasoning = !req.tools.is_empty()
+            && ["deepseek", "moonshot", "kimi"]
+                .iter()
+                .any(|name| route.contains(name));
         let mut messages = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
-            messages.push(oai_message(m));
+            let mut message = oai_message(m)?;
+            if wants_reasoning && m.role == Role::Assistant {
+                message["reasoning_content"] = json!(m.reasoning.as_deref().unwrap_or_default());
+            }
+            messages.push(message);
         }
         let mut body = json!({
             "model": req.model,
             "messages": messages,
             "stream": stream,
         });
-        if let Some(t) = req.temperature {
+        let reasoning_model = is_openai_reasoning(&req.model);
+        if let Some(t) = req.temperature.filter(|_| !reasoning_model) {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_tokens {
-            body["max_tokens"] = json!(m);
+            let openai = ["api.openai.com", "openai.azure.com"]
+                .iter()
+                .any(|host| self.base_url.contains(host));
+            let field = if openai && reasoning_model {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            body[field] = json!(m);
+        }
+        if let Some(effort) = req.reasoning_effort.and_then(|e| e.openai()) {
+            body["reasoning_effort"] = json!(effort);
         }
         if !req.tools.is_empty() {
             body["tools"] = json!(
@@ -93,10 +124,12 @@ impl OpenAiProvider {
             .header("content-type", "application/json")
             .query(&self.query)
             .json(&body);
-        if self.key_header.is_empty() {
-            rb = rb.bearer_auth(key);
-        } else {
-            rb = rb.header(&self.key_header, key);
+        if let Some(key) = key {
+            if self.key_header.is_empty() {
+                rb = rb.bearer_auth(key);
+            } else {
+                rb = rb.header(&self.key_header, key);
+            }
         }
         for (k, v) in &self.headers {
             rb = rb.header(k, v);
@@ -125,9 +158,6 @@ impl super::Provider for OpenAiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let key = self.key.as_ref().ok_or_else(|| {
-            HadalError::Config(format!("provider '{}' has no API key set", self.id))
-        })?;
         let root = self
             .base_url
             .trim_end_matches('/')
@@ -136,19 +166,29 @@ impl super::Provider for OpenAiProvider {
             .client
             .get(format!("{root}/models"))
             .header("content-type", "application/json")
+            .timeout(std::time::Duration::from_secs(5))
             .query(&self.query);
-        if self.key_header.is_empty() {
-            rb = rb.bearer_auth(key);
-        } else {
-            rb = rb.header(&self.key_header, key);
+        if !self.keyless {
+            let key = self.key.as_ref().ok_or_else(|| {
+                HadalError::Config(format!("provider '{}' has no API key set", self.id))
+            })?;
+            if self.key_header.is_empty() {
+                rb = rb.bearer_auth(key);
+            } else {
+                rb = rb.header(&self.key_header, key);
+            }
         }
         for (k, v) in &self.headers {
             rb = rb.header(k, v);
         }
-        let resp = rb
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
+        // Five-second total deadline, one attempt. A slow local endpoint must
+        // not sit on the draw loop; the wizard offers manual IDs on failure.
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), rb.send())
             .await
+            .map_err(|_| HadalError::Provider {
+                provider: self.id.clone(),
+                message: "timed out after 5s".into(),
+            })?
             .map_err(|e| HadalError::Provider {
                 provider: self.id.clone(),
                 message: e.to_string(),
@@ -165,23 +205,28 @@ impl super::Provider for OpenAiProvider {
             provider: self.id.clone(),
             message: format!("models response: {e}"),
         })?;
-        let mut models: Vec<String> = value["data"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|r| r["id"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        models.sort();
-        models.dedup();
-        models.truncate(200);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut models: Vec<String> = Vec::new();
+        let rows = value["data"].as_array().cloned().unwrap_or_default();
+        for row in &rows {
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            let id = id.trim();
+            if id.is_empty() || id.chars().any(|c| c.is_control()) {
+                continue;
+            }
+            if seen.insert(id.to_string()) {
+                models.push(id.to_string());
+            }
+        }
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),
                 message: "models endpoint returned no ids".into(),
             });
         }
+        models.sort();
         Ok(models)
     }
 
@@ -280,7 +325,16 @@ impl super::Provider for OpenAiProvider {
                     }
                     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                         for c in calls {
-                            let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let idx = match c.get("index").and_then(Value::as_u64) {
+                                Some(index) => index as usize,
+                                // Some servers send no index; a new id is a new call.
+                                None => match c.get("id").and_then(Value::as_str) {
+                                    Some(id) if !id.is_empty() => {
+                                        tools.iter().position(|t| t.id == id).unwrap_or(tools.len())
+                                    }
+                                    _ => tools.len().saturating_sub(1),
+                                },
+                            };
                             while tools.len() <= idx {
                                 tools.push(ToolAccum::default());
                             }
@@ -350,8 +404,21 @@ struct ToolAccum {
     arguments: String,
 }
 
-fn oai_message(m: &ChatMessage) -> Value {
-    match m.role {
+fn oai_message(m: &ChatMessage) -> Result<Value> {
+    if m.role == Role::User && !m.attachments.is_empty() {
+        let mut parts: Vec<Value> = Vec::new();
+        if !m.content.is_empty() {
+            parts.push(json!({"type": "text", "text": m.content}));
+        }
+        for a in &m.attachments {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {"url": crate::attachment::data_url(a)?},
+            }));
+        }
+        return Ok(json!({"role": "user", "content": parts}));
+    }
+    Ok(match m.role {
         Role::Tool => json!({
             "role": "tool",
             "tool_call_id": m.tool_call_id,
@@ -367,7 +434,7 @@ fn oai_message(m: &ChatMessage) -> Value {
             })).collect::<Vec<_>>(),
         }),
         _ => json!({"role": m.role.as_str(), "content": m.content}),
-    }
+    })
 }
 
 fn parse_usage(u: &Value) -> Usage {
@@ -400,6 +467,11 @@ async fn parse_full_response(v: Value, tx: mpsc::Sender<ProviderEvent>) -> Resul
         .pointer("/choices/0/message")
         .cloned()
         .unwrap_or(Value::Null);
+    out.reasoning = ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|key| msg.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
     out.content = msg
         .get("content")
         .and_then(Value::as_str)
@@ -436,4 +508,117 @@ async fn parse_full_response(v: Value, tx: mpsc::Sender<ProviderEvent>) -> Resul
         let _ = tx.send(ProviderEvent::TextDelta(out.content.clone())).await;
     }
     Ok(out)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthMode, ProviderConfig};
+    use crate::model::Effort;
+
+    fn cfg(auth_mode: AuthMode) -> ProviderConfig {
+        ProviderConfig {
+            base_url: "http://127.0.0.1:9911/v1".into(),
+            auth_mode,
+            default_model: "mock-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn request(effort: Option<Effort>) -> ChatRequest {
+        ChatRequest {
+            model: "mock-1".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+            cache_hint: false,
+            reasoning_effort: effort,
+        }
+    }
+
+    #[test]
+    fn keyless_provider_sends_no_authorization() {
+        let p = OpenAiProvider::new(
+            "desk",
+            &cfg(AuthMode::None),
+            "http://127.0.0.1:9911/v1".into(),
+        )
+        .unwrap();
+        let rb = p.build_request(&request(None), false).unwrap();
+        let req = rb.build().unwrap();
+        assert!(req.headers().get("authorization").is_none());
+    }
+
+    #[test]
+    fn stored_provider_requires_a_key() {
+        let p = OpenAiProvider::new(
+            "desk",
+            &cfg(AuthMode::Stored),
+            "http://127.0.0.1:9911/v1".into(),
+        )
+        .unwrap();
+        assert!(p.build_request(&request(None), false).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_the_chat_body() {
+        let mut pc = cfg(AuthMode::None);
+        pc.auth_mode = AuthMode::None;
+        let p = OpenAiProvider::new("desk", &pc, pc.base_url.clone()).unwrap();
+        let req = p
+            .build_request(&request(Some(Effort::High)), false)
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(json["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn auto_effort_sends_no_field() {
+        let p = OpenAiProvider::new(
+            "desk",
+            &cfg(AuthMode::None),
+            "http://127.0.0.1:9911/v1".into(),
+        )
+        .unwrap();
+        let req = p
+            .build_request(&request(Some(Effort::Auto)), false)
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert!(json.get("reasoning_effort").is_none());
+    }
+}
+#[cfg(test)]
+mod off_effort_tests {
+    use super::*;
+    use crate::config::{AuthMode, ProviderConfig};
+    use crate::model::Effort;
+
+    #[test]
+    fn off_effort_sends_an_explicit_disable() {
+        let pc = ProviderConfig {
+            base_url: "http://127.0.0.1:9911/v1".into(),
+            auth_mode: AuthMode::None,
+            ..Default::default()
+        };
+        let p = OpenAiProvider::new("desk", &pc, pc.base_url.clone()).unwrap();
+        let req = ChatRequest {
+            model: "mock-1".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+            cache_hint: false,
+            reasoning_effort: Some(Effort::Off),
+        };
+        let request = p.build_request(&req, false).unwrap().build().unwrap();
+        let body = request.body().and_then(|b| b.as_bytes()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(json["reasoning_effort"], "none");
+    }
 }

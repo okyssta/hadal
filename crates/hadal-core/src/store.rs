@@ -23,6 +23,12 @@ pub struct Session {
     /// Bot-specific instructions appended to the global system prompt.
     #[serde(default)]
     pub system_extra: String,
+    /// Reasoning effort for this session. Auto keeps provider defaults.
+    #[serde(default)]
+    pub effort: crate::model::Effort,
+    /// Per-session working directory for tools. Empty uses the global workspace.
+    #[serde(default)]
+    pub directory: String,
     /// Empty means every tool; otherwise only these tool names are visible.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
@@ -124,6 +130,10 @@ pub trait ConversationStore: Send + Sync {
     /// Change the provider/model route a session uses for its next turn.
     async fn update_route(&self, session: Uuid, provider: &str, model: &str) -> Result<bool>;
     async fn set_session_system(&self, session: Uuid, system_extra: &str) -> Result<()>;
+    /// Persist the session's reasoning effort.
+    async fn set_session_effort(&self, session: Uuid, effort: crate::model::Effort) -> Result<()>;
+    /// Persist the session's working directory (empty clears it).
+    async fn set_session_directory(&self, session: Uuid, directory: &str) -> Result<()>;
     async fn set_summary(&self, session: Uuid, summary: &str) -> Result<()>;
     /// Persist a per-session tool allowlist. Empty means every tool.
     async fn set_allowed_tools(&self, session: Uuid, tools: &[String]) -> Result<()>;

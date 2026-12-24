@@ -54,11 +54,22 @@ async fn searches_a_searxng_endpoint() {
         .unwrap();
     assert!(!out.is_error);
     assert!(out.content.contains("Rust async"), "{}", out.content);
-    assert!(out.content.contains("https://example.com/rust"), "{}", out.content);
-    assert!(!out.content.contains("Tokio"), "limit should cap to one: {}", out.content);
+    assert!(
+        out.content.contains("https://example.com/rust"),
+        "{}",
+        out.content
+    );
+    assert!(
+        !out.content.contains("Tokio"),
+        "limit should cap to one: {}",
+        out.content
+    );
 
     let request_line = server.await.unwrap();
     assert!(request_line.contains("/search?"), "{request_line}");
-    assert!(request_line.contains("q=rust+async") || request_line.contains("q=rust%20async"), "{request_line}");
+    assert!(
+        request_line.contains("q=rust+async") || request_line.contains("q=rust%20async"),
+        "{request_line}"
+    );
     assert!(request_line.contains("format=json"), "{request_line}");
 }

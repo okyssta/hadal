@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use hadal_core::config::McpServerConfig;
 use hadal_core::mcp_http::McpHttpClient;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -28,7 +28,11 @@ async fn serve() -> (String, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
             let mut reader = BufReader::new(read_half);
             let mut request_line = String::new();
             reader.read_line(&mut request_line).await.unwrap();
-            let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
             let mut headers = BTreeMap::new();
             loop {
                 let mut line = String::new();
@@ -150,7 +154,11 @@ async fn a_401_refreshes_mcp_oauth_and_retries() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&access_file).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&access_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
     }

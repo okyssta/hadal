@@ -17,7 +17,7 @@ use crate::error::{HadalError, Result};
 use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
 
 use super::sse::SseDecoder;
-use super::{api_key_for, http_client, send_with_retry, truncate};
+use super::{api_key_for, http_client, is_openai_reasoning, send_with_retry, truncate};
 
 pub struct ResponsesProvider {
     id: String,
@@ -58,7 +58,7 @@ impl ResponsesProvider {
         let key = self.key.as_ref().ok_or_else(|| {
             HadalError::Config(format!("provider '{}' has no token set", self.id))
         })?;
-        let (instructions, input) = to_responses_input(&req.messages);
+        let (instructions, input) = to_responses_input(&req.messages)?;
         let mut body = json!({
             "model": req.model,
             "input": input,
@@ -68,11 +68,14 @@ impl ResponsesProvider {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
-        if let Some(t) = req.temperature {
+        if let Some(t) = req.temperature.filter(|_| !is_openai_reasoning(&req.model)) {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_tokens {
             body["max_output_tokens"] = json!(m);
+        }
+        if let Some(effort) = req.reasoning_effort.and_then(|e| e.openai()) {
+            body["reasoning"] = json!({"effort": effort});
         }
         if !req.tools.is_empty() {
             body["tools"] = json!(
@@ -354,7 +357,7 @@ impl super::Provider for ResponsesProvider {
                             }
                         }
                     }
-                    "response.completed" => {
+                    "response.completed" | "response.incomplete" => {
                         if let Some(response) = v.get("response") {
                             out.response_id = response
                                 .get("id")
@@ -435,16 +438,25 @@ fn chatgpt_account_id(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn to_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+fn to_responses_input(messages: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
     let mut instructions = Vec::new();
     let mut input = Vec::new();
     for m in messages {
         match m.role {
             Role::System => instructions.push(m.content.clone()),
-            Role::User => input.push(json!({
-                "role": "user",
-                "content": [{"type": "input_text", "text": m.content}],
-            })),
+            Role::User => {
+                let mut parts: Vec<Value> = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(json!({"type": "input_text", "text": m.content}));
+                }
+                for a in &m.attachments {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": crate::attachment::data_url(a)?,
+                    }));
+                }
+                input.push(json!({"role": "user", "content": parts}));
+            }
             Role::Assistant => {
                 if !m.content.is_empty() {
                     input.push(json!({
@@ -472,7 +484,7 @@ fn to_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
             }
         }
     }
-    (instructions.join("\n\n"), input)
+    Ok((instructions.join("\n\n"), input))
 }
 
 fn usage_from(v: &Value) -> Usage {
@@ -589,7 +601,7 @@ mod tests {
             assistant,
             ChatMessage::tool("call_1", "read_file", "contents"),
         ];
-        let (instructions, input) = to_responses_input(&messages);
+        let (instructions, input) = to_responses_input(&messages).unwrap();
         assert_eq!(instructions, "be brief");
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[1]["role"], "assistant");
@@ -654,6 +666,7 @@ mod tests {
             temperature: None,
             max_tokens: Some(32),
             cache_hint: false,
+            reasoning_effort: None,
         };
         // build_request only builds; it must not fail before the HTTP call.
         assert!(p.build_request(&req).is_ok());

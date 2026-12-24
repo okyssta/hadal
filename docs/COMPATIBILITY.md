@@ -118,12 +118,12 @@ Tools appear as `openclaw__my_plugin__my_tool`. The host:
 2. Registers a small `openclaw/plugin-sdk/plugin-entry` shim (`definePluginEntry`, `emptyPluginConfigSchema`) and resolves a source plugin's `./x.js` imports to `./x.ts`.
 3. Calls `register(api)` and captures `api.registerTool` (direct tool, factory, or `contextVersion: 2` descriptor), `registerHook` names, and warnings.
 4. Calls `tool.execute(toolCallId, args)` and normalizes text/content-array results.
-5. Reports unsupported `registerChannel`, `registerProvider`, `registerService`, gateway methods, HTTP routes and deep SDK imports as warnings instead of pretending they work.
+5. Reports unsupported `registerChannel`, `registerProvider`, `registerService`, HTTP routes and deep SDK imports as warnings instead of pretending they work.
 6. Runs `before_tool_call` for every tool: `block`, `blockReason` and `params` rewrites are honored; a hook error or `requireApproval` is treated as a block because the hook chain has no approval broker yet. `after_tool_call` observes the result.
 
 Handshake has a 20 s timeout; calls have 60 s. The host script is written to `<hadal-home>/runtime/openclaw_plugin_host.mjs` (0600).
 
-Limits, stated plainly: deep `openclaw/plugin-sdk/*` runtime imports, TypeBox (unless the plugin's own dependencies resolve), channels, providers, gateway RPC, node commands and UI surfaces are not available. A plugin that only needs the basic tool registration contract loads; a complex one reports why it did not.
+Limits, stated plainly: deep `openclaw/plugin-sdk/*` runtime imports, TypeBox (unless the plugin's own dependencies resolve), channels, providers, RPC, node commands and UI surfaces are not available. A plugin that only needs the basic tool registration contract loads; a complex one reports why it did not.
 
 Evidence: `crates/hadal-core/tests/openclaw.rs` loads a fixture using `definePluginEntry`, calls `echo` and `add`, and blocks/rewrites through `before_tool_call`.
 

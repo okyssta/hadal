@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
@@ -52,9 +52,9 @@ impl McpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
-            HadalError::Tool(format!("spawn MCP server '{name}': {e}"))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| HadalError::Tool(format!("spawn MCP server '{name}': {e}")))?;
         let stdin = child
             .stdin
             .take()
@@ -75,7 +75,12 @@ impl McpClient {
         });
 
         // Drain stderr into tracing so a crashing server is diagnosable.
-        if let Some(err) = inner.child.lock().ok().and_then(|mut c| c.as_mut().and_then(|c| c.stderr.take())) {
+        if let Some(err) = inner
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.as_mut().and_then(|c| c.stderr.take()))
+        {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -104,10 +109,15 @@ impl McpClient {
             .await?;
         tracing::info!(
             server = name,
-            version = init.pointer("/serverInfo/version").and_then(|v| v.as_str()).unwrap_or("?"),
+            version = init
+                .pointer("/serverInfo/version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?"),
             "MCP server connected"
         );
-        client.notify("notifications/initialized", json!({})).await?;
+        client
+            .notify("notifications/initialized", json!({}))
+            .await?;
 
         let list = client.request("tools/list", json!({})).await?;
         let mut tools = Vec::new();
@@ -216,10 +226,7 @@ impl McpClient {
 
     pub async fn call(&self, tool: &str, args: Value) -> Result<ToolOutput> {
         let result = self
-            .request(
-                "tools/call",
-                json!({"name": tool, "arguments": args}),
-            )
+            .request("tools/call", json!({"name": tool, "arguments": args}))
             .await?;
         let is_error = result
             .get("isError")
@@ -254,9 +261,7 @@ impl McpClient {
         })
     }
     pub async fn read_resource(&self, uri: &str) -> Result<ToolOutput> {
-        let result = self
-            .request("resources/read", json!({"uri": uri}))
-            .await?;
+        let result = self.request("resources/read", json!({"uri": uri})).await?;
         let mut texts = Vec::new();
         if let Some(contents) = result.get("contents").and_then(Value::as_array) {
             for item in contents {
@@ -398,13 +403,10 @@ async fn discover_prompt(client: &McpClient) -> Option<ToolSpec> {
     if names.is_empty() {
         return None;
     }
-    let description: String = format!(
-        "Render an MCP prompt. Available: {}",
-        labels.join(", ")
-    )
-    .chars()
-    .take(1200)
-    .collect();
+    let description: String = format!("Render an MCP prompt. Available: {}", labels.join(", "))
+        .chars()
+        .take(1200)
+        .collect();
     Some(ToolSpec {
         name: format!("mcp__{}__get_prompt", sanitize(&client.inner.name)),
         description,
@@ -499,7 +501,8 @@ async fn read_loop(stdout: ChildStdout, inner: Arc<Inner>) {
     // Fail every waiting call so the agent does not hang.
     if let Ok(mut pending) = inner.pending.lock() {
         for (_, p) in pending.drain() {
-            let _ = p.tx.send(json!({"error": {"message": "MCP server closed"}}));
+            let _ =
+                p.tx.send(json!({"error": {"message": "MCP server closed"}}));
         }
     }
     tracing::debug!(server = %inner.name, "MCP server closed");
@@ -610,11 +613,7 @@ pub async fn connect_all(
                         .strip_prefix(&prefix)
                         .unwrap_or(&spec.name)
                         .to_string();
-                    out.push(Arc::new(McpTool::from_client(
-                        client.clone(),
-                        spec,
-                        remote,
-                    )));
+                    out.push(Arc::new(McpTool::from_client(client.clone(), spec, remote)));
                 }
                 if let Some(spec) = client.resource_spec().cloned() {
                     out.push(Arc::new(McpResourceTool {
@@ -638,6 +637,12 @@ pub async fn connect_all(
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }

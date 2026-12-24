@@ -7,7 +7,7 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 host=$(rustc -vV | awk '/^host:/{print $2}')
 stage="dist/hadal-${version}-${host}"
 
-cargo build --release -p hadal-cli
+cargo build --release --locked -p hadal-cli
 
 rm -rf "$stage"
 mkdir -p "$stage/docs"
