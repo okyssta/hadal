@@ -49,6 +49,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Long tool results keep their end, where errors usually are.
 - `http_fetch` no longer crashes on large non-ASCII pages.
 - `edit_file` and `apply_patch` work on files with Windows line endings.
+- The transcript keeps line breaks and indentation; paragraphs, lists and code
+  blocks no longer run together.
+- Long streaming replies redraw about four times faster, at most 30 times a
+  second.
 
 ## [0.1.0] - 2026-12-12
 

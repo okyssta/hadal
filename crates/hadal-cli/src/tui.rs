@@ -396,26 +396,27 @@ impl TurnLine {
     /// header plus body rows; everything else is one row.
     fn rows(&self, show_thinking: bool) -> Vec<Line<'static>> {
         match self.kind {
-            "user" => vec![Line::from(vec![
-                Span::styled(
-                    "▌ ",
-                    Style::default()
+            "user" => split_rows(&self.text, Style::default())
+                .into_iter()
+                .map(|mut line| {
+                    let bar = Style::default()
                         .fg(palette::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(self.text.clone()),
-            ])],
-            "assistant" | "assistant-stream" => vec![Line::from(Span::raw(self.text.clone()))],
-            "tool" => vec![Line::from(Span::styled(
-                format!("→ {}", self.text),
+                        .add_modifier(Modifier::BOLD);
+                    line.spans.insert(0, Span::styled("▌ ", bar));
+                    line
+                })
+                .collect(),
+            "assistant" | "assistant-stream" => split_rows(&self.text, Style::default()),
+            "tool" => split_rows(
+                &format!("→ {}", self.text),
                 Style::default().fg(palette::ACCENT),
-            ))],
-            "image" => vec![Line::from(Span::styled(
-                self.text.clone(),
+            ),
+            "image" => split_rows(
+                &self.text,
                 Style::default()
                     .fg(palette::ACCENT)
                     .add_modifier(Modifier::BOLD),
-            ))],
+            ),
             "thinking" => {
                 if self.expanded || show_thinking {
                     let mut out = vec![Line::from(Span::styled(
@@ -424,7 +425,7 @@ impl TurnLine {
                             .fg(palette::MUTED)
                             .add_modifier(Modifier::BOLD),
                     ))];
-                    for tl in self.text.lines() {
+                    for tl in self.text.replace('\t', "    ").lines() {
                         out.push(Line::from(Span::styled(
                             format!("  {tl}"),
                             Style::default().fg(palette::MUTED),
@@ -450,7 +451,7 @@ impl TurnLine {
                     ))];
                     for tl in self.text.lines().take(40) {
                         out.push(Line::from(Span::styled(
-                            truncate(tl, 200),
+                            truncate(&tl.replace('\t', "    "), 200),
                             Style::default().fg(palette::MUTED),
                         )));
                     }
@@ -462,32 +463,38 @@ impl TurnLine {
                     ))]
                 }
             }
-            "error" => vec![Line::from(Span::styled(
-                self.text.clone(),
-                Style::default().fg(palette::TEXT),
-            ))],
-            "cmd" => vec![Line::from(Span::styled(
-                self.text.clone(),
-                Style::default().fg(palette::ACCENT),
-            ))],
-            _ => vec![Line::from(Span::styled(
-                self.text.clone(),
-                Style::default().fg(palette::MUTED),
-            ))],
+            "error" => split_rows(&self.text, Style::default().fg(palette::TEXT)),
+            "cmd" => split_rows(&self.text, Style::default().fg(palette::ACCENT)),
+            _ => split_rows(&self.text, Style::default().fg(palette::MUTED)),
         }
     }
 }
 
-/// Wrapped row count for one transcript entry, including its trailing blank row.
-fn message_height(l: &TurnLine, width: u16, show_thinking: bool) -> u16 {
-    let mut h = 1u16; // trailing blank separator
-    for line in l.rows(show_thinking) {
+/// One screen line per text line: a `Line` on its own drops newlines, and the
+/// terminal drops tabs.
+fn split_rows(text: &str, style: Style) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r').replace('\t', "    ");
+            Line::from(Span::styled(line, style))
+        })
+        .collect()
+}
+
+/// Wrapped row count of each line.
+fn row_heights(rows: impl Iterator<Item = Line<'static>>, width: u16) -> Vec<u16> {
+    rows.map(|line| {
         let n = Paragraph::new(line)
             .wrap(Wrap { trim: false })
             .line_count(width.max(1));
-        h = h.saturating_add(n.min(u16::MAX as usize) as u16);
-    }
-    h.max(2)
+        n.min(u16::MAX as usize) as u16
+    })
+    .collect()
+}
+
+/// Rows one transcript entry takes, including its trailing blank row.
+fn message_height(rows: &[u16]) -> u32 {
+    rows.iter().map(|h| *h as u32).sum::<u32>().max(1) + 1
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -542,7 +549,9 @@ struct WrapCache {
     show_thinking: bool,
     len: usize,
     expanded: Vec<bool>,
-    heights: Vec<u16>,
+    heights: Vec<u32>,
+    /// Wrapped height of each line of each entry.
+    rows: Vec<Vec<u16>>,
     last_len: usize,
     total: u32,
 }
@@ -550,6 +559,14 @@ struct WrapCache {
 impl WrapCache {
     fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    fn measure(&mut self, line: &TurnLine, width: u16, show_thinking: bool) {
+        let rows = row_heights(line.rows(show_thinking).into_iter(), width);
+        let height = message_height(&rows);
+        self.heights.push(height);
+        self.rows.push(rows);
+        self.total += height;
     }
 
     /// Bring the cache up to date and return the total wrapped row count.
@@ -567,8 +584,19 @@ impl WrapCache {
         if prefix_ok && self.len == lines.len() {
             if last_len != self.last_len && self.len > 0 {
                 let i = self.len - 1;
-                let h = message_height(&lines[i], width, show_thinking);
-                self.total = self.total - self.heights[i] as u32 + h as u32;
+                // A streaming reply only grows, so its earlier lines keep
+                // their height and only the last one onwards is measured.
+                let grew = lines[i].kind == "assistant-stream" && last_len > self.last_len;
+                let kept = if grew {
+                    self.rows[i].len().saturating_sub(1)
+                } else {
+                    0
+                };
+                let rows = lines[i].rows(show_thinking).into_iter().skip(kept);
+                self.rows[i].truncate(kept);
+                self.rows[i].extend(row_heights(rows, width));
+                let h = message_height(&self.rows[i]);
+                self.total = self.total - self.heights[i] + h;
                 self.heights[i] = h;
             }
             self.last_len = last_len;
@@ -576,9 +604,7 @@ impl WrapCache {
         }
         if prefix_ok && lines.len() > self.len {
             for i in self.len..lines.len() {
-                let h = message_height(&lines[i], width, show_thinking);
-                self.heights.push(h);
-                self.total += h as u32;
+                self.measure(&lines[i], width, show_thinking);
             }
             self.len = lines.len();
             self.expanded = expanded;
@@ -590,11 +616,10 @@ impl WrapCache {
         self.len = lines.len();
         self.expanded = expanded;
         self.heights.clear();
+        self.rows.clear();
         self.total = 0;
         for l in lines {
-            let h = message_height(l, width, show_thinking);
-            self.heights.push(h);
-            self.total += h as u32;
+            self.measure(l, width, show_thinking);
         }
         self.last_len = last_len;
         self.total
@@ -3405,11 +3430,22 @@ impl App {
                 // First message whose bottom edge is below the viewport.
                 let mut start = 0usize;
                 let mut acc = 0u32;
-                while start + 1 < cache.len && acc + cache.heights[start] as u32 <= scroll {
-                    acc += cache.heights[start] as u32;
+                while start + 1 < cache.len && acc + cache.heights[start] <= scroll {
+                    acc += cache.heights[start];
                     start += 1;
                 }
-                local = (scroll - acc).min(u16::MAX as u32) as u16;
+                // Lines of the first entry that are wholly above the screen are
+                // left out, so a long reply costs no more than a short one.
+                let mut above = scroll - acc;
+                let mut hidden = 0;
+                for h in cache.rows.get(start).into_iter().flatten() {
+                    if above < *h as u32 {
+                        break;
+                    }
+                    above -= *h as u32;
+                    hidden += 1;
+                }
+                local = above.min(u16::MAX as u32) as u16;
                 let limit = scroll + pane.height as u32;
                 let mut row = acc;
                 let mut margin = 2usize;
@@ -3425,10 +3461,12 @@ impl App {
                         if l.collapsible() {
                             block_rows.push((row.min(u16::MAX as u32) as u16, i));
                         }
-                        text.lines.extend(l.rows(self.show_thinking));
+                        let skip = if i == start { hidden } else { 0 };
+                        text.lines
+                            .extend(l.rows(self.show_thinking).into_iter().skip(skip));
                         text.lines.push(Line::from(""));
                     }
-                    row += cache.heights[i] as u32;
+                    row += cache.heights[i];
                     i += 1;
                 }
             }
@@ -5341,6 +5379,10 @@ async fn run_loop(
     });
     let mut needs_draw = true;
     let mut last_tick = Instant::now();
+    // While a reply streams, redraw at most ~30 times a second; keys and mouse
+    // still redraw at once.
+    let mut last_draw = Instant::now();
+    let mut typed = false;
     loop {
         if app.quit {
             break;
@@ -5576,13 +5618,16 @@ async fn run_loop(
             app.exit_hidden_tab();
         }
 
-        if needs_draw {
+        if needs_draw && (typed || !app.busy || last_draw.elapsed() >= Duration::from_millis(33)) {
             terminal.draw(|f| app.draw(f))?;
             needs_draw = false;
+            typed = false;
+            last_draw = Instant::now();
         }
 
         if event::poll(Duration::from_millis(if app.needs_tick() { 8 } else { 50 }))? {
             needs_draw = true;
+            typed = true;
             let ev = event::read()?;
             match ev {
                 Event::Mouse(me) => {
@@ -7707,6 +7752,74 @@ mod tests {
             samples.sort_by(f64::total_cmp);
             let median = samples[samples.len() / 2];
             eprintln!("key echo median {w}x{h}: {median:.2} ms (4k history)");
+        }
+    }
+
+    fn screen(terminal: &Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn newlines_and_indentation_survive_in_the_transcript() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("user", "u-first\nu-second");
+        app.push("assistant", "alpha\n\n\tbravo");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows = screen(&terminal);
+        let row = |word: &str| rows.iter().position(|r| r.contains(word)).unwrap();
+        assert_eq!(row("u-second"), row("u-first") + 1);
+        assert_eq!(row("bravo"), row("alpha") + 2);
+        assert!(rows[row("bravo")].contains("    bravo"));
+    }
+
+    #[test]
+    fn a_streaming_reply_stays_pinned_to_its_last_line() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("assistant-stream", "line 0");
+        for i in 1..300 {
+            let text = &mut app.lines.back_mut().unwrap().text;
+            if i % 5 == 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!("\nline {i}"));
+            if i % 7 == 0 {
+                text.push_str(&" long words that wrap".repeat(12));
+            }
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
+        assert!(screen(&terminal).iter().any(|r| r.contains("line 299")));
+        // Measuring only the new lines gives the same total as measuring all.
+        let incremental = app.wrap_cache.borrow().total;
+        app.wrap_cache.borrow_mut().clear();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.wrap_cache.borrow().total, incremental);
+    }
+
+    #[test]
+    #[ignore = "manual timing probe"]
+    fn long_reply_draw_cost() {
+        let (mut app, mut terminal) = test_app();
+        for paragraphs in [50usize, 250, 1000] {
+            app.lines.clear();
+            app.wrap_cache.borrow_mut().clear();
+            let block = "Some ordinary reply text with `code` and a few more words to wrap.\n\n```rust\nlet x = 1;\n```\n\n";
+            app.push("assistant-stream", block.repeat(paragraphs));
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let mut samples = Vec::new();
+            for _ in 0..20 {
+                app.lines.back_mut().unwrap().text.push_str(" more");
+                let t = Instant::now();
+                terminal.draw(|f| app.draw(f)).unwrap();
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            let bytes = app.lines.back().unwrap().text.len();
+            println!("streaming draw, {bytes} bytes: {:.2} ms", samples[10]);
         }
     }
 
