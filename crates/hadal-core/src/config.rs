@@ -134,39 +134,6 @@ fn default_true() -> bool {
 fn is_stored_auth(mode: &AuthMode) -> bool {
     *mode == AuthMode::Stored
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ServerConfig {
-    #[serde(default = "default_host")]
-    pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    /// Public origin used in pairing links, e.g. https://hadal.example.com
-    #[serde(default)]
-    pub public_url: String,
-    /// Loopback requests are trusted without a device token when true.
-    #[serde(default = "default_true")]
-    pub trust_loopback: bool,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            host: default_host(),
-            port: default_port(),
-            public_url: String::new(),
-            trust_loopback: true,
-        }
-    }
-}
-
-fn default_host() -> String {
-    "127.0.0.1".into()
-}
-fn default_port() -> u16 {
-    8787
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalMode {
@@ -418,200 +385,6 @@ pub struct BotConfig {
     pub allowed_tools: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SlackConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_slack_bot_env")]
-    pub bot_token_env: String,
-    #[serde(default = "default_slack_secret_env")]
-    pub signing_secret_env: String,
-    /// Empty allows every channel the bot is invited to.
-    #[serde(default)]
-    pub allowed_channels: Vec<String>,
-    /// Slack API base, override for tests or a proxy.
-    #[serde(default = "default_slack_api")]
-    pub api_base: String,
-}
-
-impl Default for SlackConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bot_token_env: default_slack_bot_env(),
-            signing_secret_env: default_slack_secret_env(),
-            allowed_channels: Vec::new(),
-            api_base: default_slack_api(),
-        }
-    }
-}
-
-fn default_slack_api() -> String {
-    "https://slack.com/api".into()
-}
-
-fn default_slack_bot_env() -> String {
-    "SLACK_BOT_TOKEN".into()
-}
-fn default_slack_secret_env() -> String {
-    "SLACK_SIGNING_SECRET".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DiscordConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_discord_public_env")]
-    pub public_key_env: String,
-    /// Empty allows every channel the bot is invited to.
-    #[serde(default)]
-    pub allowed_channels: Vec<String>,
-    /// Discord API base, override for tests or a proxy.
-    #[serde(default = "default_discord_api")]
-    pub api_base: String,
-}
-
-impl Default for DiscordConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            public_key_env: default_discord_public_env(),
-            allowed_channels: Vec::new(),
-            api_base: default_discord_api(),
-        }
-    }
-}
-
-fn default_discord_public_env() -> String {
-    "DISCORD_PUBLIC_KEY".into()
-}
-fn default_discord_api() -> String {
-    "https://discord.com/api/v10".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WhatsAppConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_whatsapp_verify_env")]
-    pub verify_token_env: String,
-    #[serde(default = "default_whatsapp_access_env")]
-    pub access_token_env: String,
-    #[serde(default = "default_whatsapp_secret_env")]
-    pub app_secret_env: String,
-    /// Graph API phone number id used to send replies. Empty skips outbound.
-    #[serde(default)]
-    pub phone_number_id: String,
-    /// Empty allows every sender.
-    #[serde(default)]
-    pub allowed_numbers: Vec<String>,
-    #[serde(default = "default_whatsapp_api")]
-    pub api_base: String,
-}
-
-impl Default for WhatsAppConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            verify_token_env: default_whatsapp_verify_env(),
-            access_token_env: default_whatsapp_access_env(),
-            app_secret_env: default_whatsapp_secret_env(),
-            phone_number_id: String::new(),
-            allowed_numbers: Vec::new(),
-            api_base: default_whatsapp_api(),
-        }
-    }
-}
-
-fn default_whatsapp_verify_env() -> String {
-    "WHATSAPP_VERIFY_TOKEN".into()
-}
-fn default_whatsapp_access_env() -> String {
-    "WHATSAPP_ACCESS_TOKEN".into()
-}
-fn default_whatsapp_secret_env() -> String {
-    "WHATSAPP_APP_SECRET".into()
-}
-fn default_whatsapp_api() -> String {
-    "https://graph.facebook.com/v20.0".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct ChannelsConfig {
-    #[serde(default)]
-    pub telegram: TelegramConfig,
-    #[serde(default)]
-    pub webhook: WebhookConfig,
-    #[serde(default)]
-    pub slack: SlackConfig,
-    #[serde(default)]
-    pub discord: DiscordConfig,
-    #[serde(default)]
-    pub whatsapp: WhatsAppConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TelegramConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_telegram_token_env")]
-    pub token_env: String,
-    /// Header value Telegram must send; read from this env var. Empty disables the check.
-    #[serde(default = "default_telegram_secret_env")]
-    pub secret_env: String,
-    /// Empty allows any chat; otherwise only these chat ids may talk to the bot.
-    #[serde(default)]
-    pub allowed_chat_ids: Vec<String>,
-    /// Telegram Bot API base, override for tests or a proxy.
-    #[serde(default = "default_telegram_api")]
-    pub api_base: String,
-}
-
-impl Default for TelegramConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            token_env: default_telegram_token_env(),
-            secret_env: default_telegram_secret_env(),
-            allowed_chat_ids: Vec::new(),
-            api_base: default_telegram_api(),
-        }
-    }
-}
-
-fn default_telegram_api() -> String {
-    "https://api.telegram.org".into()
-}
-
-fn default_telegram_token_env() -> String {
-    "TELEGRAM_BOT_TOKEN".into()
-}
-fn default_telegram_secret_env() -> String {
-    "TELEGRAM_WEBHOOK_SECRET".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WebhookConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Header value required on `POST /channels/webhook`; empty allows any caller.
-    #[serde(default = "default_webhook_secret_env")]
-    pub secret_env: String,
-}
-
-impl Default for WebhookConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            secret_env: default_webhook_secret_env(),
-        }
-    }
-}
-
-fn default_webhook_secret_env() -> String {
-    "HADAL_WEBHOOK_SECRET".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AguiAgentConfig {
     pub id: String,
@@ -712,8 +485,6 @@ impl UiOverrides {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "is_default_value")]
-    pub server: ServerConfig,
     #[serde(default)]
     pub agent: AgentConfig,
     #[serde(default)]
@@ -727,8 +498,6 @@ pub struct Config {
     /// MCP servers spawned over stdio. Tool names are namespaced `mcp__<server>__<tool>`.
     #[serde(default)]
     pub mcp: BTreeMap<String, McpServerConfig>,
-    #[serde(default, skip_serializing_if = "is_default_value")]
-    pub channels: ChannelsConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bots: Vec<BotConfig>,
     /// External AG-UI agents exposed through the `agui_agent` tool.
@@ -859,7 +628,11 @@ impl Config {
     /// Resolve "provider/model", or a bare model id against configured providers.
     pub fn resolve_model(&self, requested: &str) -> Result<(String, String)> {
         if let Some((provider, model)) = requested.split_once('/') {
-            if self.providers.contains_key(provider) {
+            // Accept catalog providers that have no config.toml entry: they
+            // activate on demand from auth.json or an env var.
+            if self.providers.contains_key(provider)
+                || crate::provider::catalog::catalog_entry(provider).is_some()
+            {
                 return Ok((provider.to_string(), model.to_string()));
             }
         }
@@ -887,7 +660,13 @@ impl Config {
     }
 
     pub fn workspace_path(&self) -> PathBuf {
-        expand_tilde(&self.tools.workspace)
+        let configured = self.tools.workspace.trim();
+        // Treat the shipped default as a sentinel so HADAL_HOME moves the
+        // workspace together with the database, skills and credentials.
+        if configured.is_empty() || configured == "~/.hadal/workspace" {
+            return crate::config::hadal_home().join("workspace");
+        }
+        expand_tilde(configured)
     }
 }
 
@@ -1013,8 +792,7 @@ id = "b"
 name = "B"
 "#;
         let cfg: Config = toml::from_str(legacy).unwrap();
-        assert_eq!(cfg.server.port, 9000);
-        assert!(cfg.channels.telegram.enabled);
+        // The gateway and channel tables are gone; old files still load.
         assert_eq!(cfg.bots.len(), 1);
 
         let fresh = toml::to_string_pretty(&Config::default()).unwrap();

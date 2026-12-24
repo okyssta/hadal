@@ -11,6 +11,7 @@ cargo build --release --locked -p hadal-cli
 
 rm -rf "$stage"
 mkdir -p "$stage/docs"
+chmod 755 "$stage" "$stage/docs"
 install -m 755 target/release/hadal "$stage/hadal"
 install -m 644 README.md LICENSE "$stage/"
 install -m 644 docs/*.md "$stage/docs/"
