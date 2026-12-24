@@ -342,6 +342,28 @@ const PRESETS: &[Preset] = &[
         local: false,
         key_header: "",
     },
+    // Signed in with a ChatGPT plan (`crate::oauth`).
+    Preset {
+        id: "chatgpt",
+        kind: ProviderKind::Responses,
+        base_url: "https://api.openai.com/v1",
+        key_env: "",
+        default_model: "gpt-6.2-sol",
+        models: &["gpt-6.2-sol", "gpt-6.1-sol"],
+        local: false,
+        key_header: "",
+    },
+    // The user's own Claude Code CLI and login (`provider::claude_code`).
+    Preset {
+        id: "claude-code",
+        kind: ProviderKind::Anthropic,
+        base_url: "cli://claude",
+        key_env: "",
+        default_model: "sonnet",
+        models: &["sonnet", "opus", "haiku", "fable"],
+        local: false,
+        key_header: "",
+    },
     Preset {
         id: "openai-codex",
         kind: ProviderKind::Responses,
@@ -743,7 +765,7 @@ mod tests {
         for p in PRESETS {
             assert!(seen.insert(p.id), "duplicate preset id: {}", p.id);
         }
-        assert_eq!(seen.len(), 51);
+        assert_eq!(seen.len(), 53);
     }
 
     #[test]

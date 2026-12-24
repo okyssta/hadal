@@ -420,6 +420,7 @@ mod effort_tests {
             max_tokens: Some(32),
             cache_hint: false,
             reasoning_effort: Some(effort),
+            local_agent: None,
         }
     }
 

@@ -134,6 +134,7 @@ async fn a_401_refreshes_once_and_retries() {
         max_tokens: None,
         cache_hint: false,
         reasoning_effort: None,
+        local_agent: None,
     };
     let outcome = provider.stream_chat(request, tx).await.unwrap();
     while rx.recv().await.is_some() {}

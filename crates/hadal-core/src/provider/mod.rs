@@ -12,6 +12,8 @@ use crate::model::{ChatOutcome, ChatRequest, ModelInfo, ProviderEvent};
 pub mod anthropic;
 pub mod catalog;
 pub mod catalog_data;
+pub mod chatgpt;
+pub mod claude_code;
 pub mod gemini;
 pub mod live;
 pub mod openai;
@@ -25,6 +27,11 @@ pub trait Provider: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn models(&self) -> Vec<String>;
     fn default_model(&self) -> String;
+    /// True for a backend that does its own file and shell work (the Claude
+    /// Code CLI) instead of returning tool calls.
+    fn runs_own_tools(&self) -> bool {
+        false
+    }
     /// Discover models from the provider's own models endpoint. The default
     /// falls back to the static config list for providers without discovery.
     async fn list_models(&self) -> Result<Vec<String>> {
@@ -151,6 +158,19 @@ impl ProviderRegistry {
                 ready.insert(entry.id.to_string());
             }
         }
+        // Sign-in providers appear once signed in, even in an older config.
+        for id in ACCOUNT_PROVIDERS {
+            if providers.contains_key(id) || cfg.providers.contains_key(id) {
+                continue;
+            }
+            let Some(pc) = catalog::catalog_provider_config_for(id) else {
+                continue;
+            };
+            if usable(id, &pc) {
+                providers.insert(id.to_string(), build_provider(id, &pc)?);
+                ready.insert(id.to_string());
+            }
+        }
         Ok(Self {
             providers: std::sync::RwLock::new(providers),
             config: std::sync::RwLock::new(cfg.clone()),
@@ -224,7 +244,8 @@ impl ProviderRegistry {
         let cache = self.live.read().unwrap_or_else(|e| e.into_inner());
         self.ready_ids()
             .into_iter()
-            .filter(|id| !custom.contains(id))
+            // Claude Code takes aliases, which need no listing.
+            .filter(|id| !custom.contains(id) && id != "claude-code")
             .filter(|id| {
                 cache
                     .get(id)
@@ -444,6 +465,15 @@ pub fn build_provider(id: &str, pc: &ProviderConfig) -> Result<Arc<dyn Provider>
     } else {
         pc.base_url.clone()
     };
+    match id {
+        "chatgpt" if !pc.custom => {
+            return Ok(Arc::new(chatgpt::ChatGptProvider::new(id, pc, &base)));
+        }
+        "claude-code" if !pc.custom => {
+            return Ok(Arc::new(claude_code::ClaudeCodeProvider::new(id, pc)));
+        }
+        _ => {}
+    }
     let inner = build_inner(id, pc, &base)?;
     if pc.refresh_url.trim().is_empty() {
         return Ok(inner);
@@ -533,7 +563,17 @@ pub fn provider_ready(id: &str, pc: &ProviderConfig) -> bool {
 
 /// `provider_ready` for a config whose stored key has already been filled in,
 /// so loading the registry does not read the credential store once per entry.
+/// Providers backed by an account sign-in instead of a pasted key.
+pub const ACCOUNT_PROVIDERS: [&str; 2] = ["chatgpt", "claude-code"];
+
 fn usable(id: &str, pc: &ProviderConfig) -> bool {
+    if !pc.custom {
+        match id {
+            "chatgpt" => return crate::oauth::chatgpt_signed_in(),
+            "claude-code" => return claude_code::binary().is_some(),
+            _ => {}
+        }
+    }
     if catalog::is_local(id)
         || pc.auth_mode == crate::config::AuthMode::None
         || api_key(pc).is_some()

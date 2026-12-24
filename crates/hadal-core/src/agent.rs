@@ -15,7 +15,9 @@ use crate::error::{HadalError, Result};
 use crate::events::AgentEvent;
 use crate::hooks::{HookCall, HookDecision, ToolHook};
 use crate::memory::memory_context;
-use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
+use crate::model::{
+    ChatMessage, ChatOutcome, ChatRequest, LocalAgent, ProviderEvent, Role, ToolCall, Usage,
+};
 use crate::provider::ProviderRegistry;
 use crate::store::{ConversationStore, Session, ToolAudit};
 use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
@@ -287,6 +289,7 @@ impl Agent {
             max_tokens: Some(4096),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -507,6 +510,18 @@ impl Agent {
             turn_id,
             session_id,
         });
+        // A backend with its own tools is approved once, for the whole turn.
+        let local_agent = if provider.runs_own_tools() {
+            let allow_edits = self
+                .allow_own_tools(session_id, turn_id, &turn_ctx, &events, &cancel, &*approver)
+                .await?;
+            Some(LocalAgent {
+                workspace: turn_ctx.workspace.clone(),
+                allow_edits,
+            })
+        } else {
+            None
+        };
 
         let mut history = repair_tool_history(self.store.list_messages(session_id).await?);
         let attempts = route_attempts(
@@ -599,7 +614,10 @@ impl Agent {
                 } else {
                     None
                 },
+                local_agent: local_agent.clone(),
             };
+            // Replaying a cached reply would skip the work it did.
+            let use_cache = use_cache && local_agent.is_none();
 
             let cache_key = ResponseCache::key(&session.provider, &req);
             let mut outcome = if let Some(mut hit) = if use_cache {
@@ -843,6 +861,53 @@ impl Agent {
         });
         self.maybe_learn(&provider, &session.model, session_id, &history);
         Ok(final_message_id)
+    }
+
+    /// May a backend with its own tools edit the workspace during this turn?
+    /// Without that it runs in its plan mode, which only reads.
+    async fn allow_own_tools(
+        &self,
+        session_id: Uuid,
+        turn_id: Uuid,
+        ctx: &ToolCtx,
+        events: &broadcast::Sender<AgentEvent>,
+        cancel: &Arc<CancelFlag>,
+        approver: &dyn Approver,
+    ) -> Result<bool> {
+        match self.config.approval_mode {
+            ApprovalMode::Deny => Ok(false),
+            ApprovalMode::Auto => Ok(true),
+            ApprovalMode::Ask => {
+                let approval_id = Uuid::new_v4().to_string();
+                let call_id = format!("claude-code-{turn_id}");
+                let name = "claude_code".to_string();
+                let arguments = serde_json::json!({"edit_files_in": ctx.workspace});
+                let reason =
+                    "let Claude Code edit files for this turn (deny: it only plans)".to_string();
+                let _ = events.send(AgentEvent::ApprovalRequest {
+                    turn_id,
+                    approval_id: approval_id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    reason: reason.clone(),
+                });
+                let request = ApprovalRequest {
+                    session_id,
+                    turn_id,
+                    approval_id,
+                    call_id,
+                    name,
+                    arguments,
+                    reason,
+                };
+                let decision = tokio::select! {
+                    decision = approver.approve(request) => decision?,
+                    _ = cancel.cancelled() => ApprovalDecision::Deny,
+                };
+                Ok(decision != ApprovalDecision::Deny)
+            }
+        }
     }
 
     /// Distill durable facts in the background. This never blocks the turn and a
@@ -1093,6 +1158,7 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             max_tokens: Some(4096),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1244,6 +1310,7 @@ async fn extract_facts(
         max_tokens: Some(2048),
         cache_hint: false,
         reasoning_effort: None,
+        local_agent: None,
     };
     let (tx, mut rx) = mpsc::channel(64);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });

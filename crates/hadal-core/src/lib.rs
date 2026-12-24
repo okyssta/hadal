@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod mcp_http;
 pub mod memory;
 pub mod model;
+pub mod oauth;
 pub mod openclaw;
 pub mod provider;
 pub mod skills;

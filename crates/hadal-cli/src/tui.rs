@@ -942,6 +942,9 @@ struct App {
     models_rx: Option<mpsc::Receiver<ModelsReport>>,
     models_wanted: std::collections::BTreeSet<String>,
     models_rev: u64,
+    /// Browser sign-in in progress: the provider it was for, or why it failed.
+    login_rx: Option<mpsc::Receiver<std::result::Result<String, String>>>,
+    login_task: Option<tokio::task::JoinHandle<()>>,
     /// Why the last refresh failed, per provider.
     models_errors: std::collections::BTreeMap<String, String>,
     // click targets for collapsible blocks: (row, line index)
@@ -1068,6 +1071,8 @@ impl App {
             models_wanted: Default::default(),
             models_rev: 0,
             models_errors: Default::default(),
+            login_rx: None,
+            login_task: None,
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
             queued_images: Vec::new(),
@@ -1522,7 +1527,10 @@ impl App {
                         self.dialog_query.clear();
                         self.dialog_index = 0;
                         self.dialog_scroll = 0;
-                        if ready {
+                        if ready
+                            || hadal_core::provider::ACCOUNT_PROVIDERS.contains(&provider.as_str())
+                            || crate::login::account_for(&provider).is_some()
+                        {
                             self.account_target = Some(provider);
                             self.dialog = Dialog::Accounts;
                         } else {
@@ -1542,6 +1550,18 @@ impl App {
                             self.dialog = Dialog::ConnectKey;
                             self.dialog_query.clear();
                             self.dialog_index = 0;
+                        }
+                        "__login__" => self.start_login(&provider).await,
+                        "__logout__" => {
+                            match hadal_core::oauth::chatgpt_sign_out() {
+                                Ok(()) => {
+                                    self.agent.providers.remove(&provider);
+                                    self.push("cmd", "signed out of ChatGPT");
+                                }
+                                Err(e) => self.push("error", format!("could not sign out: {e}")),
+                            }
+                            self.account_target = None;
+                            self.close_dialog();
                         }
                         "__models__" => {
                             self.dialog = Dialog::Models;
@@ -2564,6 +2584,67 @@ impl App {
         self.wizard.fetch_error = None;
     }
 
+    async fn start_login(&mut self, provider: &str) {
+        let Some(account) = crate::login::account_for(provider) else {
+            return;
+        };
+        self.account_target = None;
+        self.close_dialog();
+        // Only one redirect listener at a time.
+        if let Some(task) = self.login_task.take() {
+            task.abort();
+        }
+        let login = match hadal_core::oauth::begin(account).await {
+            Ok(login) => login,
+            Err(e) => {
+                self.push("error", format!("could not start sign-in: {e}"));
+                return;
+            }
+        };
+        self.push(
+            "cmd",
+            format!(
+                "Opening your browser to sign in. If it does not open, visit:\n{}",
+                login.url
+            ),
+        );
+        crate::login::open_browser(&login.url);
+        let provider = provider.to_string();
+        let (tx, rx) = mpsc::channel(1);
+        self.login_task = Some(tokio::spawn(async move {
+            let result = crate::login::complete(login).await.map(|()| provider);
+            let _ = tx.send(result).await;
+        }));
+        self.login_rx = Some(rx);
+    }
+
+    fn login_poll(&mut self) -> bool {
+        let Some(result) = self.login_rx.as_mut().and_then(|rx| rx.try_recv().ok()) else {
+            return false;
+        };
+        self.login_rx = None;
+        let loaded = result.and_then(|provider| {
+            self.agent
+                .reload_provider(&provider)
+                .map(|()| provider)
+                .map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(provider) => {
+                self.push(
+                    "cmd",
+                    format!(
+                        "signed in to {} · pick a model with /models",
+                        display_provider(&self.config, &provider)
+                    ),
+                );
+                self.refresh_models(vec![provider]);
+            }
+            Err(e) => self.push("error", format!("sign-in failed: {e}")),
+        }
+        true
+    }
+
     /// Fetch current model lists in the background. Ids that arrive while a
     /// fetch is running wait for the next one.
     fn refresh_models(&mut self, ids: Vec<String>) {
@@ -2895,6 +2976,7 @@ impl App {
                 max_tokens: Some(8),
                 cache_hint: false,
                 reasoning_effort: None,
+                local_agent: None,
             };
             let (dtx, mut drx) = mpsc::channel(16);
             let drain = tokio::spawn(async move { while drx.recv().await.is_some() {} });
@@ -4158,6 +4240,8 @@ impl App {
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let popular = [
+            "chatgpt",
+            "claude-code",
             "openai",
             "anthropic",
             "google",
@@ -4179,7 +4263,12 @@ impl App {
                 continue;
             }
             let (detail, cur) = self.provider_state(id, &ready, &entry);
-            popular_rows.push(Row::item(id, detail, (id.to_string(), String::new()), cur));
+            popular_rows.push(Row::item(
+                display_provider(&self.config, id),
+                detail,
+                (id.to_string(), String::new()),
+                cur,
+            ));
         }
         let mut service_rows = Vec::new();
         // Config-managed and custom endpoints first, merged by ID with the
@@ -4250,12 +4339,51 @@ impl App {
                 }
             }
         }
-        out.push(Row::item(
-            "Add account",
-            "paste a key",
-            ("__add__".into(), String::new()),
-            false,
-        ));
+        let ready = self.agent.providers.ready_ids().contains(&provider);
+        let item = |label: &str, detail: &str, id: &str| {
+            Row::item(label, detail, (id.into(), String::new()), false)
+        };
+        match provider.as_str() {
+            "chatgpt" => {
+                if ready {
+                    out.push(Row::note(
+                        "Signed in · usage counts against your ChatGPT plan",
+                    ));
+                    out.push(item("Sign out", "forget the tokens", "__logout__"));
+                    out.push(item("Browse models", "for this provider", "__models__"));
+                }
+                out.push(item(
+                    "Continue with ChatGPT",
+                    "opens your browser",
+                    "__login__",
+                ));
+                return out;
+            }
+            "claude-code" => {
+                if ready {
+                    out.push(Row::note(
+                        "Runs your installed Claude Code and its own login",
+                    ));
+                    out.push(Row::note("Not logged in? Run: claude auth login"));
+                    out.push(item("Browse models", "for this provider", "__models__"));
+                } else {
+                    out.push(Row::note("Claude Code is not on your PATH"));
+                    out.push(Row::note(
+                        "Install it, run claude auth login, restart Hadal",
+                    ));
+                }
+                return out;
+            }
+            "openrouter" => {
+                out.push(item(
+                    "Sign in with OpenRouter",
+                    "opens your browser",
+                    "__login__",
+                ));
+            }
+            _ => {}
+        }
+        out.push(item("Add account", "paste a key", "__add__"));
         let accounts = crate::creds::accounts(&provider);
         if accounts.is_empty() {
             out.push(Row::note("No saved accounts"));
@@ -4305,6 +4433,11 @@ impl App {
                 );
             }
             return ("✓ connected".into(), id == self.session.provider);
+        }
+        match id {
+            "chatgpt" => return ("sign in".into(), false),
+            "claude-code" => return ("needs Claude Code".into(), false),
+            _ => {}
         }
         if entry.auth_mode == hadal_core::config::AuthMode::None {
             return ("no key needed".into(), false);
@@ -5640,6 +5773,9 @@ async fn run_loop(
         }
         was_picking = picking;
         if app.models_poll() {
+            needs_draw = true;
+        }
+        if app.login_poll() {
             needs_draw = true;
         }
         if app.pending_approval.is_none() {
@@ -7457,6 +7593,11 @@ fn cycle(values: &[&str], current: Option<&str>) -> String {
 }
 
 fn display_provider(cfg: &Config, id: &str) -> String {
+    match id {
+        "chatgpt" => return "ChatGPT plan".to_string(),
+        "claude-code" => return "Claude Code".to_string(),
+        _ => {}
+    }
     cfg.providers
         .get(id)
         .map(|pc| {

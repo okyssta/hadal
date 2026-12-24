@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use hadal_core::config::ProviderKind;
 use hadal_core::model::{Attachment, ChatMessage, ChatRequest};
+use hadal_core::provider::ACCOUNT_PROVIDERS;
 use hadal_core::provider::{build_provider, catalog};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -114,9 +115,13 @@ fn expected_path(kind: ProviderKind, model: &str) -> String {
 #[tokio::test]
 async fn every_preset_builds_sends_its_wire_format_and_parses() {
     let presets = catalog::default_providers();
-    assert_eq!(presets.len(), 51, "preset count drifted");
+    assert_eq!(presets.len(), 53, "preset count drifted");
     let mut checked = 0;
     for (id, mut pc) in presets {
+        // Signed-in providers take no pasted key; they have their own tests.
+        if ACCOUNT_PROVIDERS.contains(&id.as_str()) {
+            continue;
+        }
         pc.enabled = true;
         pc.api_key = Some("test-key".into());
         pc.api_key_env = String::new();
@@ -133,6 +138,7 @@ async fn every_preset_builds_sends_its_wire_format_and_parses() {
             max_tokens: Some(16),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let collect = tokio::spawn(async move {
@@ -222,7 +228,7 @@ async fn final_sse_frame_without_blank_line_is_parsed() {
     for (kind, payload) in cases {
         let (id, mut pc) = catalog::default_providers()
             .into_iter()
-            .find(|(_, p)| p.kind == kind)
+            .find(|(id, p)| p.kind == kind && !ACCOUNT_PROVIDERS.contains(&id.as_str()))
             .unwrap_or_else(|| panic!("{kind:?}: no preset"));
         pc.enabled = true;
         pc.api_key = Some("test-key".into());
@@ -239,6 +245,7 @@ async fn final_sse_frame_without_blank_line_is_parsed() {
             max_tokens: Some(16),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let collect = tokio::spawn(async move {
@@ -316,7 +323,7 @@ async fn image_attachments_use_each_wire_format() {
     ] {
         let (id, mut pc) = catalog::default_providers()
             .into_iter()
-            .find(|(_, p)| p.kind == kind)
+            .find(|(id, p)| p.kind == kind && !ACCOUNT_PROVIDERS.contains(&id.as_str()))
             .unwrap_or_else(|| panic!("{kind:?}: no preset"));
         pc.enabled = true;
         pc.api_key = Some("test-key".into());
@@ -334,6 +341,7 @@ async fn image_attachments_use_each_wire_format() {
             max_tokens: Some(16),
             cache_hint: false,
             reasoning_effort: None,
+            local_agent: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let collect = tokio::spawn(async move { while rx.recv().await.is_some() {} });

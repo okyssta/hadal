@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod creds;
+mod login;
 mod palette;
 mod picker;
 mod tui;
@@ -115,6 +116,9 @@ enum Commands {
         /// Read the token from this environment variable instead of stdin.
         #[arg(long)]
         token_env: Option<String>,
+        /// Sign in with a browser (OpenRouter; `chatgpt` always does).
+        #[arg(long)]
+        browser: bool,
     },
     /// Write a consistent SQLite snapshot of sessions, memory and settings.
     Backup {
@@ -209,7 +213,30 @@ async fn main() -> Result<()> {
         Commands::Auth {
             provider,
             token_env,
+            browser,
         } => {
+            if provider == "claude-code" {
+                // Claude Code signs in itself; Hadal never sees the credential.
+                let binary = hadal_core::provider::claude_code::binary()
+                    .with_context(|| hadal_core::provider::claude_code::INSTALL_HINT.to_string())?;
+                let status = std::process::Command::new(binary)
+                    .args(["auth", "login"])
+                    .status()
+                    .context("run claude auth login")?;
+                anyhow::ensure!(status.success(), "claude auth login failed");
+                return Ok(());
+            }
+            if let Some(account) =
+                login::account_for(&provider).filter(|_| browser || provider == "chatgpt")
+            {
+                let pending = hadal_core::oauth::begin(account).await?;
+                println!("Sign in here:\n{}\n", pending.url);
+                login::open_browser(&pending.url);
+                login::complete(pending).await.map_err(anyhow::Error::msg)?;
+                println!("signed in to '{provider}'");
+                return Ok(());
+            }
+            anyhow::ensure!(!browser, "'{provider}' has no browser sign-in");
             let mut token = token_env
                 .as_deref()
                 .and_then(|name| std::env::var(name).ok())

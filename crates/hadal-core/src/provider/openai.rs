@@ -539,6 +539,7 @@ mod tests {
             max_tokens: None,
             cache_hint: false,
             reasoning_effort: effort,
+            local_agent: None,
         }
     }
 
@@ -621,6 +622,7 @@ mod off_effort_tests {
             max_tokens: None,
             cache_hint: false,
             reasoning_effort: Some(Effort::Off),
+            local_agent: None,
         };
         let request = p.build_request(&req, false).unwrap().build().unwrap();
         let body = request.body().and_then(|b| b.as_bytes()).unwrap();
