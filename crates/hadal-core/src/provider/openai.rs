@@ -10,7 +10,7 @@ use crate::error::{HadalError, Result};
 use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
 
 use super::sse::SseDecoder;
-use super::{api_key_for, http_client, send_with_retry, truncate};
+use super::{api_key_for, http_client, is_openai_reasoning, send_with_retry, truncate};
 
 pub struct OpenAiProvider {
     id: String,
@@ -61,20 +61,40 @@ impl OpenAiProvider {
                 HadalError::Config(format!("provider '{}' has no API key set", self.id))
             })?)
         };
+        // DeepSeek and Kimi reject a tool request whose earlier replies lost
+        // their reasoning. Other APIs reject the unknown field.
+        let route = format!("{} {}", self.base_url, req.model).to_ascii_lowercase();
+        let wants_reasoning = !req.tools.is_empty()
+            && ["deepseek", "moonshot", "kimi"]
+                .iter()
+                .any(|name| route.contains(name));
         let mut messages = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
-            messages.push(oai_message(m)?);
+            let mut message = oai_message(m)?;
+            if wants_reasoning && m.role == Role::Assistant {
+                message["reasoning_content"] = json!(m.reasoning.as_deref().unwrap_or_default());
+            }
+            messages.push(message);
         }
         let mut body = json!({
             "model": req.model,
             "messages": messages,
             "stream": stream,
         });
-        if let Some(t) = req.temperature {
+        let reasoning_model = is_openai_reasoning(&req.model);
+        if let Some(t) = req.temperature.filter(|_| !reasoning_model) {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_tokens {
-            body["max_tokens"] = json!(m);
+            let openai = ["api.openai.com", "openai.azure.com"]
+                .iter()
+                .any(|host| self.base_url.contains(host));
+            let field = if openai && reasoning_model {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            body[field] = json!(m);
         }
         if let Some(effort) = req.reasoning_effort.and_then(|e| e.openai()) {
             body["reasoning_effort"] = json!(effort);
@@ -305,7 +325,16 @@ impl super::Provider for OpenAiProvider {
                     }
                     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                         for c in calls {
-                            let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let idx = match c.get("index").and_then(Value::as_u64) {
+                                Some(index) => index as usize,
+                                // Some servers send no index; a new id is a new call.
+                                None => match c.get("id").and_then(Value::as_str) {
+                                    Some(id) if !id.is_empty() => {
+                                        tools.iter().position(|t| t.id == id).unwrap_or(tools.len())
+                                    }
+                                    _ => tools.len().saturating_sub(1),
+                                },
+                            };
                             while tools.len() <= idx {
                                 tools.push(ToolAccum::default());
                             }
@@ -438,6 +467,11 @@ async fn parse_full_response(v: Value, tx: mpsc::Sender<ProviderEvent>) -> Resul
         .pointer("/choices/0/message")
         .cloned()
         .unwrap_or(Value::Null);
+    out.reasoning = ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|key| msg.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
     out.content = msg
         .get("content")
         .and_then(Value::as_str)

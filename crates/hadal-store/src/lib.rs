@@ -262,6 +262,13 @@ impl SqliteStore {
             )
             .map_err(|e| HadalError::Store(format!("add messages.attachments: {e}")))?;
         }
+        let has_reasoning = conn
+            .prepare("SELECT reasoning FROM messages LIMIT 0")
+            .is_ok();
+        if !has_reasoning {
+            conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])
+                .map_err(|e| HadalError::Store(format!("add messages.reasoning: {e}")))?;
+        }
 
         let fts = conn
             .execute_batch(
@@ -684,7 +691,7 @@ impl ConversationStore for SqliteStore {
     async fn list_messages(&self, session: Uuid) -> Result<Vec<ChatMessage>> {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
-                "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments
+                "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning
                  FROM messages WHERE session_id=?1 ORDER BY seq ASC",
             )?;
             let rows = stmt
@@ -706,6 +713,8 @@ impl ConversationStore for SqliteStore {
                         tool_call_id,
                         name,
                         attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+                        reasoning: r.get(8)?,
+                        replay: None,
                         created_at: ts(&created),
                     })
                 })?
@@ -980,7 +989,7 @@ impl ConversationStore for SqliteStore {
                 };
                 let rows: Vec<ChatMessage> = {
                     let mut stmt = c.prepare(
-                        "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments
+                        "SELECT id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning
                          FROM messages WHERE session_id=?1 AND seq<=?2 ORDER BY seq ASC",
                     )?;
                     let mapped = stmt.query_map(params![source_id, cutoff], |r| {
@@ -999,6 +1008,8 @@ impl ConversationStore for SqliteStore {
                                 &r.get::<_, String>(7).unwrap_or_else(|_| "[]".into()),
                             )
                             .unwrap_or_default(),
+                            reasoning: r.get(8)?,
+                            replay: None,
                             created_at: ts(&r.get::<_, String>(6)?),
                         })
                     })?;
@@ -1032,8 +1043,8 @@ impl ConversationStore for SqliteStore {
                         message.tool_call_id = Some(calls.get(&old).cloned().unwrap_or(old));
                     }
                     tx.execute(
-                        "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             message.id.to_string(),
                             new_id.to_string(),
@@ -1043,7 +1054,8 @@ impl ConversationStore for SqliteStore {
                             message.tool_call_id,
                             message.name,
                             message.created_at.to_rfc3339(),
-                            serde_json::to_string(&message.attachments)?
+                            serde_json::to_string(&message.attachments)?,
+                            message.reasoning
                         ],
                     )?;
                     tx.execute(
@@ -1069,8 +1081,8 @@ impl ConversationStore for SqliteStore {
         self.with_conn(move |c| {
             let tx = c.transaction()?;
             tx.execute(
-                "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     m.id.to_string(),
                     sid,
@@ -1080,7 +1092,8 @@ impl ConversationStore for SqliteStore {
                     m.tool_call_id,
                     m.name,
                     m.created_at.to_rfc3339(),
-                    serde_json::to_string(&m.attachments)?
+                    serde_json::to_string(&m.attachments)?,
+                        m.reasoning
                 ],
             )?;
             tx.execute(
@@ -1293,8 +1306,8 @@ impl ConversationStore for SqliteStore {
             ));
             for m in system.iter().chain(std::iter::once(&summary_message)).chain(rest.iter()) {
                 tx.execute(
-                    "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    "INSERT INTO messages(id,session_id,role,content,tool_calls,tool_call_id,name,created_at,attachments,reasoning)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![
                         m.id.to_string(),
                         session.to_string(),
@@ -1304,7 +1317,8 @@ impl ConversationStore for SqliteStore {
                         m.tool_call_id,
                         m.name,
                         m.created_at.to_rfc3339(),
-                        serde_json::to_string(&m.attachments)?
+                        serde_json::to_string(&m.attachments)?,
+                        m.reasoning
                     ],
                 )?;
                 tx.execute(

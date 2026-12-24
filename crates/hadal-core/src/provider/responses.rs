@@ -17,7 +17,7 @@ use crate::error::{HadalError, Result};
 use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
 
 use super::sse::SseDecoder;
-use super::{api_key_for, http_client, send_with_retry, truncate};
+use super::{api_key_for, http_client, is_openai_reasoning, send_with_retry, truncate};
 
 pub struct ResponsesProvider {
     id: String,
@@ -68,7 +68,7 @@ impl ResponsesProvider {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
-        if let Some(t) = req.temperature {
+        if let Some(t) = req.temperature.filter(|_| !is_openai_reasoning(&req.model)) {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_tokens {
@@ -357,7 +357,7 @@ impl super::Provider for ResponsesProvider {
                             }
                         }
                     }
-                    "response.completed" => {
+                    "response.completed" | "response.incomplete" => {
                         if let Some(response) = v.get("response") {
                             out.response_id = response
                                 .get("id")

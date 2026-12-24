@@ -378,13 +378,24 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
         .pool_max_idle_per_host(16)
         .tcp_keepalive(std::time::Duration::from_secs(45))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
+        // Per read, not for the whole reply: a long stream stays open.
+        .read_timeout(std::time::Duration::from_secs(300))
         .user_agent(concat!("hadal/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| HadalError::Config(format!("http client: {e}")))
 }
 
 /// Retry only before any stream bytes are consumed.
+/// OpenAI's reasoning models reject `temperature`, and on Chat Completions
+/// `max_tokens`.
+pub(crate) fn is_openai_reasoning(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    ["gpt-5", "o1", "o3", "o4"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+        && !id.contains("chat")
+}
+
 pub(crate) async fn send_with_retry<F>(build: F, provider: &str) -> Result<reqwest::Response>
 where
     F: Fn() -> Result<reqwest::RequestBuilder>,

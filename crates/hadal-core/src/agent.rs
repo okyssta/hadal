@@ -629,9 +629,13 @@ impl Agent {
                 usage: outcome.usage.clone(),
             });
 
-            assign_call_ids(&mut outcome.tool_calls, &history);
+            let renamed = assign_call_ids(&mut outcome.tool_calls, &history);
             let mut assistant = ChatMessage::assistant(outcome.content.clone());
             assistant.tool_calls = outcome.tool_calls.clone();
+            assistant.reasoning =
+                Some(outcome.reasoning.clone()).filter(|reasoning| !reasoning.is_empty());
+            // A replay names the original ids, so it is useless once one changed.
+            assistant.replay = outcome.replay.take().filter(|_| !renamed);
             // Providers reject a history that replays malformed arguments.
             for call in &mut assistant.tool_calls {
                 if call.parsed_args().is_err() {
@@ -1157,16 +1161,19 @@ fn new_call_id() -> String {
 
 /// Some providers number calls per reply (`call_0`), or send no id. Results are
 /// matched by id, so each one must be unique within the session.
-fn assign_call_ids(calls: &mut [ToolCall], history: &[ChatMessage]) {
+fn assign_call_ids(calls: &mut [ToolCall], history: &[ChatMessage]) -> bool {
     let mut seen: HashSet<String> = history
         .iter()
         .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
         .collect();
+    let mut renamed = false;
     for call in calls {
         if call.id.is_empty() || !seen.insert(call.id.clone()) {
             call.id = new_call_id();
+            renamed = true;
         }
     }
+    renamed
 }
 
 struct CompactionSplit {

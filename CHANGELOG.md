@@ -33,6 +33,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   previous summary, and leaves thinking models room to write one.
 - The response cache no longer replays tool calls, and tells apart providers,
   effort levels and attached images.
+- Reasoning effort works on current Claude models (they rejected the thinking
+  budget and `temperature`), and tool loops send signed thinking back.
+- Gemini tool calls return their thought signatures, and tool schemas with
+  `additionalProperties` are accepted.
+- DeepSeek and Kimi get their reasoning back, so tool use works past the first
+  step; servers that omit tool call indexes no longer merge calls.
+- OpenAI reasoning models are no longer sent `temperature` or `max_tokens`.
+- Long streams are no longer cut off after ten minutes, and the Gemini key stays
+  out of request URLs.
+- Anthropic conversations are prompt-cached, not just the system prompt.
 
 ## [0.1.0] - 2026-12-12
 

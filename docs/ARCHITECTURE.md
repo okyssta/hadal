@@ -49,9 +49,9 @@ Provider errors propagate as `HadalError::Provider` / `Upstream`; the turn emits
 async fn stream_chat(&self, req: ChatRequest, tx: Sender<ProviderEvent>) -> Result<ChatOutcome>;
 ```
 
-- **OpenAI-compatible** (`openai.rs`): `/chat/completions`, `stream: true`, optional `stream_options.include_usage`, tool-call deltas accumulated by index, reasoning fields (`reasoning_content`, `reasoning`), non-SSE JSON fallback.
-- **Anthropic** (`anthropic.rs`): `/v1/messages`, system block, tool_use/tool_result conversion, `input_json_delta` assembly, cache breakpoints on system + last tool when `cache_hint`.
-- **Gemini** (`gemini.rs`): `streamGenerateContent?alt=sse`, `systemInstruction`, `functionCall`/`functionResponse`, usage metadata.
+- **OpenAI-compatible** (`openai.rs`): `/chat/completions`, `stream: true`, optional `stream_options.include_usage`, tool-call deltas accumulated by index, reasoning fields (`reasoning_content`, `reasoning`; sent back to DeepSeek and Kimi), non-SSE JSON fallback.
+- **Anthropic** (`anthropic.rs`): `/v1/messages`, system block, tool_use/tool_result conversion, `input_json_delta` assembly, cache breakpoints on system, last tool and last message when `cache_hint`. Claude 4.6+ gets adaptive thinking with `output_config.effort`; older models get a thinking budget. Signed thinking blocks are replayed within the turn.
+- **Gemini** (`gemini.rs`): `streamGenerateContent?alt=sse`, `systemInstruction`, `functionCall`/`functionResponse`, tool schemas in `parametersJsonSchema`, thought signatures replayed within the turn, usage metadata.
 
 Shared:
 

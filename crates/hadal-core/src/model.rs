@@ -113,6 +113,15 @@ pub struct Attachment {
     pub bytes: u64,
 }
 
+/// A reply in the provider's own wire form. Signed thinking blocks and thought
+/// signatures have to be sent back exactly as received, which the neutral
+/// fields cannot rebuild. Only kept for the turn that is running.
+#[derive(Debug, Clone)]
+pub enum Replay {
+    Anthropic(Vec<serde_json::Value>),
+    Gemini(Vec<serde_json::Value>),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -127,6 +136,11 @@ pub struct ChatMessage {
     /// Image metadata and on-disk paths. Bytes never live in the message text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Reasoning text of an assistant reply. DeepSeek and Kimi require it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(skip)]
+    pub replay: Option<Replay>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -159,6 +173,8 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             attachments: Vec::new(),
+            reasoning: None,
+            replay: None,
             created_at: Utc::now(),
         }
     }
@@ -231,6 +247,7 @@ pub struct ChatOutcome {
     pub finish_reason: String,
     /// Raw provider response id, for tracing.
     pub response_id: Option<String>,
+    pub replay: Option<Replay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -296,3 +296,14 @@ async fn compaction_keeps_pairs_together_and_earlier_summaries() {
     assert_paired(&history);
     assert_eq!(history[0].content, "prompt");
 }
+
+#[tokio::test]
+async fn reasoning_text_survives_a_reload() {
+    let rig = Rig::new(Vec::new());
+    let session = rig.session().await;
+    let mut assistant = ChatMessage::assistant("answer");
+    assistant.reasoning = Some("because".into());
+    rig.store.append_message(session, &assistant).await.unwrap();
+    let stored = rig.history(session).await;
+    assert_eq!(stored[0].reasoning.as_deref(), Some("because"));
+}

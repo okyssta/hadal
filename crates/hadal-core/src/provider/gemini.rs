@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -5,7 +7,9 @@ use tokio::sync::mpsc;
 
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{HadalError, Result};
-use crate::model::{ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, Usage};
+use crate::model::{
+    ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Replay, Role, ToolCall, Usage,
+};
 
 use super::sse::SseDecoder;
 use super::{api_key_for, http_client, send_with_retry, truncate};
@@ -59,7 +63,7 @@ impl GeminiProvider {
                 "functionDeclarations": req.tools.iter().map(|t| json!({
                     "name": t.name,
                     "description": t.description,
-                    "parameters": t.parameters,
+                    "parametersJsonSchema": t.parameters,
                 })).collect::<Vec<_>>()
             }]);
         }
@@ -115,7 +119,7 @@ impl super::Provider for GeminiProvider {
         let resp = self
             .client
             .get(format!("{}/models", self.base_url))
-            .query(&[("key", key)])
+            .header("x-goog-api-key", key)
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
@@ -165,7 +169,8 @@ impl super::Provider for GeminiProvider {
         let mut decoder = SseDecoder::new();
         let mut stream = resp.bytes_stream();
         let mut out = ChatOutcome::default();
-        let mut tool_index = 0usize;
+        // The reply's parts as sent, to replay thought signatures.
+        let mut replay: Vec<Value> = Vec::new();
 
         let mut finished = false;
         loop {
@@ -220,9 +225,16 @@ impl super::Provider for GeminiProvider {
                 }
                 if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
                     for p in parts {
+                        keep_part(&mut replay, p);
                         if let Some(text) = p.get("text").and_then(Value::as_str) {
-                            out.content.push_str(text);
-                            let _ = tx.send(ProviderEvent::TextDelta(text.to_string())).await;
+                            if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                                out.reasoning.push_str(text);
+                                let event = ProviderEvent::ReasoningDelta(text.to_string());
+                                let _ = tx.send(event).await;
+                            } else {
+                                out.content.push_str(text);
+                                let _ = tx.send(ProviderEvent::TextDelta(text.to_string())).await;
+                            }
                         }
                         if let Some(fc) = p.get("functionCall") {
                             let name = fc
@@ -231,12 +243,20 @@ impl super::Provider for GeminiProvider {
                                 .unwrap_or("")
                                 .to_string();
                             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            // Gemini often sends no id; one unique across steps
+                            // keeps the reply replayable.
+                            let id = fc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    format!("gemini_{}", uuid::Uuid::new_v4().simple())
+                                });
                             out.tool_calls.push(ToolCall {
-                                id: format!("call_{tool_index}"),
+                                id,
                                 name,
                                 arguments: args.to_string(),
                             });
-                            tool_index += 1;
                         }
                     }
                 }
@@ -244,6 +264,20 @@ impl super::Provider for GeminiProvider {
             if finished {
                 break;
             }
+        }
+        let broken = matches!(
+            out.finish_reason.as_str(),
+            "malformed_function_call" | "unexpected_tool_call"
+        );
+        if broken && out.tool_calls.is_empty() && out.content.is_empty() {
+            return Err(HadalError::Provider {
+                provider: self.id.clone(),
+                message: format!("the model produced no usable reply ({})", out.finish_reason),
+            });
+        }
+        let signed = replay.iter().any(|p| p.get("thoughtSignature").is_some());
+        if signed && !out.tool_calls.is_empty() {
+            out.replay = Some(Replay::Gemini(replay));
         }
         if out.model.is_empty() {
             out.model = req.model.clone();
@@ -262,6 +296,8 @@ impl super::Provider for GeminiProvider {
 fn to_gemini_contents(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
     let mut system = String::new();
     let mut contents: Vec<Value> = Vec::new();
+    // Ids Gemini itself assigned, which its results have to echo.
+    let mut own_ids: HashSet<&str> = HashSet::new();
     for m in history {
         match m.role {
             Role::System => {
@@ -272,12 +308,15 @@ fn to_gemini_contents(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
             }
             Role::User | Role::Tool => {
                 let parts = if m.role == Role::Tool {
-                    json!([{
-                        "functionResponse": {
-                            "name": m.name.clone().unwrap_or_else(|| "tool".into()),
-                            "response": {"result": m.content}
-                        }
-                    }])
+                    let mut response = json!({
+                        "name": m.name.clone().unwrap_or_else(|| "tool".into()),
+                        "response": {"result": m.content}
+                    });
+                    let id = m.tool_call_id.as_deref();
+                    if let Some(id) = id.filter(|id| own_ids.contains(id)) {
+                        response["id"] = json!(id);
+                    }
+                    json!([{ "functionResponse": response }])
                 } else {
                     let mut parts: Vec<Value> = Vec::new();
                     if !m.content.is_empty() {
@@ -296,6 +335,16 @@ fn to_gemini_contents(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
                 push_parts(&mut contents, "user", parts);
             }
             Role::Assistant => {
+                if let Some(Replay::Gemini(parts)) = &m.replay {
+                    own_ids.extend(
+                        parts
+                            .iter()
+                            .filter_map(|p| p.pointer("/functionCall/id"))
+                            .filter_map(Value::as_str),
+                    );
+                    push_parts(&mut contents, "model", json!(parts));
+                    continue;
+                }
                 let mut parts: Vec<Value> = Vec::new();
                 if !m.content.is_empty() {
                     parts.push(json!({"text": m.content}));
@@ -308,7 +357,39 @@ fn to_gemini_contents(history: &[ChatMessage]) -> Result<(String, Vec<Value>)> {
             }
         }
     }
+    // Compaction can leave the kept history starting on a function call,
+    // which has to follow a user turn.
+    if contents.first().is_some_and(|c| c["role"] == "model") {
+        contents.insert(
+            0,
+            json!({"role": "user", "parts": [{"text": "(continuing)"}]}),
+        );
+    }
     Ok((system, contents))
+}
+
+/// Keep a streamed part for replay. Plain text arrives in many pieces, which
+/// are joined; signed parts stay exactly as received.
+fn keep_part(parts: &mut Vec<Value>, part: &Value) {
+    let plain = |p: &Value| {
+        p.as_object()
+            .is_some_and(|o| o.len() == 1 && o.contains_key("text"))
+    };
+    if plain(part) {
+        if part["text"] == "" {
+            return;
+        }
+        if let Some(last) = parts.last_mut().filter(|last| plain(last)) {
+            let joined = format!(
+                "{}{}",
+                last["text"].as_str().unwrap_or_default(),
+                part["text"].as_str().unwrap_or_default()
+            );
+            last["text"] = json!(joined);
+            return;
+        }
+    }
+    parts.push(part.clone());
 }
 
 fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Value) {
