@@ -859,6 +859,9 @@ struct CliApprover;
 #[async_trait]
 impl Approver for CliApprover {
     async fn approve(&self, req: ApprovalRequest) -> hadal_core::Result<ApprovalDecision> {
+        // Parallel subagents must not share one answer line.
+        static ONE_PROMPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _turn = ONE_PROMPT.lock().await;
         println!(
             "\n\x1b[33mapprove?\x1b[0m {} {}\n  {} [y/N] ",
             req.name, req.arguments, req.reason

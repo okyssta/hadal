@@ -20,7 +20,9 @@ use crate::model::{
 };
 use crate::provider::ProviderRegistry;
 use crate::store::{ConversationStore, Session, ToolAudit};
-use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
+use crate::tools::{Tool, ToolCtx, ToolOutput, ToolRegistry};
+
+mod delegate;
 
 /// Upper bound for one tool result in the model-facing transcript.
 const MAX_TOOL_RESULT_BYTES: usize = 32_000;
@@ -477,7 +479,7 @@ impl Agent {
             .get_session(session_id)
             .await?
             .ok_or_else(|| HadalError::SessionNotFound(session_id.to_string()))?;
-        let provider = match self.providers.get(&session.provider) {
+        let mut provider = match self.providers.get(&session.provider) {
             Some(p) => p,
             None => {
                 // Emit an error event as well as returning: callers such as the
@@ -491,7 +493,7 @@ impl Agent {
                 return Err(HadalError::Config(message));
             }
         };
-        let model_meta = self.providers.model_meta(&session.provider, &session.model);
+        let mut model_meta = self.providers.model_meta(&session.provider, &session.model);
         if attachments.len() > crate::attachment::MAX_IMAGES_PER_MESSAGE {
             return Err(HadalError::Config(format!(
                 "{} images per message max",
@@ -513,7 +515,7 @@ impl Agent {
         // A backend with its own tools is approved once, for the whole turn.
         let local_agent = if provider.runs_own_tools() {
             let allow_edits = self
-                .allow_own_tools(session_id, turn_id, &turn_ctx, &events, &cancel, &*approver)
+                .allow_own_tools(session_id, turn_id, &turn_ctx, &events, &cancel, &approver)
                 .await?;
             Some(LocalAgent {
                 workspace: turn_ctx.workspace.clone(),
@@ -524,11 +526,16 @@ impl Agent {
         };
 
         let mut history = repair_tool_history(self.store.list_messages(session_id).await?);
-        let attempts = route_attempts(
+        let mut attempts = route_attempts(
             &session.provider,
             &session.model,
             &self.config.fallback_models,
         );
+        let delegation = self.providers.delegation();
+        // Offered on top of the registry; a plugin tool of the same name wins.
+        let mut built_in = delegate::specs(&delegation, &session.allowed_tools);
+        built_in.retain(|t| self.tools.get(&t.name).is_none());
+        let offered = |name: &str| built_in.iter().any(|t| t.name == name);
         let first_turn = !history.iter().any(|m| m.role == Role::User);
 
         if first_turn {
@@ -591,7 +598,7 @@ impl Agent {
             }
             steps += 1;
 
-            let tool_specs = if session.allowed_tools.is_empty() {
+            let mut tool_specs = if session.allowed_tools.is_empty() {
                 self.tools.specs()
             } else {
                 self.tools
@@ -600,6 +607,7 @@ impl Agent {
                     .filter(|t| session.allowed_tools.iter().any(|a| a == &t.name))
                     .collect()
             };
+            tool_specs.extend(built_in.iter().cloned());
             let req = ChatRequest {
                 model: session.model.clone(),
                 messages: history.clone(),
@@ -685,7 +693,19 @@ impl Agent {
             }
 
             let truncated = matches!(outcome.finish_reason.as_str(), "length" | "max_tokens");
-            for call in &outcome.tool_calls {
+            let scope = delegate::Scope {
+                session_id,
+                turn_id,
+                ctx: &turn_ctx,
+                events: &events,
+                approver: &approver,
+                cancel: &cancel,
+            };
+            let calls = &outcome.tool_calls;
+            let mut index = 0;
+            while index < calls.len() {
+                let call = &calls[index];
+                index += 1;
                 // Every call still needs a result after a stop.
                 if cancel.is_set() {
                     let out = ToolOutput::err(CANCELLED);
@@ -693,7 +713,44 @@ impl Agent {
                         .await?;
                     continue;
                 }
-                let mut args = match call.parsed_args() {
+                let announce = |call: &ToolCall, arguments: serde_json::Value| {
+                    let _ = events.send(AgentEvent::ToolCall {
+                        turn_id,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments,
+                    });
+                };
+                if call.name == delegate::DELEGATE && offered(delegate::DELEGATE) {
+                    // Consecutive delegations run side by side.
+                    let end = calls[index..]
+                        .iter()
+                        .position(|c| c.name != delegate::DELEGATE)
+                        .map_or(calls.len(), |n| index + n);
+                    let batch = &calls[index - 1..end];
+                    index = end;
+                    for c in batch {
+                        announce(c, c.parsed_args().unwrap_or_default());
+                    }
+                    let results = self
+                        .delegate_all(
+                            batch,
+                            &delegation,
+                            (&session.provider, &session.model),
+                            &session.allowed_tools,
+                            &scope,
+                        )
+                        .await;
+                    for (c, (out, usage, ms)) in batch.iter().zip(results) {
+                        total_usage.merge(&usage);
+                        self.audit_tool(session_id, turn_id, c, "allowed", &out, ms)
+                            .await;
+                        self.finish_tool(session_id, c, out, ms, &events, turn_id, &mut history)
+                            .await?;
+                    }
+                    continue;
+                }
+                let args = match call.parsed_args() {
                     Ok(v) => v,
                     Err(e) => {
                         let hint = if truncated {
@@ -709,140 +766,58 @@ impl Agent {
                         continue;
                     }
                 };
-                let _ = events.send(AgentEvent::ToolCall {
-                    turn_id,
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: args.clone(),
-                });
+                announce(call, args.clone());
+
+                if call.name == delegate::SWITCH_MODEL && offered(delegate::SWITCH_MODEL) {
+                    // For the rest of this reply; the session keeps its model.
+                    let out = match delegate::route(&delegation, &args) {
+                        Ok(Some((name, route))) => match self.providers.get(&route.provider) {
+                            Some(next) if !next.runs_own_tools() => {
+                                provider = next;
+                                session.provider = route.provider.clone();
+                                session.model = route.model.clone();
+                                model_meta =
+                                    self.providers.model_meta(&session.provider, &session.model);
+                                attempts = route_attempts(
+                                    &session.provider,
+                                    &session.model,
+                                    &self.config.fallback_models,
+                                );
+                                ToolOutput::ok(format!(
+                                    "now on {name} ({}/{})",
+                                    session.provider, session.model
+                                ))
+                            }
+                            Some(_) => ToolOutput::err(format!(
+                                "route '{name}' works with its own tools; use delegate for it"
+                            )),
+                            None => ToolOutput::err(format!(
+                                "provider '{}' is not connected",
+                                route.provider
+                            )),
+                        },
+                        Ok(None) => ToolOutput::err("switch_model needs a route"),
+                        Err(e) => ToolOutput::err(e),
+                    };
+                    self.audit_tool(session_id, turn_id, call, "allowed", &out, 0)
+                        .await;
+                    self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
+                        .await?;
+                    continue;
+                }
 
                 let tool_allowed = session.allowed_tools.is_empty()
                     || session.allowed_tools.iter().any(|a| a == &call.name);
                 let Some(tool) = self.tools.get(&call.name).filter(|_| tool_allowed) else {
                     let out = ToolOutput::err(format!("unknown tool '{}'", call.name));
-                    let msg = ChatMessage::tool(&call.id, &call.name, out.content.clone());
-                    self.store.append_message(session_id, &msg).await?;
-                    history.push(msg);
                     self.audit_tool(session_id, turn_id, call, "unknown", &out, 0)
                         .await;
-                    let _ = events.send(AgentEvent::ToolResult {
-                        turn_id,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        output: out.content,
-                        is_error: true,
-                        duration_ms: 0,
-                    });
-                    continue;
-                };
-
-                let mut hook_block: Option<ToolOutput> = None;
-                for hook in &self.hooks {
-                    let hc = HookCall {
-                        tool_name: call.name.clone(),
-                        arguments: args.clone(),
-                        session_id,
-                        turn_id,
-                        call_id: call.id.clone(),
-                    };
-                    match hook.pre_tool_call(&hc).await {
-                        Ok(HookDecision::Allow) => {}
-                        Ok(HookDecision::Rewrite(next)) => args = next,
-                        Ok(HookDecision::Block(reason)) => {
-                            hook_block =
-                                Some(ToolOutput::err(format!("blocked by plugin hook: {reason}")));
-                            break;
-                        }
-                        Err(e) => {
-                            hook_block = Some(ToolOutput::err(format!("plugin hook failed: {e}")));
-                            break;
-                        }
-                    }
-                }
-                if let Some(out) = hook_block {
-                    self.audit_tool(session_id, turn_id, call, "blocked", &out, 0)
-                        .await;
                     self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
                         .await?;
                     continue;
-                }
-
-                let gated = tool.needs_approval(&turn_ctx, &args);
-                if gated && self.config.approval_mode == ApprovalMode::Deny {
-                    let out = ToolOutput::err("refused: this session is read-only");
-                    self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
-                        .await;
-                    self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
-                        .await?;
-                    continue;
-                }
-                if gated && self.config.approval_mode == ApprovalMode::Ask {
-                    let approval_id = Uuid::new_v4().to_string();
-                    let reason = format!(
-                        "tool '{}' can change state or read beyond the workspace",
-                        call.name
-                    );
-                    let _ = events.send(AgentEvent::ApprovalRequest {
-                        turn_id,
-                        approval_id: approval_id.clone(),
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: args.clone(),
-                        reason: reason.clone(),
-                    });
-                    let request = ApprovalRequest {
-                        session_id,
-                        turn_id,
-                        approval_id,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: args.clone(),
-                        reason,
-                    };
-                    let decision = tokio::select! {
-                        decision = approver.approve(request) => decision?,
-                        _ = cancel.cancelled() => ApprovalDecision::Deny,
-                    };
-                    if decision == ApprovalDecision::Deny {
-                        let out = ToolOutput::err(if cancel.is_set() {
-                            CANCELLED
-                        } else {
-                            "user denied this tool call"
-                        });
-                        self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
-                            .await;
-                        self.finish_tool(session_id, call, out, 0, &events, turn_id, &mut history)
-                            .await?;
-                        continue;
-                    }
-                }
-
-                let t0 = Instant::now();
-                let run = AssertUnwindSafe(tool.execute(&turn_ctx, args.clone())).catch_unwind();
-                // Stopping drops the tool's future, which ends its work.
-                let mut out = tokio::select! {
-                    result = run => match result {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(e)) => ToolOutput::err(e.to_string()),
-                        Err(_) => ToolOutput::err(format!("tool '{}' crashed", call.name)),
-                    },
-                    _ = cancel.cancelled() => ToolOutput::err(CANCELLED),
                 };
-                let ms = t0.elapsed().as_millis() as u64;
-                self.audit_tool(session_id, turn_id, call, "allowed", &out, ms)
-                    .await;
-                let hc = HookCall {
-                    tool_name: call.name.clone(),
-                    arguments: args.clone(),
-                    session_id,
-                    turn_id,
-                    call_id: call.id.clone(),
-                };
-                for hook in &self.hooks {
-                    if let Some(content) = hook.post_tool_call(&hc, &out).await {
-                        out.content = content;
-                    }
-                }
+
+                let (out, ms) = self.run_call(&tool, call, args, &scope).await?;
                 self.finish_tool(session_id, call, out, ms, &events, turn_id, &mut history)
                     .await?;
             }
@@ -863,6 +838,122 @@ impl Agent {
         Ok(final_message_id)
     }
 
+    /// Plugin hooks, approval, the tool itself and the audit trail for one
+    /// call, shared by the chat and its subagents. Returns the output and how
+    /// long the tool ran.
+    async fn run_call(
+        &self,
+        tool: &Arc<dyn Tool>,
+        call: &ToolCall,
+        mut args: serde_json::Value,
+        scope: &delegate::Scope<'_>,
+    ) -> Result<(ToolOutput, u64)> {
+        let delegate::Scope {
+            session_id,
+            turn_id,
+            ctx,
+            events,
+            approver,
+            cancel,
+        } = *scope;
+        for hook in &self.hooks {
+            let hc = HookCall {
+                tool_name: call.name.clone(),
+                arguments: args.clone(),
+                session_id,
+                turn_id,
+                call_id: call.id.clone(),
+            };
+            let blocked = match hook.pre_tool_call(&hc).await {
+                Ok(HookDecision::Allow) => continue,
+                Ok(HookDecision::Rewrite(next)) => {
+                    args = next;
+                    continue;
+                }
+                Ok(HookDecision::Block(reason)) => format!("blocked by plugin hook: {reason}"),
+                Err(e) => format!("plugin hook failed: {e}"),
+            };
+            let out = ToolOutput::err(blocked);
+            self.audit_tool(session_id, turn_id, call, "blocked", &out, 0)
+                .await;
+            return Ok((out, 0));
+        }
+
+        let gated = tool.needs_approval(ctx, &args);
+        if gated && self.config.approval_mode == ApprovalMode::Deny {
+            let out = ToolOutput::err("refused: this session is read-only");
+            self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
+                .await;
+            return Ok((out, 0));
+        }
+        if gated && self.config.approval_mode == ApprovalMode::Ask {
+            let approval_id = Uuid::new_v4().to_string();
+            let reason = format!(
+                "tool '{}' can change state or read beyond the workspace",
+                call.name
+            );
+            let _ = events.send(AgentEvent::ApprovalRequest {
+                turn_id,
+                approval_id: approval_id.clone(),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: args.clone(),
+                reason: reason.clone(),
+            });
+            let request = ApprovalRequest {
+                session_id,
+                turn_id,
+                approval_id,
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: args.clone(),
+                reason,
+            };
+            let decision = tokio::select! {
+                decision = approver.approve(request) => decision?,
+                _ = cancel.cancelled() => ApprovalDecision::Deny,
+            };
+            if decision == ApprovalDecision::Deny {
+                let out = ToolOutput::err(if cancel.is_set() {
+                    CANCELLED
+                } else {
+                    "user denied this tool call"
+                });
+                self.audit_tool(session_id, turn_id, call, "denied", &out, 0)
+                    .await;
+                return Ok((out, 0));
+            }
+        }
+
+        let t0 = Instant::now();
+        let run = AssertUnwindSafe(tool.execute(ctx, args.clone())).catch_unwind();
+        // Stopping drops the tool's future, which ends its work.
+        let mut out = tokio::select! {
+            result = run => match result {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => ToolOutput::err(e.to_string()),
+                Err(_) => ToolOutput::err(format!("tool '{}' crashed", call.name)),
+            },
+            _ = cancel.cancelled() => ToolOutput::err(CANCELLED),
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        self.audit_tool(session_id, turn_id, call, "allowed", &out, ms)
+            .await;
+        let hc = HookCall {
+            tool_name: call.name.clone(),
+            arguments: args,
+            session_id,
+            turn_id,
+            call_id: call.id.clone(),
+        };
+        for hook in &self.hooks {
+            if let Some(content) = hook.post_tool_call(&hc, &out).await {
+                out.content = content;
+            }
+        }
+        Ok((out, ms))
+    }
+
     /// May a backend with its own tools edit the workspace during this turn?
     /// Without that it runs in its plan mode, which only reads.
     async fn allow_own_tools(
@@ -872,7 +963,7 @@ impl Agent {
         ctx: &ToolCtx,
         events: &broadcast::Sender<AgentEvent>,
         cancel: &Arc<CancelFlag>,
-        approver: &dyn Approver,
+        approver: &Arc<dyn Approver>,
     ) -> Result<bool> {
         match self.config.approval_mode {
             ApprovalMode::Deny => Ok(false),

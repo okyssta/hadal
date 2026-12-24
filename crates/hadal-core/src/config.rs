@@ -503,6 +503,43 @@ pub struct Config {
     /// External AG-UI agents exposed through the `agui_agent` tool.
     #[serde(default)]
     pub agui_agents: Vec<AguiAgentConfig>,
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub delegation: DelegationConfig,
+}
+
+/// Subagents and the named models they, or the main agent, may run on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelegationConfig {
+    /// Offer the `delegate` tool.
+    pub enabled: bool,
+    /// Route for a task that names none; empty means the chat's own model.
+    pub default_route: String,
+    pub max_parallel: usize,
+    /// Model requests one subagent may make.
+    pub max_steps: u32,
+    pub routes: BTreeMap<String, Route>,
+}
+
+impl Default for DelegationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_route: String::new(),
+            max_parallel: 4,
+            max_steps: 16,
+            routes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub provider: String,
+    pub model: String,
+    /// What the agent reads to choose: "cheap: lookups and summaries".
+    #[serde(default)]
+    pub description: String,
 }
 
 fn is_default_value<T: Default + PartialEq>(v: &T) -> bool {
@@ -611,6 +648,10 @@ impl Config {
         } else {
             toml::Value::Table(Default::default())
         };
+        // Delegation routes can be deleted, so that table is replaced whole.
+        if let Some(table) = doc.as_table_mut() {
+            table.remove("delegation");
+        }
         merge_toml(&mut doc, &overlay);
         let text = toml::to_string_pretty(&doc)
             .map_err(|e| HadalError::Config(format!("serialize config: {e}")))?;

@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Sign in with a ChatGPT plan or OpenRouter from `/connect` or `hadal auth`,
+  and use your own Claude Code login through the `claude-code` provider.
+- Model lists are fetched live from each provider, newest first.
+- `delegate` and `switch_model` tools, with `/delegate` to set model routes.
 - The terminal UI gains session tabs, a `/settings` panel, several accounts per
   provider, custom endpoints, image attachments, reasoning effort and `/dir`.
 - `/backup` and `/doctor` run inside the TUI.

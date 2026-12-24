@@ -74,6 +74,15 @@ impl ProviderRegistry {
         }
     }
 
+    /// Subagent settings, read at the start of each turn.
+    pub fn delegation(&self) -> crate::config::DelegationConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .delegation
+            .clone()
+    }
+
     /// Replace the stored config (after the wizard saves a custom endpoint).
     pub fn set_config(&self, cfg: Config) {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;

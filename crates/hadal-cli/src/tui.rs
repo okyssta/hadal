@@ -310,6 +310,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "toggle reasoning blocks (display only)"),
     ("/compact", "summarize history to free context"),
     ("/approval", "approval mode: smart | full | ask"),
+    ("/delegate", "subagents and the models they may use"),
     ("/new", "new session"),
     ("/sessions", "session list"),
     (
@@ -339,6 +340,7 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/thinking",
     "/compact",
     "/approval",
+    "/delegate",
     "/new",
     "/sessions",
     "/image",
@@ -866,6 +868,8 @@ struct App {
     pending_approval: Option<ApprovalItem>,
     pending_reload: bool,
     approval_rx: mpsc::Receiver<ApprovalItem>,
+    /// Requests waiting for the one on screen: parallel subagents ask at once.
+    approval_queue: VecDeque<ApprovalItem>,
     mode_handle: ModeHandle,
     quit: bool,
     turn_started: Option<Instant>,
@@ -1003,6 +1007,7 @@ impl App {
             pending_approval: None,
             pending_reload: false,
             approval_rx,
+            approval_queue: VecDeque::new(),
             mode_handle,
             quit: false,
             turn_started: None,
@@ -1652,6 +1657,7 @@ impl App {
                 }
                 self.push("cmd", out.join("\n"));
             }
+            "/delegate" => self.delegate_command(""),
             "/goal" => {
                 let cur = self.session.system_extra.clone();
                 self.open_dialog(Dialog::Goal, &cur);
@@ -2643,6 +2649,126 @@ impl App {
             Err(e) => self.push("error", format!("sign-in failed: {e}")),
         }
         true
+    }
+
+    /// Put each waiting approval in front of its tab once that tab is free.
+    fn offer_approvals(&mut self) -> bool {
+        let mut shown = false;
+        for _ in 0..self.approval_queue.len() {
+            let Some(item) = self.approval_queue.pop_front() else {
+                break;
+            };
+            // Nobody is waiting for the answer any more (the turn stopped).
+            if item.reply.is_closed() {
+                continue;
+            }
+            let sid = item.req.session_id;
+            let slot = if sid == self.session.id {
+                &mut self.pending_approval
+            } else if let Some(session) = self.tabs.iter().find(|s| s.id == sid).cloned() {
+                let tab = self
+                    .hidden
+                    .entry(sid)
+                    .or_insert_with(|| TabUi::blank(session));
+                tab.unread = true;
+                &mut tab.pending_approval
+            } else {
+                continue;
+            };
+            if slot.is_none() {
+                *slot = Some(item);
+                shown = true;
+            } else {
+                self.approval_queue.push_back(item);
+            }
+        }
+        shown
+    }
+
+    /// `/delegate`: show or edit the models subagents may run on.
+    fn delegate_command(&mut self, arg: &str) {
+        const USAGE: &str = "/delegate add <name> <provider/model> <what it is for> · \
+/delegate remove <name> · /delegate default <name|none> · /delegate on|off";
+        let mut words = arg.split_whitespace();
+        let verb = words.next().unwrap_or_default();
+        let name = words.next().unwrap_or_default().to_string();
+        let mut next = self.config.delegation.clone();
+        match verb {
+            "" => {
+                let mut out = vec![format!(
+                    "delegation {} · up to {} at once",
+                    if next.enabled { "on" } else { "off" },
+                    next.max_parallel
+                )];
+                for (name, r) in &next.routes {
+                    let default = if *name == next.default_route {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    out.push(format!(
+                        "  {name}{default}: {}/{} · {}",
+                        r.provider, r.model, r.description
+                    ));
+                }
+                if next.routes.is_empty() {
+                    out.push("  no routes: subagents use the chat's model".into());
+                }
+                out.push(USAGE.into());
+                self.push("cmd", out.join("\n"));
+                return;
+            }
+            "on" | "off" => next.enabled = verb == "on",
+            "add" => {
+                let target = words.next().unwrap_or_default();
+                let Some((provider, model)) = target.split_once('/') else {
+                    self.push("error", format!("usage: {USAGE}"));
+                    return;
+                };
+                if self.agent.providers.get(provider).is_none()
+                    && self.agent.reload_provider(provider).is_err()
+                {
+                    self.push("error", format!("unknown provider '{provider}'"));
+                    return;
+                }
+                if name.is_empty() || model.is_empty() {
+                    self.push("error", format!("usage: {USAGE}"));
+                    return;
+                }
+                next.routes.insert(
+                    name.clone(),
+                    hadal_core::config::Route {
+                        provider: provider.to_string(),
+                        model: model.to_string(),
+                        description: words.collect::<Vec<_>>().join(" "),
+                    },
+                );
+            }
+            "remove" if next.routes.remove(&name).is_some() => {
+                if next.default_route == name {
+                    next.default_route.clear();
+                }
+            }
+            "default" if name == "none" => next.default_route.clear(),
+            "default" if next.routes.contains_key(&name) => next.default_route = name.clone(),
+            "remove" | "default" => {
+                self.push("error", format!("no route named '{name}'"));
+                return;
+            }
+            _ => {
+                self.push("error", format!("usage: {USAGE}"));
+                return;
+            }
+        }
+        self.config.delegation = next;
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push("error", format!("could not save: {e}"));
+            return;
+        }
+        let mut shared = self.agent.providers.config();
+        shared.delegation = self.config.delegation.clone();
+        self.agent.providers.set_config(shared);
+        self.push("cmd", "delegation saved");
     }
 
     /// Fetch current model lists in the background. Ids that arrive while a
@@ -5508,6 +5634,7 @@ impl App {
                     self.push("error", "usage: /update [check]");
                 }
             }
+            "/delegate" => self.delegate_command(arg),
             "/approval" => {
                 if arg.is_empty() {
                     self.run_action("/approval").await;
@@ -5790,28 +5917,11 @@ async fn run_loop(
                 needs_draw = true;
             }
         }
-        loop {
-            match app.approval_rx.try_recv() {
-                Ok(item) => {
-                    let sid = item.req.session_id;
-                    if sid == app.session.id {
-                        if app.pending_approval.is_none() {
-                            app.pending_approval = Some(item);
-                        }
-                    } else if let Some(session) = app.tabs.iter().find(|s| s.id == sid).cloned() {
-                        let tab = app
-                            .hidden
-                            .entry(sid)
-                            .or_insert_with(|| TabUi::blank(session));
-                        if tab.pending_approval.is_none() {
-                            tab.pending_approval = Some(item);
-                        }
-                        tab.unread = true;
-                    }
-                    needs_draw = true;
-                }
-                Err(_) => break,
-            }
+        while let Ok(item) = app.approval_rx.try_recv() {
+            app.approval_queue.push_back(item);
+        }
+        if app.offer_approvals() {
+            needs_draw = true;
         }
         // Taken before the events are drained: a turn that has ended by now
         // has sent all of them.
