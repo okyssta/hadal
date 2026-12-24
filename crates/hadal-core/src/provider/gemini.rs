@@ -118,7 +118,7 @@ impl super::Provider for GeminiProvider {
         })?;
         let resp = self
             .client
-            .get(format!("{}/models", self.base_url))
+            .get(format!("{}/models?pageSize=1000", self.base_url))
             .header("x-goog-api-key", key)
             .timeout(std::time::Duration::from_secs(15))
             .send()
@@ -150,7 +150,7 @@ impl super::Provider for GeminiProvider {
             .unwrap_or_default();
         models.sort();
         models.dedup();
-        models.truncate(200);
+        models.truncate(2000);
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),

@@ -828,12 +828,16 @@ struct EditorState {
     return_to: Option<Dialog>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Per provider: how many models it has now, or why the fetch failed.
+type ModelsReport = Vec<(String, std::result::Result<usize, String>)>;
+
+#[derive(Clone, PartialEq, Eq)]
 struct ModelsCacheKey {
     query: String,
     providers: usize,
     current: (String, String),
     prefs_rev: u64,
+    models_rev: u64,
 }
 
 struct App {
@@ -934,6 +938,12 @@ struct App {
     wizard: WizardState,
     wizard_rx: Option<mpsc::Receiver<std::result::Result<Vec<String>, String>>>,
     wizard_test_rx: Option<mpsc::Receiver<std::result::Result<String, String>>>,
+    /// Model list refresh in flight, and the providers waiting for the next one.
+    models_rx: Option<mpsc::Receiver<ModelsReport>>,
+    models_wanted: std::collections::BTreeSet<String>,
+    models_rev: u64,
+    /// Why the last refresh failed, per provider.
+    models_errors: std::collections::BTreeMap<String, String>,
     // click targets for collapsible blocks: (row, line index)
     block_rows: RefCell<Vec<(u16, usize)>>,
     pending_action: Option<String>,
@@ -1054,6 +1064,10 @@ impl App {
             wizard: WizardState::default(),
             wizard_rx: None,
             wizard_test_rx: None,
+            models_rx: None,
+            models_wanted: Default::default(),
+            models_rev: 0,
+            models_errors: Default::default(),
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
             queued_images: Vec::new(),
@@ -1544,6 +1558,8 @@ impl App {
                                         "error",
                                         format!("account selected but provider failed: {e}"),
                                     );
+                                } else {
+                                    self.refresh_models(vec![provider.clone()]);
                                 }
                                 self.push("cmd", format!("{provider} account activated"));
                                 self.account_target = None;
@@ -2546,6 +2562,59 @@ impl App {
         self.wizard_rx = Some(rx);
         self.wizard.fetching = true;
         self.wizard.fetch_error = None;
+    }
+
+    /// Fetch current model lists in the background. Ids that arrive while a
+    /// fetch is running wait for the next one.
+    fn refresh_models(&mut self, ids: Vec<String>) {
+        self.models_wanted.extend(ids);
+        if self.models_rx.is_some() || self.models_wanted.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = std::mem::take(&mut self.models_wanted)
+            .into_iter()
+            .collect();
+        let registry = self.agent.providers.clone();
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let _ = tx.send(registry.refresh_models(&ids).await).await;
+        });
+        self.models_rx = Some(rx);
+    }
+
+    fn models_poll(&mut self) -> bool {
+        let Some(mut rx) = self.models_rx.take() else {
+            return false;
+        };
+        let report = match rx.try_recv() {
+            Ok(report) => report,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                self.models_rx = Some(rx);
+                return false;
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+        };
+        // Keep the highlighted model highlighted while rows move under it.
+        let picking = self.dialog == Dialog::Models;
+        let held = picking
+            .then(|| self.model_rows())
+            .filter(|rows| crate::picker::first_selectable(rows) != self.dialog_index)
+            .and_then(|rows| crate::picker::selected_route(&rows, self.dialog_index));
+        for (id, result) in report.into_iter() {
+            match result {
+                Ok(_) => self.models_errors.remove(&id),
+                Err(error) => self.models_errors.insert(id, fetch_error_copy(&error)),
+            };
+        }
+        self.models_rev = self.models_rev.wrapping_add(1);
+        if picking {
+            let rows = self.model_rows();
+            self.dialog_index = held
+                .and_then(|route| rows.iter().position(|r| r.route.as_ref() == Some(&route)))
+                .unwrap_or_else(|| crate::picker::first_selectable(&rows));
+        }
+        self.refresh_models(Vec::new());
+        true
     }
 
     fn wizard_poll(&mut self) -> bool {
@@ -3897,6 +3966,7 @@ impl App {
             providers: self.agent.providers.ids().len(),
             current: (self.session.provider.clone(), self.session.model.clone()),
             prefs_rev: self.prefs_rev,
+            models_rev: self.models_rev,
         };
         if let Some((cached, rows)) = self.models_cache.borrow().as_ref() {
             if cached == &key {
@@ -3910,64 +3980,52 @@ impl App {
 
     fn build_model_rows(&self) -> Vec<crate::picker::Row> {
         use crate::picker::Row;
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeSet;
         let q = self.dialog_query.trim().to_lowercase();
         let registry = self.agent.providers.clone();
-        let _ready: BTreeSet<String> = registry.ids().into_iter().collect();
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        // (provider, model, detail)
-        let mut entries: Vec<(String, String, String)> = Vec::new();
-        // Configured providers first, including custom endpoints and their
-        // model map keys, so a saved endpoint is always findable.
-        for (pid, pc) in &self.config.providers {
-            if !pc.enabled {
-                continue;
-            }
-            let mut models: Vec<String> = pc.models.clone();
-            for m in pc.model_map.keys() {
-                if !models.contains(m) {
-                    models.push(m.clone());
+        let ready: BTreeSet<String> = registry.ready_ids().into_iter().collect();
+        let mut ids: BTreeSet<String> = registry.ids().into_iter().collect();
+        ids.extend(self.config.providers.keys().cloned());
+        ids.extend(
+            hadal_core::provider::catalog_data::CATALOG
+                .iter()
+                .map(|e| e.id.to_string()),
+        );
+        ids.retain(|id| self.config.providers.get(id).is_none_or(|pc| pc.enabled));
+        let mut order: Vec<String> = ids.into_iter().collect();
+        order.sort_by_key(|id| (*id != self.session.provider, !ready.contains(id)));
+        // (provider, model), each provider's newest models first.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for pid in &order {
+            let mut models = registry.models_for(pid);
+            if models.is_empty() {
+                if let Some(pc) = self.config.providers.get(pid) {
+                    models.extend(pc.models.iter().cloned());
+                    models.extend(pc.model_map.keys().cloned());
+                    if models.is_empty() {
+                        models.push(pc.default_model.clone());
+                    }
                 }
-            }
-            if let Some(p) = registry.get(pid) {
-                let live = p.models();
-                if !live.is_empty() {
-                    models = live;
-                }
-            }
-            if models.is_empty() && !pc.default_model.is_empty() {
-                models.push(pc.default_model.clone());
             }
             // The model in use stays listed, even for an endpoint that names none.
             if *pid == self.session.provider && !models.contains(&self.session.model) {
                 models.insert(0, self.session.model.clone());
             }
+            let mut seen = BTreeSet::new();
             for mid in models {
-                if !mid.is_empty() && seen.insert((pid.clone(), mid.clone())) {
-                    entries.push((pid.clone(), mid, pid.clone()));
+                if !mid.is_empty() && seen.insert(mid.clone()) {
+                    entries.push((pid.clone(), mid));
                 }
             }
         }
-        for e in hadal_core::provider::catalog_data::CATALOG {
-            if let Some(p) = registry.get(e.id) {
-                let live = p.models();
-                if !live.is_empty() {
-                    for mid in live {
-                        if seen.insert((e.id.to_string(), mid.clone())) {
-                            entries.push((e.id.to_string(), mid, e.id.to_string()));
-                        }
-                    }
-                    continue;
-                }
-            }
-            for (i, mid) in e.models.iter().enumerate() {
-                if seen.insert((e.id.to_string(), mid.to_string())) {
-                    let _ = i;
-                    entries.push((e.id.to_string(), mid.to_string(), e.id.to_string()));
-                }
-            }
-        }
+        // "openrouter/" (Browse models) scopes to that provider, newest first.
+        let scope = q
+            .strip_suffix('/')
+            .filter(|p| order.iter().any(|id| id.eq_ignore_ascii_case(p)));
         let matches = |pid: &str, mid: &str| {
+            if let Some(scope) = scope {
+                return pid.eq_ignore_ascii_case(scope);
+            }
             q.is_empty()
                 || pid.to_lowercase().contains(&q)
                 || mid.to_lowercase().contains(&q)
@@ -4010,15 +4068,28 @@ impl App {
             ));
         }
         recent_rows.truncate(5);
-        // Flat search results: exact, prefix, then contains.
+        // Flat search results: exact, prefix, then contains. The sort is stable,
+        // so each provider keeps its newest-first order.
         let mut body_rows = Vec::new();
+        let listed = |pid: &str, mid: &str| {
+            let is = |r: &Row| r.route.as_ref().is_some_and(|(p, m)| p == pid && m == mid);
+            favorite_rows.iter().any(is) || recent_rows.iter().any(is)
+        };
+        let row = |pid: &str, mid: &str| {
+            Row::item(
+                mid.to_string(),
+                display_provider(&self.config, pid),
+                (pid.to_string(), mid.to_string()),
+                pid == self.session.provider && mid == self.session.model,
+            )
+        };
         if !q.is_empty() {
-            let mut flat: Vec<(u8, &(String, String, String))> = entries
+            let mut flat: Vec<(u8, &(String, String))> = entries
                 .iter()
-                .filter(|(pid, mid, _)| matches(pid, mid))
+                .filter(|(pid, mid)| matches(pid, mid))
                 .map(|e| {
                     let mid = e.1.to_lowercase();
-                    let rank = if mid == q {
+                    let rank = if scope.is_some() || mid == q {
                         0
                     } else if mid.starts_with(&q) {
                         1
@@ -4030,64 +4101,23 @@ impl App {
                     (rank, e)
                 })
                 .collect();
-            flat.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.0.to_lowercase().cmp(&b.1.0.to_lowercase()))
-                    .then_with(|| a.1.1.cmp(&b.1.1))
-            });
-            for (_, (pid, mid, _detail)) in flat {
-                let route = (pid.clone(), mid.clone());
-                if favorite_rows
-                    .iter()
-                    .any(|r| r.route.as_ref() == Some(&route))
-                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
-                {
-                    continue;
+            flat.sort_by_key(|(rank, _)| *rank);
+            for (_, (pid, mid)) in flat {
+                if !listed(pid, mid) {
+                    body_rows.push(row(pid, mid));
                 }
-                body_rows.push(Row::item(
-                    mid.clone(),
-                    display_provider(&self.config, pid),
-                    route,
-                    pid == &self.session.provider && mid == &self.session.model,
-                ));
             }
         } else {
-            let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-            for (pid, mid, _) in &entries {
-                let route = (pid.clone(), mid.clone());
-                if favorite_rows
-                    .iter()
-                    .any(|r| r.route.as_ref() == Some(&route))
-                    || recent_rows.iter().any(|r| r.route.as_ref() == Some(&route))
-                {
+            let mut heading = "";
+            for (pid, mid) in &entries {
+                if listed(pid, mid) {
                     continue;
                 }
-                groups
-                    .entry(pid.clone())
-                    .or_default()
-                    .push((pid.clone(), mid.clone()));
-            }
-            // Configured providers first, then catalog providers alphabetically.
-            let mut order: Vec<String> = self.config.providers.keys().cloned().collect();
-            order.sort();
-            for pid in groups.keys() {
-                if !order.contains(pid) {
-                    order.push(pid.clone());
+                if heading != pid {
+                    heading = pid;
+                    body_rows.push(Row::heading(display_provider(&self.config, pid)));
                 }
-            }
-            for pid in order {
-                let Some(items) = groups.get(&pid) else {
-                    continue;
-                };
-                body_rows.push(Row::heading(display_provider(&self.config, &pid)));
-                for (_, mid) in items {
-                    body_rows.push(Row::item(
-                        mid.clone(),
-                        display_provider(&self.config, &pid),
-                        (pid.clone(), mid.clone()),
-                        pid == self.session.provider && mid == &self.session.model,
-                    ));
-                }
+                body_rows.push(row(pid, mid));
             }
         }
         let mut out = Vec::new();
@@ -4673,7 +4703,18 @@ impl App {
                 Dialog::ConnectProvider => &["tab next", "enter choose", "esc back"],
                 _ => &["ctrl+r rename", "ctrl+d remove", "enter activate"],
             };
+            let models_error = (self.dialog == Dialog::Models)
+                .then(|| {
+                    let route = crate::picker::selected_route(&rows, self.dialog_index);
+                    let (provider, _) = route?;
+                    let error = self.models_errors.get(&provider)?;
+                    Some(format!("{provider}: {error} · ctrl+r retry"))
+                })
+                .flatten();
             let (title, placeholder) = match self.dialog {
+                Dialog::Models if self.models_rx.is_some() => {
+                    ("Select model · updating list…", "Search models")
+                }
                 Dialog::Models => ("Select model", "Search models"),
                 Dialog::ConnectProvider => ("Connect an integration", "Search providers"),
                 _ => ("Connected accounts", "Search accounts"),
@@ -4687,7 +4728,7 @@ impl App {
                 scroll: self.dialog_scroll,
                 detail: &detail,
                 footer,
-                error: None,
+                error: models_error.as_deref(),
             };
             let hits = crate::picker::draw(frame, area, &view);
             *self.picker_hits.borrow_mut() = hits;
@@ -5555,6 +5596,7 @@ async fn run_loop(
         }
     });
     let mut needs_draw = true;
+    let mut was_picking = false;
     let mut last_tick = Instant::now();
     // While a reply streams, redraw at most ~30 times a second; keys and mouse
     // still redraw at once.
@@ -5588,6 +5630,16 @@ async fn run_loop(
             needs_draw = true;
         }
         if app.dialog == Dialog::Wizard && app.wizard_poll() {
+            needs_draw = true;
+        }
+        // Opening the model picker refreshes lists older than an hour.
+        let picking = app.dialog == Dialog::Models;
+        if picking && !was_picking {
+            app.refresh_models(app.agent.providers.stale_models(3600));
+            needs_draw = true;
+        }
+        was_picking = picking;
+        if app.models_poll() {
             needs_draw = true;
         }
         if app.pending_approval.is_none() {
@@ -6322,6 +6374,12 @@ async fn run_loop(
                                         }
                                     }
                                     KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && app.dialog == Dialog::Models =>
+                                    {
+                                        app.refresh_models(app.agent.providers.stale_models(0));
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R')
                                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
                                         if app.dialog == Dialog::Accounts {
@@ -6464,10 +6522,13 @@ async fn run_loop(
                                         match store_auth_key(&target, &key_text) {
                                             Ok(()) => {
                                                 match agent.reload_provider(&target) {
-                                                    Ok(()) => app.push(
-                                                        "cmd",
-                                                        format!("connected {target} · key saved without verification"),
-                                                    ),
+                                                    Ok(()) => {
+                                                        app.refresh_models(vec![target.clone()]);
+                                                        app.push(
+                                                            "cmd",
+                                                            format!("connected {target} · key saved, fetching models"),
+                                                        );
+                                                    }
                                                     Err(e) => app.push(
                                                         "error",
                                                         format!("saved key but provider failed to load: {e}"),
@@ -7352,7 +7413,7 @@ fn key_over_remote_http(base_url: &str) -> bool {
 fn fetch_error_copy(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
-        "Timed out after 5s".into()
+        "Timed out".into()
     } else if lower.contains("401") || lower.contains("403") {
         "Access denied · Check key or permissions".into()
     } else if lower.contains("404") || lower.contains("405") {

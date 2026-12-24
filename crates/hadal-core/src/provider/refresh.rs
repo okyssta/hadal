@@ -144,6 +144,18 @@ impl Provider for RefreshingProvider {
     fn default_model(&self) -> String {
         self.default_model.clone()
     }
+    async fn list_models(&self) -> Result<Vec<String>> {
+        let provider = self.inner.read().await.clone();
+        match provider.list_models().await {
+            Err(HadalError::Upstream { status: 401, .. }) => {
+                let _guard = self.refresh_lock.lock().await;
+                self.refresh().await?;
+                let provider = self.inner.read().await.clone();
+                provider.list_models().await
+            }
+            other => other,
+        }
+    }
     async fn stream_chat(
         &self,
         req: ChatRequest,

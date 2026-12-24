@@ -189,7 +189,7 @@ impl super::Provider for AnthropicProvider {
         };
         let mut rb = self
             .client
-            .get(format!("{root}/models"))
+            .get(format!("{root}/models?limit=1000"))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json");
         if self.key_header.is_empty() || self.key_header.eq_ignore_ascii_case("x-api-key") {
@@ -232,7 +232,7 @@ impl super::Provider for AnthropicProvider {
             .unwrap_or_default();
         models.sort();
         models.dedup();
-        models.truncate(200);
+        models.truncate(2000);
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),

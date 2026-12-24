@@ -196,7 +196,7 @@ impl super::Provider for ResponsesProvider {
             .unwrap_or_default();
         models.sort();
         models.dedup();
-        models.truncate(200);
+        models.truncate(2000);
         if models.is_empty() {
             return Err(HadalError::Provider {
                 provider: self.id.clone(),

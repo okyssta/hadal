@@ -13,6 +13,7 @@ pub mod anthropic;
 pub mod catalog;
 pub mod catalog_data;
 pub mod gemini;
+pub mod live;
 pub mod openai;
 pub mod refresh;
 pub mod responses;
@@ -49,6 +50,8 @@ pub struct ProviderRegistry {
     /// providers stay in the registry without a key so `/models` can list
     /// them, but the UI must not call those "connected".
     ready: std::sync::RwLock<BTreeSet<String>>,
+    /// Model lists fetched from the providers, persisted between runs.
+    live: std::sync::RwLock<live::Cache>,
 }
 
 impl ProviderRegistry {
@@ -60,6 +63,7 @@ impl ProviderRegistry {
             providers: std::sync::RwLock::new(providers),
             config: std::sync::RwLock::new(Config::default()),
             ready: std::sync::RwLock::new(ready),
+            live: Default::default(),
         }
     }
 
@@ -151,7 +155,147 @@ impl ProviderRegistry {
             providers: std::sync::RwLock::new(providers),
             config: std::sync::RwLock::new(cfg.clone()),
             ready: std::sync::RwLock::new(ready),
+            live: std::sync::RwLock::new(live::load_cache()),
         })
+    }
+
+    fn live_model(&self, provider: &str, model: &str) -> Option<live::LiveModel> {
+        let cache = self.live.read().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(provider)?
+            .models
+            .iter()
+            .find(|m| m.id == model)
+            .cloned()
+    }
+
+    /// The models to offer for `id`: the fetched list when there is one,
+    /// otherwise the configured and built-in names. A custom endpoint keeps
+    /// exactly what the user chose for it.
+    pub fn models_for(&self, id: &str) -> Vec<String> {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let pc = cfg.providers.get(id);
+        let custom = pc.is_some_and(|pc| pc.custom);
+        let mut out: Vec<String> = Vec::new();
+        if !custom {
+            let cache = self.live.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(id) {
+                out.extend(entry.models.iter().map(|m| m.id.clone()));
+            }
+        }
+        let fetched = !out.is_empty();
+        let mut seen: BTreeSet<String> = out.iter().cloned().collect();
+        let mut add = |out: &mut Vec<String>, model: &str| {
+            if !model.is_empty() && seen.insert(model.to_string()) {
+                out.push(model.to_string());
+            }
+        };
+        if let Some(pc) = pc {
+            if !fetched {
+                pc.models.iter().for_each(|m| add(&mut out, m));
+            }
+            pc.model_map.keys().for_each(|m| add(&mut out, m));
+        }
+        if !fetched && !custom {
+            if let Some(entry) = catalog::catalog_entry(id) {
+                entry.models.iter().for_each(|m| add(&mut out, m));
+            }
+        }
+        if out.is_empty() {
+            if let Some(provider) = self.get(id) {
+                provider.models().iter().for_each(|m| add(&mut out, m));
+            }
+        }
+        out
+    }
+
+    /// Connected providers whose list is missing or older than `max_age_secs`.
+    pub fn stale_models(&self, max_age_secs: u64) -> Vec<String> {
+        let custom: BTreeSet<String> = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .providers
+            .iter()
+            .filter(|(_, pc)| pc.custom)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let now = live::now();
+        let cache = self.live.read().unwrap_or_else(|e| e.into_inner());
+        self.ready_ids()
+            .into_iter()
+            .filter(|id| !custom.contains(id))
+            .filter(|id| {
+                cache
+                    .get(id)
+                    .is_none_or(|e| now.saturating_sub(e.fetched_at) >= max_age_secs)
+            })
+            .collect()
+    }
+
+    /// Fetch current model lists for `ids` and save them. Returns, per
+    /// provider, how many models it has now or why the fetch failed; a failed
+    /// fetch keeps the previous list.
+    pub async fn refresh_models(
+        &self,
+        ids: &[String],
+    ) -> Vec<(String, std::result::Result<usize, String>)> {
+        let listings = ids.iter().map(|id| {
+            let provider = self.get(id);
+            async move {
+                match provider {
+                    Some(p) => p.list_models().await.map_err(|e| e.to_string()),
+                    None => Err("not configured".to_string()),
+                }
+            }
+        });
+        let (listings, dev) = tokio::join!(
+            futures_util::future::join_all(listings),
+            live::fetch_models_dev()
+        );
+        let mut report = Vec::new();
+        let snapshot = {
+            let mut cache = self.live.write().unwrap_or_else(|e| e.into_inner());
+            for (id, listed) in ids.iter().zip(listings) {
+                // Local servers serve what is installed; models.dev must not
+                // invent entries for them.
+                let entry = dev
+                    .as_ref()
+                    .filter(|_| !catalog::is_local(id))
+                    .and_then(|d| d.get(live::dev_id(id)));
+                let (listed, error) = match listed {
+                    Ok(models) => (Some(models), None),
+                    Err(error) => (None, Some(error)),
+                };
+                // A rejected key must be reported, not papered over.
+                let rejected = error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("401") || e.contains("403"));
+                let models = if rejected {
+                    Vec::new()
+                } else {
+                    live::merge(listed, entry)
+                };
+                if models.is_empty() {
+                    report.push((
+                        id.clone(),
+                        Err(error.unwrap_or_else(|| "no usable models listed".into())),
+                    ));
+                    continue;
+                }
+                report.push((id.clone(), Ok(models.len())));
+                cache.insert(
+                    id.clone(),
+                    live::ProviderModels {
+                        fetched_at: live::now(),
+                        models,
+                    },
+                );
+            }
+            cache.clone()
+        };
+        live::save_cache(&snapshot);
+        report
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Provider>> {
@@ -185,8 +329,8 @@ impl ProviderRegistry {
     pub fn all_models(&self) -> Vec<ModelInfo> {
         let mut out = Vec::new();
         let guard = self.providers.read().unwrap_or_else(|e| e.into_inner());
-        for (id, p) in guard.iter() {
-            for m in p.models() {
+        for id in guard.keys() {
+            for m in self.models_for(id) {
                 let meta = self.model_meta(id, &m);
                 out.push(ModelInfo {
                     id: m,
@@ -204,6 +348,7 @@ impl ProviderRegistry {
     /// detected metadata, then the catalog's context window. Unknown stays
     /// `None`; callers decide the labelled default.
     pub fn model_meta(&self, provider: &str, model: &str) -> ResolvedModel {
+        let fetched = self.live_model(provider, model).unwrap_or_default();
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
         let entry = cfg
             .providers
@@ -226,12 +371,21 @@ impl ProviderRegistry {
             context_window: pick(
                 overrides.context_window,
                 detected.context_window,
-                catalog_window,
+                fetched.context.or(catalog_window),
             ),
             max_output_tokens: pick_u32(overrides.max_output_tokens, detected.max_output_tokens),
-            supports_tools: overrides.supports_tools.or(detected.supports_tools),
-            supports_vision: overrides.supports_vision.or(detected.supports_vision),
-            supports_effort: overrides.supports_effort.or(detected.supports_effort),
+            supports_tools: overrides
+                .supports_tools
+                .or(detected.supports_tools)
+                .or(fetched.tools),
+            supports_vision: overrides
+                .supports_vision
+                .or(detected.supports_vision)
+                .or(fetched.vision),
+            supports_effort: overrides
+                .supports_effort
+                .or(detected.supports_effort)
+                .or(fetched.effort),
             detected,
             overrides,
         }
