@@ -33,3 +33,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# A smaller, faster release binary. Keep the default `panic = "unwind"`: the
+# agent loop catches a panicking tool.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
