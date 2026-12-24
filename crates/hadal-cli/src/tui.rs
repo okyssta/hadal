@@ -33,7 +33,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear as ClearWidget, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear as ClearWidget, Padding, Paragraph, Wrap},
 };
 use uuid::Uuid;
 
@@ -293,6 +293,7 @@ const PUFFER_MASKS: &[&[&str]] = &[
 /// Bare command names (no args) so `/` autocomplete and the palette work
 /// exactly like OpenCode: type `/mo`, pick `/models`, it just runs.
 mod delegate;
+mod markdown;
 mod mcp;
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -358,6 +359,17 @@ const COMMAND_SUFFIX: &[&str] = &[
     "/quit",
 ];
 
+/// Model calls the status bar averages over.
+const CALL_WINDOW: usize = 10;
+
+#[derive(Clone, Copy)]
+struct CallStat {
+    input: u64,
+    output: u64,
+    cached: u64,
+    ms: u64,
+}
+
 #[derive(Clone)]
 struct TurnLine {
     kind: &'static str,
@@ -386,12 +398,21 @@ impl TurnLine {
     }
 
     /// The rows this entry takes on screen, spacing included.
-    fn entry_rows(&self, show_thinking: bool) -> Vec<Line<'static>> {
-        let mut rows = self.rows(show_thinking);
+    fn entry_rows(&self, show_thinking: bool, width: u16) -> Vec<Line<'static>> {
+        self.layout(show_thinking, width).0
+    }
+
+    /// The rows, and how many of them a streaming reply can no longer change.
+    fn layout(&self, show_thinking: bool, width: u16) -> (Vec<Line<'static>>, usize) {
+        let (mut rows, mut stable) = match self.kind {
+            "assistant" | "assistant-stream" => markdown::render(&self.text, width),
+            _ => (self.rows(show_thinking), 0),
+        };
         if self.spaced() {
             rows.insert(0, Line::from(""));
+            stable += 1;
         }
-        rows
+        (rows, stable)
     }
     fn header(&self) -> String {
         match self.kind {
@@ -445,7 +466,6 @@ impl TurnLine {
                     line
                 })
                 .collect(),
-            "assistant" | "assistant-stream" => split_rows(&self.text, Style::default()),
             "tool" => split_rows(
                 &format!("→ {}", self.text),
                 Style::default().fg(palette::ACCENT),
@@ -563,10 +583,11 @@ struct TabUi {
     total_in: u64,
     total_out: u64,
     total_cached: u64,
-    last_cache_pct: Option<f64>,
-    stream_chars: u64,
+    /// The latest model calls, newest last, for the status bar's averages.
+    calls: VecDeque<CallStat>,
+    /// Prompt and reply of the latest call: what the context holds now.
+    ctx_last: u64,
     thinking_buf: String,
-    last_tps: f64,
     ctx_chars: u64,
     follow_bottom: bool,
     cwd: std::path::PathBuf,
@@ -593,6 +614,8 @@ struct WrapCache {
     heights: Vec<u32>,
     /// Wrapped height of each line of each entry.
     rows: Vec<Vec<u16>>,
+    /// Lines of the last entry that more text cannot change.
+    stable: usize,
     last_len: usize,
     total: u32,
 }
@@ -603,7 +626,9 @@ impl WrapCache {
     }
 
     fn measure(&mut self, line: &TurnLine, width: u16, show_thinking: bool) {
-        let rows = row_heights(line.entry_rows(show_thinking).into_iter(), width);
+        let (lines, stable) = line.layout(show_thinking, width);
+        self.stable = stable;
+        let rows = row_heights(lines.into_iter(), width);
         let height = message_height(&rows);
         self.heights.push(height);
         self.rows.push(rows);
@@ -625,15 +650,17 @@ impl WrapCache {
         if prefix_ok && self.len == lines.len() {
             if last_len != self.last_len && self.len > 0 {
                 let i = self.len - 1;
-                // A streaming reply only grows, so its earlier lines keep
-                // their height and only the last one onwards is measured.
+                // A streaming reply only grows, so most of its earlier lines
+                // keep their height and need no measuring again.
                 let grew = lines[i].kind == "assistant-stream" && last_len > self.last_len;
                 let kept = if grew {
-                    self.rows[i].len().saturating_sub(1)
+                    self.stable.min(self.rows[i].len())
                 } else {
                     0
                 };
-                let rows = lines[i].entry_rows(show_thinking).into_iter().skip(kept);
+                let (fresh, stable) = lines[i].layout(show_thinking, width);
+                self.stable = stable;
+                let rows = fresh.into_iter().skip(kept);
                 self.rows[i].truncate(kept);
                 self.rows[i].extend(row_heights(rows, width));
                 let h = message_height(&self.rows[i]);
@@ -689,10 +716,9 @@ impl TabUi {
             total_in: 0,
             total_out: 0,
             total_cached: 0,
-            last_cache_pct: None,
-            stream_chars: 0,
+            calls: VecDeque::new(),
+            ctx_last: 0,
             thinking_buf: String::new(),
-            last_tps: 0.0,
             ctx_chars: 0,
             follow_bottom: true,
             cwd,
@@ -890,11 +916,12 @@ struct App {
     total_in: u64,
     total_out: u64,
     total_cached: u64,
-    last_cache_pct: Option<f64>,
-    stream_chars: u64,
+    /// The latest model calls, newest last, for the status bar's averages.
+    calls: VecDeque<CallStat>,
+    /// Prompt and reply of the latest call: what the context holds now.
+    ctx_last: u64,
     thinking_buf: String,
     show_thinking: bool,
-    last_tps: f64,
     ctx_chars: u64,
     git_branch: Option<String>,
     unread: bool,
@@ -910,7 +937,7 @@ struct App {
     body_top: std::cell::Cell<u16>,
     /// Wrapped heights, invalidated by width, block state or new text.
     wrap_cache: RefCell<WrapCache>,
-    ring_rect: RefCell<Option<Rect>>,
+    ctx_rect: RefCell<Option<Rect>>,
     approval_rect: RefCell<Option<Rect>>,
     model_rect: RefCell<Option<Rect>>,
     effort_rect: RefCell<Option<Rect>>,
@@ -918,6 +945,9 @@ struct App {
     tab_rects: RefCell<Vec<(Rect, Uuid)>>,
     /// The add-tab button, including one cell of padding on each side.
     plus_rect: RefCell<Option<Rect>>,
+    /// The `×` of each tab on screen.
+    close_rects: RefCell<Vec<(Rect, Uuid)>>,
+    hover_close: Option<Uuid>,
     /// Visible session rows, sidebar or narrow /sessions panel: (rect, id).
     session_rects: RefCell<Vec<(Rect, Uuid)>>,
     hover_plus: bool,
@@ -926,7 +956,7 @@ struct App {
     approval_highlight: usize,
     effort_open: bool,
     effort_highlight: usize,
-    hover_ring: bool,
+    hover_ctx: bool,
     hover_model: bool,
     hover_effort: bool,
     ctx_window: u64,
@@ -1036,11 +1066,10 @@ impl App {
             total_in: 0,
             total_out: 0,
             total_cached: 0,
-            last_cache_pct: None,
-            stream_chars: 0,
+            calls: VecDeque::new(),
+            ctx_last: 0,
             thinking_buf: String::new(),
             show_thinking: false,
-            last_tps: 0.0,
             ctx_chars: 0,
             git_branch: None,
             unread: false,
@@ -1051,13 +1080,15 @@ impl App {
             body_view_rows: std::cell::Cell::new(0),
             body_top: std::cell::Cell::new(1),
             wrap_cache: RefCell::new(WrapCache::default()),
-            ring_rect: RefCell::new(None),
+            ctx_rect: RefCell::new(None),
             approval_rect: RefCell::new(None),
             model_rect: RefCell::new(None),
             effort_rect: RefCell::new(None),
             picker_hits: RefCell::new(Vec::new()),
             tab_rects: RefCell::new(Vec::new()),
             plus_rect: RefCell::new(None),
+            close_rects: RefCell::new(Vec::new()),
+            hover_close: None,
             session_rects: RefCell::new(Vec::new()),
             hover_plus: false,
             hover_session: None,
@@ -1065,7 +1096,7 @@ impl App {
             approval_highlight: 2,
             effort_open: false,
             effort_highlight: 0,
-            hover_ring: false,
+            hover_ctx: false,
             hover_model: false,
             hover_effort: false,
             ctx_window: 128_000,
@@ -1205,10 +1236,9 @@ impl App {
         std::mem::swap(&mut self.total_in, &mut t.total_in);
         std::mem::swap(&mut self.total_out, &mut t.total_out);
         std::mem::swap(&mut self.total_cached, &mut t.total_cached);
-        std::mem::swap(&mut self.last_cache_pct, &mut t.last_cache_pct);
-        std::mem::swap(&mut self.stream_chars, &mut t.stream_chars);
+        std::mem::swap(&mut self.calls, &mut t.calls);
+        std::mem::swap(&mut self.ctx_last, &mut t.ctx_last);
         std::mem::swap(&mut self.thinking_buf, &mut t.thinking_buf);
-        std::mem::swap(&mut self.last_tps, &mut t.last_tps);
         std::mem::swap(&mut self.ctx_chars, &mut t.ctx_chars);
         std::mem::swap(&mut self.follow_bottom, &mut t.follow_bottom);
         std::mem::swap(&mut self.cwd, &mut t.cwd);
@@ -1312,7 +1342,8 @@ impl App {
         self.total_in = 0;
         self.total_out = 0;
         self.total_cached = 0;
-        self.last_cache_pct = None;
+        self.calls.clear();
+        self.ctx_last = 0;
         self.thinking_buf.clear();
         self.ctx_chars = 0;
         self.queued_images.clear();
@@ -1440,6 +1471,10 @@ impl App {
                 return true;
             }
         }
+        if let Some(sid) = self.close_target(col, row) {
+            self.close_tab_id(sid);
+            return true;
+        }
         let hits: Vec<(Rect, Uuid)> = self.tab_rects.borrow().iter().cloned().collect();
         for (r, sid) in hits {
             if col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height {
@@ -1479,6 +1514,44 @@ impl App {
         true
     }
 
+    /// The tab whose `×` is at this cell.
+    fn close_target(&self, col: u16, row: u16) -> Option<Uuid> {
+        self.close_rects
+            .borrow()
+            .iter()
+            .find(|(r, _)| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+            .map(|(_, sid)| *sid)
+    }
+
+    /// Close one tab, whether it is on screen or behind the active one.
+    fn close_tab_id(&mut self, sid: Uuid) -> bool {
+        if sid == self.session.id {
+            return self.close_tab();
+        }
+        if self
+            .hidden
+            .get(&sid)
+            .is_some_and(|t| t.busy || t.pending_approval.is_some())
+        {
+            self.push("error", "Block close: finish or cancel that turn first");
+            return false;
+        }
+        let Some(pos) = self.tabs.iter().position(|s| s.id == sid) else {
+            return false;
+        };
+        let removed = self.tabs.remove(pos);
+        self.remember_closed(removed);
+        self.hidden.remove(&sid);
+        true
+    }
+
+    fn remember_closed(&mut self, session: Session) {
+        self.closed_tabs.push(session);
+        if self.closed_tabs.len() > 25 {
+            self.closed_tabs.remove(0);
+        }
+    }
+
     fn close_tab(&mut self) -> bool {
         if self.busy || self.pending_approval.is_some() {
             self.push("error", "Block close: finish or cancel this turn first");
@@ -1494,10 +1567,7 @@ impl App {
             .position(|s| s.id == self.session.id)
             .unwrap_or(0);
         let removed = self.tabs.remove(pos);
-        self.closed_tabs.push(removed.clone());
-        if self.closed_tabs.len() > 25 {
-            self.closed_tabs.remove(0);
-        }
+        self.remember_closed(removed.clone());
         let next_id = self.tabs[pos.min(self.tabs.len() - 1)].id;
         if !self.switch_to(next_id) {
             self.pending_reload = true;
@@ -1819,7 +1889,7 @@ impl App {
                 let mut out = vec!["commands (Ctrl+P opens this list anywhere):".into()];
                 out.extend(COMMANDS.iter().map(|(c, d)| format!("  {c:<12} {d}")));
                 out.push("keys: Ctrl+P palette · F2 models · ↑↓ scroll".into());
-                out.push("tabs: Ctrl+Tab next · Ctrl+W close · Ctrl+Shift+T restore".into());
+                out.push("tabs: Ctrl+Tab next · × or Ctrl+W close · Ctrl+Shift+T restore".into());
                 self.push("cmd", out.join("\n"));
             }
             other => {
@@ -3183,16 +3253,53 @@ impl App {
     /// Cheap state that must be ready at first paint. The git branch is
     /// refreshed by a background task so a 50 ms subprocess never sits on the
     /// draw path.
+    /// The model's own window, else the configured one, as the agent does.
     fn refresh_context_window(&mut self) {
-        let w = self.agent.config.context_window;
-        if w > 0 {
-            self.ctx_window = w;
+        let window = self
+            .model_meta()
+            .context_window
+            .unwrap_or(self.agent.config.context_window);
+        if window > 0 {
+            self.ctx_window = window;
         }
     }
 
+    fn record_call(&mut self, usage: &hadal_core::model::Usage, ms: u64) {
+        // A reply from the response cache used nothing.
+        if usage.input_tokens == 0 && usage.output_tokens == 0 {
+            return;
+        }
+        if usage.input_tokens > 0 {
+            self.ctx_last = usage.input_tokens + usage.output_tokens;
+        }
+        if self.calls.len() == CALL_WINDOW {
+            self.calls.pop_front();
+        }
+        self.calls.push_back(CallStat {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cached: usage.cached_tokens,
+            ms,
+        });
+    }
+
+    /// Output tokens per second over the latest calls.
+    fn avg_tps(&self) -> Option<f64> {
+        tokens_per_second(self.calls.iter())
+    }
+
+    /// Share of the latest calls' prompts that came from the provider's cache.
+    fn cache_hit_pct(&self) -> Option<f64> {
+        let (cached, input) = self
+            .calls
+            .iter()
+            .fold((0, 0), |(c, i), call| (c + call.cached, i + call.input));
+        (input > 0).then(|| (cached as f64 / input as f64 * 100.0).min(100.0))
+    }
+
     fn ctx_used_tokens(&self) -> u64 {
-        if self.total_in > 0 {
-            self.total_in
+        if self.ctx_last > 0 {
+            self.ctx_last
         } else {
             self.ctx_chars / 4
         }
@@ -3206,72 +3313,62 @@ impl App {
         }
     }
 
-    fn ctx_detail(&self) -> String {
+    /// The context part of the status bar, shorter on narrow screens.
+    fn context_meter(&self, width: usize) -> Vec<Span<'static>> {
         let used = self.ctx_used_tokens();
-        let pct = self.ctx_pct();
-        let compress_at = self.agent.config.compress_at;
-        let state = if pct >= compress_at as f64 * 100.0 {
-            "compressing soon"
-        } else if pct >= 50.0 {
-            "getting full"
-        } else {
-            "plenty of room"
-        };
-        format!(
-            "context {} / {} ({pct:.1}%) · {} left · compress at {:.0}% · {state}",
-            fmt_tokens(used),
-            fmt_tokens(self.ctx_window),
-            fmt_tokens(self.ctx_window.saturating_sub(used)),
-            compress_at * 100.0,
-        )
-    }
-
-    fn ring_glyph(&self) -> (String, Style) {
-        let pct = self.ctx_pct();
-        let (g, c) = if pct < 1.0 {
-            ("○", palette::FAINT)
-        } else if pct < 25.0 {
-            ("◔", palette::ACCENT)
-        } else if pct < 50.0 {
-            ("◑", palette::ACCENT)
-        } else if pct < 75.0 {
-            ("◕", palette::ACCENT)
-        } else if pct < 95.0 {
-            ("◕", palette::TEXT)
-        } else {
-            ("●", palette::TEXT)
-        };
-        (g.to_string(), Style::default().fg(c))
-    }
-
-    fn live_tps(&self) -> f64 {
-        match self.turn_started {
-            Some(t0) if self.busy => {
-                let secs = t0.elapsed().as_secs_f64();
-                if secs > 0.05 {
-                    (self.stream_chars as f64 / 4.0) / secs
-                } else {
-                    self.last_tps
-                }
-            }
-            _ => self.last_tps,
+        if used == 0 {
+            return Vec::new();
         }
+        let muted = Style::default().fg(palette::MUTED);
+        let strong = if self.hover_ctx {
+            Style::default()
+                .fg(palette::TEXT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette::TEXT)
+        };
+        let pct = Span::styled(format!("{:.0}%", self.ctx_pct()), strong);
+        if width < 70 {
+            return vec![pct];
+        }
+        let cells = if width < 100 { 6 } else { 10 };
+        let mut spans = usage_bar(self.ctx_pct(), cells);
+        spans.push(Span::raw(" "));
+        spans.push(pct);
+        spans.push(Span::styled(
+            format!(" {}/{}", fmt_tokens(used), fmt_tokens(self.ctx_window)),
+            muted,
+        ));
+        spans
+    }
+
+    /// The latest calls' speed and cache use.
+    fn call_meter(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(tps) = self.avg_tps() {
+            parts.push(format!("{tps:.0} tok/s"));
+        }
+        if let Some(pct) = self.cache_hit_pct() {
+            parts.push(format!("cache {pct:.0}%"));
+        }
+        parts.join(" · ")
     }
 
     fn stats_line(&self) -> String {
-        let cache = self
-            .last_cache_pct
-            .map(|p| format!("cache {p:.0}%"))
-            .unwrap_or_else(|| "cache —".into());
-        format!(
-            "↑{} in · ↓{} out · R{} · {} · {:.0} tok/s · {}",
+        let mut line = format!(
+            "{} in · {} out · {} cached · context {} / {} ({:.0}%)",
             fmt_tokens(self.total_in),
             fmt_tokens(self.total_out),
             fmt_tokens(self.total_cached),
-            cache,
-            self.live_tps(),
-            self.status,
-        )
+            fmt_tokens(self.ctx_used_tokens()),
+            fmt_tokens(self.ctx_window),
+            self.ctx_pct(),
+        );
+        let calls = self.call_meter();
+        if !calls.is_empty() {
+            line.push_str(&format!(" · last {}: {calls}", self.calls.len()));
+        }
+        format!("{line} · {}", self.status)
     }
 
     fn tabs_shown(&self) -> bool {
@@ -3321,6 +3418,7 @@ impl App {
                 .split(area);
             self.tab_rects.borrow_mut().clear();
             self.plus_rect.borrow_mut().take();
+            self.close_rects.borrow_mut().clear();
             self.draw_header(frame, chunks[0]);
             if self.dialog == Dialog::None {
                 self.draw_body(frame, chunks[1]);
@@ -3338,6 +3436,7 @@ impl App {
         } else {
             self.tab_rects.borrow_mut().clear();
             self.plus_rect.borrow_mut().take();
+            self.close_rects.borrow_mut().clear();
         }
         self.draw_header(frame, chunks[i]);
         if self.dialog == Dialog::None {
@@ -3360,7 +3459,7 @@ impl App {
         if self.effort_open {
             self.draw_effort_menu(frame, area);
         }
-        if self.hover_ring {
+        if self.hover_ctx {
             self.draw_ctx_tooltip(frame, area);
         }
         self.draw_slash_menu(frame, chunks[i + 1]);
@@ -3370,69 +3469,74 @@ impl App {
     }
 
     fn draw_tabs(&self, frame: &mut Frame<'_>, area: Rect) {
+        const PLUS: &str = " + ";
+        const CLOSE: &str = "× ";
         let active_pos = self
             .tabs
             .iter()
             .position(|s| s.id == self.session.id)
             .unwrap_or(0);
-        let left_hidden = active_pos;
-        let right_hidden = self.tabs.len().saturating_sub(active_pos + 1);
-        let left = if left_hidden > 0 {
-            format!("‹{left_hidden} ")
+        // The only tab cannot be closed, so it gets no `×`.
+        let close_w = if self.tabs.len() > 1 {
+            CLOSE.chars().count()
         } else {
-            String::new()
+            0
         };
-        let right = if right_hidden > 0 {
-            format!(" {right_hidden}›")
-        } else {
-            String::new()
-        };
-        // Add-tab button: one glyph plus one cell of padding each side, so the
-        // hit rect is a real 3-cell target rather than a lone far-edge glyph.
-        let plus = " + ";
-        let reserved = left.chars().count() + right.chars().count() + plus.chars().count();
-        let avail = (area.width as usize).saturating_sub(reserved);
-        let mut widths: Vec<usize> = self.tabs.iter().map(|_| 22).collect();
-        let sum: usize = widths.iter().sum();
-        if sum > avail {
-            for (i, w) in widths.iter_mut().enumerate() {
-                if i != active_pos {
-                    *w = 8;
-                }
-            }
-        }
-        // Keep the active tab visible: clip tabs away from it, never it.
-        let mut start = 0usize;
-        let mut end = self.tabs.len();
-        let mut total: usize = widths.iter().sum();
-        while total > avail && end > start + 1 {
-            if start < active_pos {
-                total -= widths[start];
-                start += 1;
-            } else if end > active_pos + 1 {
-                end -= 1;
-                total -= widths[end];
-            } else {
-                break;
-            }
-        }
-        let mut spans: Vec<Span> = Vec::new();
-        let left_w = Span::raw(left.clone()).width() as u16;
-        spans.push(Span::styled(left, Style::default()));
-        let mut x = area.x + left_w;
-        let mut rects = Vec::new();
-        for idx in start..end {
+        let text_of = |idx: usize, cap: usize| {
             let s = &self.tabs[idx];
-            let badge = self.tab_badge(s.id);
             let title = if s.title.trim().is_empty() {
                 "New chat"
             } else {
                 s.title.as_str()
             };
-            let w = widths[idx];
-            let label = truncate(&format!("{badge} {title}"), w.saturating_sub(2));
-            let text = format!(" {label} ");
-            let tw = Span::raw(text.clone()).width() as u16;
+            let label = format!("{} {title}", self.tab_badge(s.id));
+            format!(" {} ", truncate(&label, cap.saturating_sub(2 + close_w)))
+        };
+        let width_of = |text: &str| Span::raw(text).width() + close_w;
+
+        // Full titles if they fit; else the tabs behind shrink, and if that is
+        // not enough either, the ones furthest from the active tab drop off.
+        let avail = (area.width as usize).saturating_sub(PLUS.len());
+        let mut texts: Vec<String> = (0..self.tabs.len()).map(|i| text_of(i, 22)).collect();
+        if texts.iter().map(|t| width_of(t)).sum::<usize>() > avail {
+            for (i, text) in texts.iter_mut().enumerate() {
+                if i != active_pos {
+                    *text = text_of(i, 12);
+                }
+            }
+        }
+        let (mut start, mut end) = (0usize, texts.len());
+        let mut total: usize = texts.iter().map(|t| width_of(t)).sum();
+        // Room for the ‹n and n› counters once anything is hidden.
+        let room = if total > avail {
+            avail.saturating_sub(8)
+        } else {
+            avail
+        };
+        while total > room && end > start + 1 {
+            // Trim the longer side, so the active tab stays in the middle.
+            if start < active_pos && active_pos - start >= end - 1 - active_pos {
+                total -= width_of(&texts[start]);
+                start += 1;
+            } else if end > active_pos + 1 {
+                end -= 1;
+                total -= width_of(&texts[end]);
+            } else {
+                break;
+            }
+        }
+
+        let mut spans: Vec<Span> = Vec::new();
+        let mut x = area.x;
+        if start > 0 {
+            let left = format!("‹{start} ");
+            x += Span::raw(left.as_str()).width() as u16;
+            spans.push(Span::raw(left));
+        }
+        let mut rects = Vec::new();
+        let mut closes = Vec::new();
+        for (idx, text) in texts.iter().enumerate().take(end).skip(start) {
+            let sid = self.tabs[idx].id;
             let style = if idx == active_pos {
                 Style::default()
                     .fg(palette::ACCENT)
@@ -3440,17 +3544,29 @@ impl App {
             } else {
                 Style::default().fg(palette::MUTED)
             };
+            let tw = Span::raw(text.as_str()).width() as u16;
             spans.push(Span::styled(text.clone(), style));
-            rects.push((
-                Rect {
-                    x,
-                    y: area.y,
-                    width: tw,
-                    height: 1,
-                },
-                s.id,
-            ));
+            let cell = |x, width| Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            };
+            // The whole tab, `×` included; clicks try the `×` first.
+            rects.push((cell(x, tw + close_w as u16), sid));
             x += tw;
+            if close_w > 0 {
+                let style = if self.hover_close == Some(sid) {
+                    Style::default()
+                        .fg(palette::TEXT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette::MUTED)
+                };
+                spans.push(Span::styled(CLOSE, style));
+                closes.push((cell(x, close_w as u16), sid));
+                x += close_w as u16;
+            }
         }
         let plus_style = if self.hover_plus {
             Style::default()
@@ -3461,8 +3577,8 @@ impl App {
                 .fg(palette::MUTED)
                 .add_modifier(Modifier::BOLD)
         };
-        spans.push(Span::styled(plus, plus_style));
-        let plus_w = 3u16;
+        spans.push(Span::styled(PLUS, plus_style));
+        let plus_w = PLUS.len() as u16;
         *self.plus_rect.borrow_mut() = if x + plus_w <= area.x + area.width {
             Some(Rect {
                 x,
@@ -3473,10 +3589,11 @@ impl App {
         } else {
             None
         };
-        if right_hidden > 0 {
-            spans.push(Span::styled(right.clone(), Style::default()));
+        if end < texts.len() {
+            spans.push(Span::raw(format!(" {}›", texts.len() - end)));
         }
         *self.tab_rects.borrow_mut() = rects;
+        *self.close_rects.borrow_mut() = closes;
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -3539,32 +3656,6 @@ impl App {
         );
     }
 
-    fn compact_stats(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if self.total_in > 0 || self.total_out > 0 {
-            parts.push(format!(
-                "↑{} ↓{}",
-                fmt_tokens(self.total_in),
-                fmt_tokens(self.total_out)
-            ));
-        }
-        if self.total_cached > 0 {
-            parts.push(format!("cached {}", fmt_tokens(self.total_cached)));
-        }
-        if let Some(p) = self.last_cache_pct {
-            if p > 0.0 {
-                parts.push(format!("cache {p:.0}%"));
-            }
-        }
-        if self.busy {
-            let tps = self.live_tps();
-            if tps > 0.0 {
-                parts.push(format!("{tps:.0} tok/s"));
-            }
-        }
-        parts.join(" · ")
-    }
-
     fn draw_status(&self, frame: &mut Frame<'_>, row1: Rect, row2: Rect) {
         if row2.height == 0 || row2.y >= frame.area().height {
             return;
@@ -3584,32 +3675,21 @@ impl App {
             left.push_str(" · goal: ");
             left.push_str(&truncate(self.session.system_extra.trim(), 32));
         }
-        // Row 1 right: compact stats and the context ring.
-        let (glyph, gstyle) = self.ring_glyph();
-        let ring_text = format!("{:.0}%", self.ctx_pct());
-        let show_ring = self.ctx_pct() >= 0.5;
-        let ring_w = if show_ring {
-            (glyph.chars().count() + ring_text.chars().count() + 2) as u16
-        } else {
-            0
-        };
-        let stats = self.compact_stats();
-        let right_hint = if width <= 80 {
-            if self.total_in > 0 {
-                format!(
-                    "↑{} ↓{} ",
-                    fmt_tokens(self.total_in),
-                    fmt_tokens(self.total_out)
-                )
-            } else {
-                String::new()
-            }
-        } else {
-            stats.clone()
-        };
-        let stats_w =
-            (right_hint.chars().count() as u16).min(row1.width.saturating_sub(ring_w + 2));
-        let right_w = stats_w + ring_w + 1;
+        // Row 1 right: speed and cache over the latest calls, then context.
+        let meter = self.context_meter(width);
+        let meter_w: usize = meter.iter().map(Span::width).sum();
+        let mut calls = self.call_meter();
+        if !calls.is_empty() && meter_w > 0 {
+            calls.push_str(" · ");
+        }
+        // The context wins when both do not fit beside the directory.
+        if calls.chars().count() + meter_w + 12 > width {
+            calls.clear();
+        }
+        let mut right = vec![Span::styled(calls, Style::default().fg(palette::MUTED))];
+        right.extend(meter);
+        let right_w: usize = right.iter().map(Span::width).sum();
+        let right_w = (right_w as u16 + 1).min(row1.width);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(8), Constraint::Length(right_w)])
@@ -3621,55 +3701,16 @@ impl App {
             ))),
             chunks[0],
         );
-        let rc = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(stats_w), Constraint::Length(ring_w)])
-            .split(chunks[1]);
-        if stats_w > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    right_hint,
-                    Style::default().fg(palette::MUTED),
-                ))
-                .alignment(Alignment::Right),
-                rc[0],
-            );
-        }
-        *self.ring_rect.borrow_mut() = if show_ring {
-            Some(Rect {
-                x: rc[1].x,
-                y: rc[1].y,
-                width: ring_w,
-                height: 1,
-            })
-        } else {
-            None
-        };
-        if show_ring {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        glyph,
-                        if self.hover_ring {
-                            gstyle.add_modifier(Modifier::BOLD)
-                        } else {
-                            gstyle
-                        },
-                    ),
-                    Span::styled(
-                        format!(" {ring_text}"),
-                        if self.hover_ring {
-                            Style::default()
-                                .fg(palette::TEXT)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(palette::MUTED)
-                        },
-                    ),
-                ])),
-                rc[1],
-            );
-        }
+        frame.render_widget(
+            Paragraph::new(Line::from(right)).alignment(Alignment::Left),
+            chunks[1],
+        );
+        *self.ctx_rect.borrow_mut() = (meter_w > 0).then(|| Rect {
+            x: (chunks[1].x + chunks[1].width).saturating_sub(meter_w as u16 + 1),
+            y: row1.y,
+            width: meter_w as u16,
+            height: 1,
+        });
 
         // Row 2: clickable model and effort chips left, approval chip right.
         let cur = self.mode();
@@ -3839,8 +3880,8 @@ impl App {
                             block_rows.push((header.min(u16::MAX as u32) as u16, i));
                         }
                         let skip = if i == start { hidden } else { 0 };
-                        text.lines
-                            .extend(l.entry_rows(self.show_thinking).into_iter().skip(skip));
+                        let rows = l.entry_rows(self.show_thinking, pane.width);
+                        text.lines.extend(rows.into_iter().skip(skip));
                     }
                     row += cache.heights[i];
                     i += 1;
@@ -5279,38 +5320,60 @@ impl App {
         }
     }
 
+    /// The card over the context meter: how full, and when it gets compacted.
     fn draw_ctx_tooltip(&self, frame: &mut Frame<'_>, area: Rect) {
-        let ring = *self.ring_rect.borrow();
-        let Some(ring) = ring else { return };
-        let txt = self.ctx_detail();
-        let w = (txt.chars().count() as u16 + 2).min(area.width.saturating_sub(2));
-        let h = 3u16;
-        if area.height < h + 2 || w < 10 {
+        let Some(meter) = *self.ctx_rect.borrow() else {
+            return;
+        };
+        let (w, h) = (40u16.min(area.width.saturating_sub(2)), 5u16);
+        if area.height < h + 2 || w < 24 {
             return;
         }
-        let mut x = ring.x + ring.width.saturating_sub(w);
-        if x + w > area.x + area.width {
-            x = (area.x + area.width).saturating_sub(w + 1);
-        }
-        let y = area.y + area.height.saturating_sub(2 + h);
         let rect = Rect {
-            x,
-            y,
+            x: (meter.x + meter.width).saturating_sub(w).max(area.x),
+            y: area.y + area.height.saturating_sub(2 + h),
             width: w,
             height: h,
         };
-        frame.render_widget(ClearWidget, rect);
-        frame.render_widget(
-            Paragraph::new(Span::styled(txt, Style::default().fg(palette::TEXT)))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(palette::ACCENT)),
-                )
-                .wrap(Wrap { trim: false })
-                .alignment(Alignment::Center),
-            rect,
+        let inner = usize::from(w) - 4;
+        let used = format!("{:.0}% used", self.ctx_pct());
+        let count = format!(
+            "{} / {}",
+            fmt_tokens(self.ctx_used_tokens()),
+            fmt_tokens(self.ctx_window)
         );
+        let gap = inner.saturating_sub(used.len() + count.len());
+        let compress_at = f64::from(self.agent.config.compress_at);
+        let muted = Style::default().fg(palette::MUTED);
+        let text = vec![
+            Line::from(vec![
+                Span::styled(
+                    used,
+                    Style::default()
+                        .fg(palette::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(count, muted),
+            ]),
+            Line::from(usage_bar(self.ctx_pct(), inner)),
+            Line::from(Span::styled(
+                format!(
+                    "Auto-compact at {:.0}% ({})",
+                    compress_at * 100.0,
+                    fmt_tokens((self.ctx_window as f64 * compress_at).round() as u64)
+                ),
+                muted,
+            )),
+        ];
+        frame.render_widget(ClearWidget, rect);
+        let card = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette::BORDER))
+            .padding(Padding::horizontal(1))
+            .title(" Context ");
+        frame.render_widget(Paragraph::new(text).block(card), rect);
     }
 
     fn effort_levels(&self) -> Vec<Effort> {
@@ -5353,7 +5416,18 @@ impl App {
         let chip = (*self.effort_rect.borrow())?;
         let levels = self.effort_levels();
         let rows = levels.len() + if levels.len() == 1 { 1 } else { 0 };
-        let w = 28u16.min(area.width.saturating_sub(4));
+        // As wide as its longest row, border and padding included.
+        let longest = levels
+            .iter()
+            .map(|e| e.label().len() + 2)
+            .max()
+            .unwrap_or(0);
+        let longest = if levels.len() == 1 {
+            NO_EFFORT.len()
+        } else {
+            longest.max("effort".len() + 2)
+        };
+        let w = (longest as u16 + 4).min(area.width.saturating_sub(4));
         let h = (rows as u16 + 2).max(3);
         if area.height < h + 2 {
             return None;
@@ -5376,42 +5450,23 @@ impl App {
             return;
         };
         let levels = self.effort_levels();
+        let inner = usize::from(rect.width.saturating_sub(4));
         let mut text = Text::default();
         for (i, e) in levels.iter().enumerate() {
-            let selected = i == self.effort_highlight;
             let current = *e == self.session.effort;
-            let mark = if selected { "▸" } else { " " };
             let check = if current { "✓" } else { " " };
-            let style = if selected {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else if current {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            text.lines.push(Line::from(Span::styled(
-                format!("{mark} {check} {:<7}", e.label()),
-                style,
-            )));
+            let label = format!("{check} {}", e.label());
+            text.lines
+                .push(menu_row(label, inner, i == self.effort_highlight, current));
         }
         if levels.len() == 1 {
             text.lines.push(Line::from(Span::styled(
-                "not supported by this model",
-                Style::default().add_modifier(Modifier::DIM),
+                NO_EFFORT,
+                Style::default().fg(palette::MUTED),
             )));
         }
         frame.render_widget(ClearWidget, rect);
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" effort ")
-                        .border_style(Style::default()),
-                )
-                .wrap(Wrap { trim: false }),
-            rect,
-        );
+        frame.render_widget(Paragraph::new(text).block(menu_block(" effort ")), rect);
     }
 
     fn approval_menu_rect(&self, area: Rect) -> Option<Rect> {
@@ -5423,9 +5478,11 @@ impl App {
         ];
         let w = modes
             .iter()
-            .map(|m| m.label().chars().count() + 7)
+            .map(|m| m.label().chars().count() + 2)
+            .chain(["↑↓ Enter · Esc".chars().count()])
             .max()
-            .unwrap_or(18) as u16;
+            .unwrap_or(14) as u16
+            + 4;
         let h = 6u16;
         if area.height < h + 2 {
             return None;
@@ -5453,46 +5510,25 @@ impl App {
             ApprovalChoice::Full,
             ApprovalChoice::Ask,
         ];
+        let inner = usize::from(rect.width.saturating_sub(4));
         let mut text = Text::default();
         for (i, m) in modes.iter().enumerate() {
-            let selected = i == self.approval_highlight;
-            let is_cur = *m == cur;
-            let mark = if selected { "▸" } else { " " };
-            let check = if is_cur { "✓" } else { " " };
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(palette::ACCENT)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_cur {
-                Style::default()
-                    .fg(palette::ACCENT)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette::MUTED)
-            };
-            text.lines.push(Line::from(Span::styled(
-                format!("{mark} {check} {} ", m.label()),
-                style,
-            )));
+            let current = *m == cur;
+            let check = if current { "✓" } else { " " };
+            let label = format!("{check} {}", m.label());
+            text.lines.push(menu_row(
+                label,
+                inner,
+                i == self.approval_highlight,
+                current,
+            ));
         }
-        let _ = cur;
         text.lines.push(Line::from(Span::styled(
-            " ↑↓ Enter · click · Esc ",
+            "↑↓ Enter · Esc",
             Style::default().fg(palette::MUTED),
         )));
         frame.render_widget(ClearWidget, rect);
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" approval ")
-                        .border_style(Style::default().fg(palette::ACCENT)),
-                )
-                .wrap(Wrap { trim: false }),
-            rect,
-        );
+        frame.render_widget(Paragraph::new(text).block(menu_block(" approval ")), rect);
     }
 
     fn draw_approval(&self, frame: &mut Frame<'_>, area: Rect, item: &ApprovalItem) {
@@ -5564,7 +5600,7 @@ impl App {
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .padding(ratatui::widgets::Padding::horizontal(1))
+                        .padding(Padding::horizontal(1))
                         .border_style(Style::default().fg(palette::ACCENT)),
                 )
                 .wrap(Wrap { trim: false }),
@@ -5985,7 +6021,6 @@ async fn run_loop(
                     }
                     app.busy = true;
                     app.status = "streaming".into();
-                    app.stream_chars += text.len() as u64;
                     if matches!(app.lines.back().map(|l| l.kind), Some("assistant-stream")) {
                         if let Some(last) = app.lines.back_mut() {
                             last.text.push_str(&text);
@@ -6001,7 +6036,6 @@ async fn run_loop(
                     }
                     app.busy = true;
                     app.status = "thinking".into();
-                    app.stream_chars += text.len() as u64;
                     app.thinking_buf.push_str(&text);
                     if matches!(app.lines.back().map(|l| l.kind), Some("thinking")) {
                         if let Some(last) = app.lines.back_mut() {
@@ -6043,15 +6077,14 @@ async fn run_loop(
                         output,
                     );
                 }
-                AgentEvent::Usage { usage, .. } => {
+                AgentEvent::Usage {
+                    usage, duration_ms, ..
+                } => {
                     needs_draw = true;
                     app.total_in += usage.input_tokens;
                     app.total_out += usage.output_tokens;
                     app.total_cached += usage.cached_tokens;
-                    if usage.input_tokens > 0 {
-                        app.last_cache_pct =
-                            Some(usage.cached_tokens as f64 / usage.input_tokens as f64 * 100.0);
-                    }
+                    app.record_call(&usage, duration_ms);
                 }
                 AgentEvent::TurnFinished {
                     duration_ms,
@@ -6073,15 +6106,15 @@ async fn run_loop(
                     }
                     app.busy = false;
                     app.status = "ready".into();
-                    if duration_ms > 0 {
-                        app.last_tps = usage.output_tokens as f64 / (duration_ms as f64 / 1000.0);
-                    }
+                    // Model time only, as the status bar counts it: not tools
+                    // or waiting for an approval.
+                    let tps = tokens_per_second(app.calls.iter().rev().take(steps as usize));
                     app.turn_started = None;
                     let s = if steps == 1 { "" } else { "s" };
                     app.push(
                         "system",
-                        if app.last_tps > 0.0 {
-                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out · {:.0} tok/s", usage.input_tokens, usage.output_tokens, app.last_tps)
+                        if let Some(tps) = tps {
+                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out · {tps:.0} tok/s", usage.input_tokens, usage.output_tokens)
                         } else {
                             format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out", usage.input_tokens, usage.output_tokens)
                         },
@@ -6141,18 +6174,19 @@ async fn run_loop(
                 Event::Mouse(me) => {
                     let col = me.column;
                     let row = me.row;
-                    let ring = *app.ring_rect.borrow();
+                    let ring = *app.ctx_rect.borrow();
                     let btn = *app.approval_rect.borrow();
                     let model_chip = *app.model_rect.borrow();
                     let effort_chip = *app.effort_rect.borrow();
                     let inside = |r: Rect| {
                         col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
                     };
-                    app.hover_ring = ring.map(inside).unwrap_or(false);
+                    app.hover_ctx = ring.map(inside).unwrap_or(false);
                     app.hover_model = model_chip.map(inside).unwrap_or(false);
                     app.hover_effort = effort_chip.map(inside).unwrap_or(false);
                     let plus_rect = *app.plus_rect.borrow();
                     app.hover_plus = plus_rect.map(inside).unwrap_or(false);
+                    app.hover_close = app.close_target(col, row);
                     let row_hits: Vec<(Rect, Uuid)> =
                         app.session_rects.borrow().iter().cloned().collect();
                     app.hover_session = row_hits
@@ -7503,7 +7537,6 @@ async fn run_loop(
                                 for a in &attachments {
                                     app.push("image", hadal_core::attachment::placeholder(a));
                                 }
-                                app.stream_chars = 0;
                                 app.busy = true;
                                 app.status = "working".into();
                                 app.turn_started = Some(Instant::now());
@@ -7911,6 +7944,53 @@ fn splash_layout(area: Rect) -> (Vec<String>, Rect, Rect, bool) {
     (art, art_rect, hints, wordmark)
 }
 
+fn tokens_per_second<'a>(calls: impl Iterator<Item = &'a CallStat>) -> Option<f64> {
+    let timed = calls.filter(|c| c.output > 0 && c.ms > 0);
+    let (tokens, ms) = timed.fold((0, 0), |(t, m), c| (t + c.output, m + c.ms));
+    (ms > 0).then(|| tokens as f64 * 1000.0 / ms as f64)
+}
+
+const NO_EFFORT: &str = "not supported by this model";
+
+/// The frame shared by the small menus over the status bar.
+fn menu_block(title: &'static str) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette::BORDER))
+        .padding(Padding::horizontal(1))
+        .title(title)
+}
+
+/// One row of such a menu; the highlight runs the full width.
+fn menu_row(label: String, width: usize, highlighted: bool, current: bool) -> Line<'static> {
+    let style = if highlighted {
+        Style::default()
+            .fg(Color::Black)
+            .bg(palette::ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else if current {
+        Style::default()
+            .fg(palette::ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette::TEXT)
+    };
+    Line::from(Span::styled(format!("{label:<width$}"), style))
+}
+
+/// A thin bar `cells` wide, filled to `pct`. Any use shows at least one cell.
+fn usage_bar(pct: f64, cells: usize) -> Vec<Span<'static>> {
+    let filled = ((pct / 100.0 * cells as f64).ceil().max(0.0) as usize).min(cells);
+    vec![
+        Span::styled("━".repeat(filled), Style::default().fg(palette::ACCENT)),
+        Span::styled(
+            "─".repeat(cells - filled),
+            Style::default().fg(palette::BORDER),
+        ),
+    ]
+}
+
 fn draw_splash(frame: &mut Frame<'_>, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -7950,7 +8030,7 @@ fn draw_splash(frame: &mut Frame<'_>, area: Rect) {
                 Span::styled(" for commands", Style::default().fg(palette::MUTED)),
             ]));
             text.lines.push(Line::from(Span::styled(
-                "hover the context ring · click approval ▾ to switch",
+                "hover the context bar · click approval ▾ to switch",
                 Style::default().fg(palette::MUTED),
             )));
         } else {
@@ -8851,20 +8931,20 @@ mod tests {
         assert!(!text.contains("tok/s"), "TPS shown while idle");
         assert!(!text.contains("R0"), "raw cached counter shown");
         assert!(
-            app.ring_rect.borrow().is_none(),
-            "zero context ring still paints"
+            app.ctx_rect.borrow().is_none(),
+            "empty context bar still paints"
         );
         assert!(!text.contains("0%"), "zero context percent shown");
 
         // A session that drops back to zero must clear the old hit rect.
         app.ctx_window = 1_000;
-        app.total_in = 5;
+        app.ctx_last = 5;
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert!(app.ring_rect.borrow().is_some(), "ring hidden while in use");
-        app.total_in = 0;
+        assert!(app.ctx_rect.borrow().is_some(), "ring hidden while in use");
+        app.ctx_last = 0;
         terminal.draw(|f| app.draw(f)).unwrap();
         assert!(
-            app.ring_rect.borrow().is_none(),
+            app.ctx_rect.borrow().is_none(),
             "stale ring rect survived a zero session"
         );
     }
@@ -9490,6 +9570,59 @@ mod tests {
                 assert!(r.x + r.width <= plus.x, "tab overlaps the plus at {w} cols");
             }
         }
+    }
+
+    #[test]
+    fn status_bar_averages_the_last_ten_calls() {
+        let (mut app, mut terminal) = test_app();
+        app.ctx_window = 400_000;
+        // The first call falls out of the window of ten.
+        for n in 0..11u64 {
+            let usage = hadal_core::model::Usage {
+                input_tokens: 1_000 * (n + 1),
+                output_tokens: if n == 0 { 9_000 } else { 50 },
+                cached_tokens: if n == 0 { 0 } else { 500 * (n + 1) },
+            };
+            app.record_call(&usage, 1_000);
+        }
+        assert_eq!(app.calls.len(), 10);
+        // The context holds the latest call, not the sum of all of them.
+        assert_eq!(app.ctx_used_tokens(), 11_050);
+        draw_at(&mut app, &mut terminal, 120, 24);
+        let meter = app.ctx_rect.borrow().expect("context meter");
+        let row = line_text(terminal.backend().buffer(), meter.y);
+        assert!(row.contains("50 tok/s · cache 50%"), "{row}");
+        assert!(row.contains("3% 11.1k/400.0k"), "{row}");
+        assert!(!row.contains('↑'), "{row}");
+
+        app.hover_ctx = true;
+        draw_at(&mut app, &mut terminal, 120, 24);
+        let buf = terminal.backend().buffer();
+        let all: String = (0..24).map(|y| line_text(buf, y)).collect();
+        assert!(all.contains("Context") && all.contains("3% used"), "{all}");
+        assert!(all.contains("Auto-compact at"), "{all}");
+    }
+
+    #[test]
+    fn a_tab_closes_from_its_cross() {
+        let (mut app, mut terminal) = test_app();
+        draw_at(&mut app, &mut terminal, 120, 40);
+        assert!(app.close_rects.borrow().is_empty(), "only tab has a cross");
+
+        seed_sessions(&mut app, &["Second", "Third"]);
+        draw_at(&mut app, &mut terminal, 120, 40);
+        let closes = app.close_rects.borrow().clone();
+        assert_eq!(closes.len(), 3);
+        let strip = line_text(terminal.backend().buffer(), closes[0].0.y);
+        assert!(!strip.contains('›'), "nothing is hidden: {strip}");
+
+        // A tab behind the active one goes, and the active one stays.
+        let active = app.session.id;
+        let (cross, other) = *closes.iter().find(|(_, id)| *id != active).unwrap();
+        assert!(app.click_tab_strip(cross.x, cross.y));
+        assert_eq!(app.session.id, active);
+        assert!(app.tabs.iter().all(|s| s.id != other));
+        assert_eq!(app.closed_tabs.len(), 1);
     }
 
     const TEST_PNG: &[u8] = &[

@@ -628,6 +628,7 @@ impl Agent {
             let use_cache = use_cache && local_agent.is_none();
 
             let cache_key = ResponseCache::key(&session.provider, &req);
+            let called = Instant::now();
             let mut outcome = if let Some(mut hit) = if use_cache {
                 self.cache.get(&cache_key)
             } else {
@@ -664,6 +665,7 @@ impl Agent {
             let _ = events.send(AgentEvent::Usage {
                 turn_id,
                 usage: outcome.usage.clone(),
+                duration_ms: called.elapsed().as_millis() as u64,
             });
 
             let renamed = assign_call_ids(&mut outcome.tool_calls, &history);

@@ -117,7 +117,7 @@ Tables:
 
 - `main.rs`: `init`, `chat`, `tui`, `orchestrate`, `auth`, `backup`, `providers`, `doctor`, `update`, `version`. It wires config → provider registry → store → skills → tool registry (+ MCP, plugins) → agent. `chat` and `orchestrate` use a terminal approver; `--yes` swaps in auto-approval. Bare `hadal` opens the TUI.
 - `update.rs`: `hadal update` / TUI `/update`. Polls the GitHub latest-release API (override with `HADAL_UPDATE_API`, optional `GITHUB_TOKEN`/`GH_TOKEN` for rate limits), selects the asset for the current platform, verifies the `.sha256` asset, unpacks tar.gz or zip in-process, and atomically swaps the executable. Startup checks are disabled with `HADAL_NO_UPDATE_CHECK=1`. The current process keeps running the old code until restarted.
-- `tui.rs`: Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, `/models`, `/connect`, `/goal`, `/thinking`, `/settings`, command palette, live tokens/cache/TPS/context ring and clickable approval modes.
+- `tui.rs`: Ratatui interface with streaming, collapsible thinking/tool blocks, slash-command autocomplete, `/models`, `/connect`, `/goal`, `/thinking`, `/settings`, command palette, live cache/TPS/context bar and clickable approval modes.
 
 ## Performance choices
 

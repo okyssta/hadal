@@ -296,12 +296,16 @@ impl super::Provider for AnthropicProvider {
                                 .unwrap_or("")
                                 .to_string();
                             if let Some(u) = m.get("usage") {
-                                // Tokens written to the cache are billed input too.
-                                out.usage.input_tokens =
-                                    ["input_tokens", "cache_creation_input_tokens"]
-                                        .iter()
-                                        .filter_map(|key| u.get(*key).and_then(Value::as_u64))
-                                        .sum();
+                                // The whole prompt, cached part included, as the
+                                // other providers count it.
+                                out.usage.input_tokens = [
+                                    "input_tokens",
+                                    "cache_creation_input_tokens",
+                                    "cache_read_input_tokens",
+                                ]
+                                .iter()
+                                .filter_map(|key| u.get(*key).and_then(Value::as_u64))
+                                .sum();
                                 out.usage.cached_tokens = u
                                     .get("cache_read_input_tokens")
                                     .and_then(Value::as_u64)

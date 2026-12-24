@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.3.0] - 2026-12-24
 
 ### Added
+- Replies are shown formatted: headings, bold, lists, tables and code blocks.
+- The status bar shows tok/s and cache hit rate over the last 10 calls, and a
+  context bar with a card on hover.
+- Each chat tab has a `×` to close it.
 - A `/mcp` screen to add, edit and remove MCP servers without a config file.
   Changes apply without a restart, and `npx` works on Windows.
 - MCP servers connect in the background, so a slow one no longer delays startup.
@@ -18,6 +22,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   routes by picking.
 
 ### Changed
+- The token arrows are gone from the status bar; `/status` still has the totals.
+- The effort and approval menus are smaller.
 - The splash uses pre-rendered half-block masks built from the reference
   pufferfish, with no runtime row-dropping or upscaling, plus a block-letter
   `hadal` fallback on short panes.
@@ -25,6 +31,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The CLI approval prompt shows the whole tool call instead of cutting it off.
 
 ### Fixed
+- ChatGPT replies failed with "expected value at line 1 column 1".
+- The context figure added up every call instead of showing the current one,
+  and used the configured window over the model's own.
+- The tab strip counted tabs as hidden when they were on screen.
 - Custom endpoints added in the app were saved disabled, so none of their models
   showed up after the next look at the picker.
 - A base URL without `http://` is accepted, and models are fetched as soon as it
