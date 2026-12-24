@@ -8,8 +8,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
 use crate::palette;
+use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -55,13 +55,6 @@ impl ApprovalChoice {
             ApprovalChoice::Smart => "Smart",
             ApprovalChoice::Full => "Full Access",
             ApprovalChoice::Ask => "Always Ask",
-        }
-    }
-    pub fn next(self) -> Self {
-        match self {
-            ApprovalChoice::Smart => ApprovalChoice::Full,
-            ApprovalChoice::Full => ApprovalChoice::Ask,
-            ApprovalChoice::Ask => ApprovalChoice::Smart,
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -319,7 +312,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/approval", "approval mode: smart | full | ask"),
     ("/new", "new session"),
     ("/sessions", "session list"),
-    ("/image", "attach an image: /image <path> · max 4 · 5 MB each"),
+    (
+        "/image",
+        "attach an image: /image <path> · max 4 · 5 MB each",
+    ),
     ("/attach", "alias for /image"),
     ("/clear", "clear the view (history kept)"),
     ("/status", "tokens · cache · TPS · context"),
@@ -666,8 +662,6 @@ enum Dialog {
     Wizard,
     /// Shared model details editor (capability overrides).
     ModelEditor,
-    /// /dir completion.
-    Dir,
     /// Ctrl+P — every action in one searchable list.
     Palette,
     /// /goal — edit the session goal (system prompt) as text.
@@ -695,11 +689,6 @@ impl UiPrefs {
             Some((p, m)) => (p.to_string(), m.to_string()),
             None => (String::new(), key.to_string()),
         }
-    }
-    fn is_favorite(&self, provider: &str, model: &str) -> bool {
-        self.favorites
-            .iter()
-            .any(|k| *k == Self::route_key(provider, model))
     }
     fn remember(&mut self, provider: &str, model: &str) {
         let key = Self::route_key(provider, model);
@@ -737,7 +726,6 @@ struct WizardState {
     fetch_error: Option<String>,
     fetching: bool,
     tested: Option<String>,
-    saving: bool,
     manual_input: String,
     adding_manual: bool,
 }
@@ -1111,8 +1099,6 @@ impl App {
         else {
             return true;
         };
-        let mut old_tab = self.blank_tab();
-        let _ = old_tab;
         let previous = self.session.id;
         let mut tab = TabUi::blank(self.session.clone());
         self.swap_tab(&mut tab);
@@ -1142,10 +1128,6 @@ impl App {
         };
         self.refresh_context_window();
         false
-    }
-
-    fn blank_tab(&self) -> TabUi {
-        TabUi::blank(self.session.clone())
     }
 
     fn tab_badge(&self, sid: Uuid) -> char {
@@ -2720,7 +2702,8 @@ impl App {
         self.busy || self.turn_started.is_some() || self.pending_approval.is_some()
     }
 
-    fn mode(&self) -> ApprovalChoice {        *self.mode_handle.lock().unwrap_or_else(|e| e.into_inner())
+    fn mode(&self) -> ApprovalChoice {
+        *self.mode_handle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_mode(&mut self, m: ApprovalChoice) {
@@ -2751,7 +2734,8 @@ impl App {
         self.scroll_chat(dir * page);
     }
 
-    fn push(&mut self, kind: &'static str, text: impl Into<String>) {        let text = text.into();
+    fn push(&mut self, kind: &'static str, text: impl Into<String>) {
+        let text = text.into();
         match kind {
             "user" | "assistant" | "tool-result" => {
                 self.ctx_chars += text.len() as u64;
@@ -3421,13 +3405,12 @@ impl App {
                 // First message whose bottom edge is below the viewport.
                 let mut start = 0usize;
                 let mut acc = 0u32;
-                while start + 1 < cache.len
-                    && acc + cache.heights[start] as u32 <= scroll
-                {
+                while start + 1 < cache.len && acc + cache.heights[start] as u32 <= scroll {
                     acc += cache.heights[start] as u32;
                     start += 1;
                 }
-                local = (scroll - acc).min(u16::MAX as u32) as u16;                let limit = scroll + pane.height as u32;
+                local = (scroll - acc).min(u16::MAX as u32) as u16;
+                let limit = scroll + pane.height as u32;
                 let mut row = acc;
                 let mut margin = 2usize;
                 let mut i = start;
@@ -3551,11 +3534,7 @@ impl App {
             )));
         }
         let mut row_rects: Vec<(Rect, Uuid)> = Vec::new();
-        let rows = (h as usize).saturating_sub(if self.session_filter.is_empty() {
-            2
-        } else {
-            3
-        });
+        let rows = (h as usize).saturating_sub(if self.session_filter.is_empty() { 2 } else { 3 });
         for s in &self.sessions[..self.sessions.len().min(rows)] {
             if !self.session_filter.is_empty()
                 && !s
@@ -3665,10 +3644,7 @@ impl App {
             };
             text.lines.push(Line::from(vec![
                 Span::styled(format!(" {c:<12}"), style),
-                Span::styled(
-                    format!(" {}", desc(c)),
-                    Style::default().fg(palette::MUTED),
-                ),
+                Span::styled(format!(" {}", desc(c)), Style::default().fg(palette::MUTED)),
             ]));
         }
         let h = (shown.len() as u16 + 2).min(10);
@@ -3752,7 +3728,7 @@ impl App {
         use std::collections::{BTreeMap, BTreeSet};
         let q = self.dialog_query.trim().to_lowercase();
         let registry = self.agent.providers.clone();
-        let ready: BTreeSet<String> = registry.ids().into_iter().collect();
+        let _ready: BTreeSet<String> = registry.ids().into_iter().collect();
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         // (provider, model, detail)
         let mut entries: Vec<(String, String, String)> = Vec::new();
@@ -3870,7 +3846,7 @@ impl App {
                     .then_with(|| a.1.0.to_lowercase().cmp(&b.1.0.to_lowercase()))
                     .then_with(|| a.1.1.cmp(&b.1.1))
             });
-            for (_, (pid, mid, detail)) in flat {
+            for (_, (pid, mid, _detail)) in flat {
                 let route = (pid.clone(), mid.clone());
                 if favorite_rows
                     .iter()
@@ -4245,7 +4221,6 @@ impl App {
     }
 
     fn draw_wizard(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        use crate::picker::Row;
         if let Some(err) = self.wizard.error.clone() {
             self.wizard.error = Some(err);
         }
@@ -4269,9 +4244,12 @@ impl App {
                     cell.set_style(Style::default());
                 }
             }
-            frame
-                .buffer_mut()
-                .set_string(x + w.saturating_sub(7), y + 1, "[esc]", crate::picker::dim());
+            frame.buffer_mut().set_string(
+                x + w.saturating_sub(7),
+                y + 1,
+                "[esc]",
+                crate::picker::dim(),
+            );
             if self.wizard.step == 0 {
                 let fields = [
                     ("Base URL", self.wizard.base_url.clone()),
@@ -5074,7 +5052,9 @@ impl App {
             Span::raw("    "),
             Span::styled(
                 "[n] Deny",
-                Style::default().fg(palette::TEXT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette::TEXT)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "    · Enter allow · Esc deny",
@@ -5601,11 +5581,7 @@ async fn run_loop(
             needs_draw = false;
         }
 
-        if event::poll(Duration::from_millis(if app.needs_tick() {
-            8
-        } else {
-            50
-        }))? {
+        if event::poll(Duration::from_millis(if app.needs_tick() { 8 } else { 50 }))? {
             needs_draw = true;
             let ev = event::read()?;
             match ev {
@@ -5624,12 +5600,8 @@ async fn run_loop(
                     app.hover_effort = effort_chip.map(inside).unwrap_or(false);
                     let plus_rect = *app.plus_rect.borrow();
                     app.hover_plus = plus_rect.map(inside).unwrap_or(false);
-                    let row_hits: Vec<(Rect, Uuid)> = app
-                        .session_rects
-                        .borrow()
-                        .iter()
-                        .cloned()
-                        .collect();
+                    let row_hits: Vec<(Rect, Uuid)> =
+                        app.session_rects.borrow().iter().cloned().collect();
                     app.hover_session = row_hits
                         .iter()
                         .find(|(r, _)| inside(*r))
@@ -6692,7 +6664,7 @@ async fn run_loop(
                                 }
                                 _ => {}
                             },
-                            Dialog::None | Dialog::Dir => {}
+                            Dialog::None => {}
                         }
                         continue;
                     }
@@ -7053,20 +7025,6 @@ async fn run_loop(
     Ok(())
 }
 
-fn provider_group(id: &str) -> &'static str {
-    match id {
-        "anthropic" | "claude-oauth" | "commandcode-anthropic" => "Anthropic / Claude",
-        "openai" | "openai-codex" | "openai-responses" | "opencode" | "opencode-zen"
-        | "opencode-go" => "OpenAI / OpenCode",
-        "commandcode" => "CommandCode",
-        "google" | "gemini" => "Google",
-        "deepseek" => "DeepSeek",
-        "openrouter" => "OpenRouter",
-        "ollama" | "ollama-cloud" | "lmstudio" | "vllm" => "Local",
-        _ => "Other",
-    }
-}
-
 fn store_auth_key(provider: &str, key: &str) -> std::result::Result<(), String> {
     // A key saved from /connect becomes one account in the private store.
     crate::creds::add_account(provider, "", key).map(|_| ())
@@ -7241,25 +7199,6 @@ fn save_ui_prefs(paths: &Paths, prefs: &UiPrefs) {
     }
 }
 
-fn complete_command(app: &mut App) {
-    let token = app
-        .input
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let matches: Vec<&str> = COMMANDS
-        .iter()
-        .map(|(c, _)| *c)
-        .filter(|c| token.is_empty() || c.starts_with(&token))
-        .collect();
-    if let Some(first) = matches.first() {
-        let rest = app.input[token.len()..].to_string();
-        app.input = format!("{first}{rest}");
-        app.cursor = app.input.chars().count();
-    }
-}
-
 fn insert_char(app: &mut App, ch: char) {
     let byte = char_byte_at(&app.input, app.cursor);
     app.input.insert(byte, ch);
@@ -7417,9 +7356,13 @@ fn pasted_image_path(text: &str) -> Option<String> {
     if t.is_empty() || t.contains('\n') {
         return None;
     }
-    let quoted = (t.starts_with('"') && t.ends_with('"'))
-        || (t.starts_with('\'') && t.ends_with('\''));
-    let inner = if quoted && t.len() >= 2 { &t[1..t.len() - 1] } else { t };
+    let quoted =
+        (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''));
+    let inner = if quoted && t.len() >= 2 {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
     // Unquoted prose that happens to end in .png is still prose.
     if !quoted && inner.contains(char::is_whitespace) {
         return None;
@@ -7794,14 +7737,26 @@ mod tests {
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
                 let fg = buf[(x, y)].fg;
-                assert!(!banned.contains(&fg), "{what}: banned colour {fg:?} at ({x},{y})");
+                assert!(
+                    !banned.contains(&fg),
+                    "{what}: banned colour {fg:?} at ({x},{y})"
+                );
                 if let Color::Rgb(r, g, b) = fg {
-                    assert!(!(g > r + 16 && g > b + 16), "{what}: green tint at ({x},{y})");
-                    assert!(!(r > 160 && g > 160 && b < 80), "{what}: lime tint at ({x},{y})");
+                    assert!(
+                        !(g > r + 16 && g > b + 16),
+                        "{what}: green tint at ({x},{y})"
+                    );
+                    assert!(
+                        !(r > 160 && g > 160 && b < 80),
+                        "{what}: lime tint at ({x},{y})"
+                    );
                 }
                 let bg = buf[(x, y)].bg;
                 if let Color::Rgb(r, g, b) = bg {
-                    assert!(!(g > r + 16 && g > b + 16), "{what}: green background at ({x},{y})");
+                    assert!(
+                        !(g > r + 16 && g > b + 16),
+                        "{what}: green background at ({x},{y})"
+                    );
                 }
             }
         }
@@ -8026,7 +7981,11 @@ mod tests {
             );
             let m = app.model_rect.borrow().unwrap();
             let e = app.effort_rect.borrow().unwrap();
-            assert_eq!(e.width as usize, want.chars().count(), "{label}: chip width");
+            assert_eq!(
+                e.width as usize,
+                want.chars().count(),
+                "{label}: chip width"
+            );
             assert_eq!(e.x, m.x + m.width + 1, "{label}: chip gap is not one cell");
         }
     }
@@ -8059,11 +8018,7 @@ mod tests {
         assert!(m.x + m.width <= e.x, "model overlaps effort");
         assert!(e.x + e.width <= a.x, "effort overlaps approval");
         assert!(m.x + m.width <= 80 && e.x + e.width <= 80 && a.x + a.width <= 80);
-        assert!(
-            m.width >= 8,
-            "model chip got squeezed away: {}",
-            m.width
-        );
+        assert!(m.width >= 8, "model chip got squeezed away: {}", m.width);
     }
 
     #[test]
@@ -8158,7 +8113,7 @@ mod tests {
         assert_eq!(fmt_tokens(1_200_000), "1.2M");
     }
     #[test]
-    fn approval_parse_and_cycle() {
+    fn approval_parse() {
         assert_eq!(ApprovalChoice::parse("smart"), Some(ApprovalChoice::Smart));
         assert_eq!(
             ApprovalChoice::parse("full access"),
@@ -8168,8 +8123,6 @@ mod tests {
             ApprovalChoice::parse("always-ask"),
             Some(ApprovalChoice::Ask)
         );
-        assert_eq!(ApprovalChoice::Smart.next(), ApprovalChoice::Full);
-        assert_eq!(ApprovalChoice::Ask.next(), ApprovalChoice::Smart);
     }
     #[test]
     fn puffer_masks_keep_cell_aspect_and_never_upscale() {
@@ -8488,7 +8441,9 @@ mod tests {
             ids.push(s.id);
             app.open_tab(s);
         }
-        app.sessions = rt.block_on(app.agent.store.list_sessions(50)).unwrap_or_default();
+        app.sessions = rt
+            .block_on(app.agent.store.list_sessions(50))
+            .unwrap_or_default();
         ids
     }
 
@@ -8514,7 +8469,10 @@ mod tests {
         assert!(plus.x + plus.width <= 80, "plus must fit 80 columns");
 
         let before = app.tabs.len();
-        assert!(app.click_tab_strip(plus.x, plus.y), "click on + not consumed");
+        assert!(
+            app.click_tab_strip(plus.x, plus.y),
+            "click on + not consumed"
+        );
         let action = app
             .pending_action
             .take()
@@ -8671,7 +8629,10 @@ mod tests {
             Some((plus.x + 1) as usize),
             "plus glyph moved: {row_text:?}"
         );
-        let tail: String = row_text.chars().skip((plus.x + plus.width) as usize).collect();
+        let tail: String = row_text
+            .chars()
+            .skip((plus.x + plus.width) as usize)
+            .collect();
         assert!(
             tail.contains('›'),
             "overflow counter missing or overlapped: {row_text:?}"
@@ -8685,7 +8646,8 @@ mod tests {
     }
 
     #[test]
-    fn tab_strip_plus_sits_next_to_the_last_tab() {        for w in [80u16, 120] {
+    fn tab_strip_plus_sits_next_to_the_last_tab() {
+        for w in [80u16, 120] {
             let (mut app, mut terminal) = test_app();
             seed_sessions(&mut app, &["Second", "Third"]);
             draw_at(&mut app, &mut terminal, w, 40);
@@ -8706,18 +8668,15 @@ mod tests {
                 plus.x
             );
             for (r, _) in &tabs {
-                assert!(
-                    r.x + r.width <= plus.x,
-                    "tab overlaps the plus at {w} cols"
-                );
+                assert!(r.x + r.width <= plus.x, "tab overlaps the plus at {w} cols");
             }
         }
     }
 
     const TEST_PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-        b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-        0x00, 0x00, 0x00,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00,
     ];
 
     fn write_test_image(app: &App, name: &str) -> std::path::PathBuf {
@@ -8747,7 +8706,10 @@ mod tests {
             last.text
         );
         // A pasted path with spaces is recognised and resolves.
-        assert_eq!(pasted_image_path(&quoted).as_deref(), Some(path.to_str().unwrap()));
+        assert_eq!(
+            pasted_image_path(&quoted).as_deref(),
+            Some(path.to_str().unwrap())
+        );
         assert!(pasted_image_path("look at puffer.png").is_none());
     }
 
@@ -8771,7 +8733,9 @@ mod tests {
     fn non_vision_model_refuses_before_any_request() {
         let (mut app, _terminal) = test_app();
         let rt = test_runtime();
-        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         let mut pc = hadal_core::config::ProviderConfig {
             base_url: format!("http://{addr}/v1"),
@@ -8809,8 +8773,7 @@ mod tests {
             "refusal does not say how to enable vision: {err}"
         );
         let accepted = rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
-                .await
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await
         });
         assert!(accepted.is_err(), "a request reached the provider");
     }

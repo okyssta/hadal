@@ -668,7 +668,6 @@ dependencies = [
 name = "hadal-store"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "hadal-core",

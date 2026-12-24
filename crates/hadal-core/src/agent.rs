@@ -374,8 +374,15 @@ impl Agent {
         text: String,
         events: broadcast::Sender<AgentEvent>,
     ) -> Result<Uuid> {
-        self.run_turn_inner(session_id, text, Vec::new(), events, self.approver.clone(), true)
-            .await
+        self.run_turn_inner(
+            session_id,
+            text,
+            Vec::new(),
+            events,
+            self.approver.clone(),
+            true,
+        )
+        .await
     }
 
     /// Run a turn without consulting the exact-match response cache. Used by
@@ -386,8 +393,15 @@ impl Agent {
         text: String,
         events: broadcast::Sender<AgentEvent>,
     ) -> Result<Uuid> {
-        self.run_turn_inner(session_id, text, Vec::new(), events, self.approver.clone(), false)
-            .await
+        self.run_turn_inner(
+            session_id,
+            text,
+            Vec::new(),
+            events,
+            self.approver.clone(),
+            false,
+        )
+        .await
     }
 
     /// Run a user turn that carries image attachments. The vision capability is

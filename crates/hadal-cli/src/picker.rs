@@ -91,7 +91,9 @@ impl Row {
 
 /// Accent used for titles, group headings and the search cursor.
 pub fn accent() -> Style {
-    Style::default().fg(palette::ACCENT).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(palette::ACCENT)
+        .add_modifier(Modifier::BOLD)
 }
 
 /// Muted text: rules and right-hand detail columns.
@@ -110,7 +112,7 @@ pub fn frame_panel(frame: &mut ratatui::Frame<'_>, panel: Rect, title: &str) {
     let x1 = panel.x + panel.width - 1;
     let y0 = panel.y;
     let y1 = panel.y + panel.height - 1;
-    let mut buf = frame.buffer_mut();
+    let buf = frame.buffer_mut();
     let border = Style::default().fg(palette::BORDER);
     buf[(x0, y0)].set_symbol("┌").set_style(border);
     buf[(x1, y0)].set_symbol("┐").set_style(border);
@@ -152,10 +154,10 @@ pub struct Geometry {
     pub list_height: usize,
     /// Last row that may render a detail line.
     pub detail_y: u16,
-    pub footer_y: u16,
 }
 
-pub fn geometry(area: Rect) -> Geometry {    let w = if area.width < 100 { 60 } else { 88 }
+pub fn geometry(area: Rect) -> Geometry {
+    let w = if area.width < 100 { 60 } else { 88 }
         .min(area.width.saturating_sub(2))
         .max(1);
     let h = (area.height / 2 + 1)
@@ -181,14 +183,12 @@ pub fn geometry(area: Rect) -> Geometry {    let w = if area.width < 100 { 60 } 
     let list_height = (area.height / 2).saturating_sub(6).max(1) as usize;
     let list_top = panel.y + 3;
     let detail_y = panel.y + list_height as u16 + 3;
-    let footer_y = panel.y + panel.height.saturating_sub(3);
     Geometry {
         panel,
         inner,
         list_top,
         list_height,
         detail_y,
-        footer_y,
     }
 }
 
@@ -214,7 +214,7 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, view: &View<'_>) -> Vec<
     let mut hits = vec![None; view.rows.len()];
     frame.render_widget(Clear, geo.panel);
     // Opaque panel: blank every cell so the transcript behind never bleeds.
-    let mut buf: &mut Buffer = frame.buffer_mut();
+    let buf: &mut Buffer = frame.buffer_mut();
     for y in geo.panel.y..geo.panel.y + geo.panel.height {
         for x in geo.panel.x..geo.panel.x + geo.panel.width {
             let cell = &mut buf[(x, y)];
@@ -303,7 +303,7 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, view: &View<'_>) -> Vec<
                 let label = row.label.to_uppercase();
                 let end = put_styled(frame, geo.inner.x, y, &label, text_w, accent());
                 let rule_x = (end + 1).min(geo.inner.x + text_w);
-                let mut buf = frame.buffer_mut();
+                let buf = frame.buffer_mut();
                 for x in rule_x..geo.inner.x + text_w {
                     buf[(x, y)].set_symbol("─").set_style(dim());
                 }
@@ -338,7 +338,7 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, view: &View<'_>) -> Vec<
                     let line = format!("{left_txt}{}{}", " ".repeat(pad as usize), row.detail);
                     let line = truncate(&line, text_w as usize);
                     let style = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-                    let mut buf = frame.buffer_mut();
+                    let buf = frame.buffer_mut();
                     for (j, ch) in line.chars().enumerate() {
                         let x = geo.inner.x + j as u16;
                         if x < geo.inner.x + text_w {
@@ -357,10 +357,7 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, view: &View<'_>) -> Vec<
                     };
                     put_styled(frame, geo.inner.x, y, &left_txt, left_w, style);
                     if !row.detail.is_empty() {
-                        let dx = geo
-                            .inner
-                            .x
-                            .saturating_add(text_w.saturating_sub(detail_w));
+                        let dx = geo.inner.x.saturating_add(text_w.saturating_sub(detail_w));
                         put_styled(frame, dx, y, &row.detail, detail_w, dim());
                     }
                 }
@@ -413,10 +410,24 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, view: &View<'_>) -> Vec<
         if i > 0 {
             x = put_styled(frame, x, footer_y, " · ", 3, sep_style);
         }
-        x = put_styled(frame, x, footer_y, key, key.chars().count() as u16, key_style);
+        x = put_styled(
+            frame,
+            x,
+            footer_y,
+            key,
+            key.chars().count() as u16,
+            key_style,
+        );
         if !label.is_empty() {
             x = put_styled(frame, x, footer_y, " ", 1, sep_style);
-            x = put_styled(frame, x, footer_y, label, label.chars().count() as u16, dim());
+            x = put_styled(
+                frame,
+                x,
+                footer_y,
+                label,
+                label.chars().count() as u16,
+                dim(),
+            );
         }
     }
 
@@ -433,7 +444,7 @@ fn put_styled(
     max: u16,
     style: Style,
 ) -> u16 {
-    let mut buf = frame.buffer_mut();
+    let buf = frame.buffer_mut();
     let mut end = x;
     for (j, ch) in truncate(text, max as usize).chars().enumerate() {
         let xx = x + j as u16;
@@ -446,7 +457,6 @@ fn put_styled(
     }
     end
 }
-
 
 pub fn truncate(s: &str, max: usize) -> String {
     if max == 0 {

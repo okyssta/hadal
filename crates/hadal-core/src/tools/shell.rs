@@ -577,7 +577,10 @@ mod tests {
     fn links_out_of_the_workspace_need_approval() {
         let (root, ctx) = sandbox();
         std::fs::create_dir(root.join("outside")).unwrap();
-        link_dir(&root.join("outside"), &ctx.workspace.join("src").join("out"));
+        link_dir(
+            &root.join("outside"),
+            &ctx.workspace.join("src").join("out"),
+        );
         std::fs::write(root.join("outside/key"), "key").unwrap();
         for command in ["cat src/out/key", "cat src/*", "wc -l src/*", "ls src/out"] {
             let args = serde_json::json!({"command": command});

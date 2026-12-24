@@ -89,7 +89,8 @@ fn sniff(name: &str, bytes: &[u8]) -> Result<(&'static str, String)> {
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(at..at + 4)
+        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn le16(b: &[u8], at: usize) -> Option<u16> {
@@ -132,7 +133,17 @@ fn jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
         }
         if matches!(
             marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
                 | 0xCF
         ) {
             let h = be16(b, j + 4)?;
@@ -213,9 +224,8 @@ pub fn inspect(display_name: &str, bytes: &[u8]) -> Result<(String, String, u32,
 pub fn ingest(home: &Path, cwd: &Path, input: &str) -> Result<Attachment> {
     let shown = input.trim().trim_matches(['"', '\'']).to_string();
     let path = resolve_path(cwd, input);
-    let meta = std::fs::metadata(&path).map_err(|e| {
-        HadalError::Config(format!("cannot read '{}': {e}", path.display()))
-    })?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| HadalError::Config(format!("cannot read '{}': {e}", path.display())))?;
     if !meta.is_file() {
         return Err(HadalError::Config(format!(
             "'{}' is not a file",
@@ -229,9 +239,8 @@ pub fn ingest(home: &Path, cwd: &Path, input: &str) -> Result<Attachment> {
             human_size(MAX_IMAGE_BYTES)
         )));
     }
-    let bytes = std::fs::read(&path).map_err(|e| {
-        HadalError::Config(format!("cannot read '{}': {e}", path.display()))
-    })?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| HadalError::Config(format!("cannot read '{}': {e}", path.display())))?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -294,11 +303,7 @@ pub fn placeholder(a: &Attachment) -> String {
     if a.filename.trim().is_empty() {
         format!("[image {dims} {}]", human_size(a.bytes))
     } else {
-        format!(
-            "[image {dims} {} · {}]",
-            human_size(a.bytes),
-            a.filename
-        )
+        format!("[image {dims} {} · {}]", human_size(a.bytes), a.filename)
     }
 }
 
@@ -317,15 +322,18 @@ mod tests {
     use super::*;
 
     const PNG_1X1: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-        b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-        0x00, 0x00, 0x00,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00,
     ];
 
     #[test]
     fn inspects_png_dimensions() {
         let (mime, ext, w, h) = inspect("one.png", PNG_1X1).unwrap();
-        assert_eq!((mime.as_str(), ext.as_str(), w, h), ("image/png", "png", 1, 1));
+        assert_eq!(
+            (mime.as_str(), ext.as_str(), w, h),
+            ("image/png", "png", 1, 1)
+        );
     }
 
     #[test]
@@ -340,9 +348,8 @@ mod tests {
         let gif = b"GIF89a\x02\x00\x03\x00\x00\x00\x00";
         assert_eq!(inspect("a.gif", gif).unwrap().2, 2);
         let jpeg = [
-            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08,
-            0x00, 0x03, 0x00, 0x04, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
-            0x01,
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00,
+            0x03, 0x00, 0x04, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
         ];
         let (mime, _, w, h) = inspect("a.jpg", &jpeg).unwrap();
         assert_eq!((mime.as_str(), w, h), ("image/jpeg", 4, 3));
@@ -362,7 +369,8 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_and_estimate_are_compact() {        let a = Attachment {
+    fn placeholder_and_estimate_are_compact() {
+        let a = Attachment {
             path: "x".into(),
             filename: "puffer.png".into(),
             mime_type: "image/png".into(),

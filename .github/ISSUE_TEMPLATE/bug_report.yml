@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not include API keys, device tokens or pairing codes. For security
+        Do not include API keys or tokens. For security
         issues, use the private reporting link in SECURITY.md instead.
   - type: input
     id: version
@@ -20,12 +20,10 @@ body:
     attributes:
       label: Surface
       options:
-        - Gateway / API
-        - Web app / PWA
-        - Native desktop
-        - Android
-        - Channel / messaging
+        - Terminal UI
+        - Providers / models
         - Tools / plugins / MCP
+        - Sessions / storage
         - Packaging / installer
     validations:
       required: true

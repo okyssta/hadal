@@ -134,12 +134,6 @@ pub fn active_account(provider: &str) -> Option<Account> {
         .and_then(|c| c.active_account().cloned())
 }
 
-pub fn active_key(provider: &str) -> Option<String> {
-    load()
-        .remove(provider)
-        .and_then(|c| c.active_key().map(str::to_string))
-}
-
 /// Add one account and make it active. The key is never logged.
 pub fn add_account(provider: &str, label: &str, key: &str) -> std::result::Result<String, String> {
     let key = key.trim();
@@ -267,7 +261,10 @@ mod tests {
             let accounts = accounts("openai");
             assert_eq!(accounts.len(), 1);
             assert_eq!(accounts[0].key, "sk-legacy");
-            assert_eq!(active_key("openai").as_deref(), Some("sk-legacy"));
+            assert_eq!(
+                active_account("openai").map(|a| a.key).as_deref(),
+                Some("sk-legacy")
+            );
         });
     }
 
@@ -277,13 +274,13 @@ mod tests {
             let a = add_account("desk", "Work", "k1").unwrap();
             let b = add_account("desk", "Home", "k2").unwrap();
             assert_eq!(account_count("desk"), 2);
-            assert_eq!(active_key("desk").as_deref(), Some("k2"));
+            assert_eq!(active_account("desk").map(|a| a.key).as_deref(), Some("k2"));
             set_active("desk", &a).unwrap();
-            assert_eq!(active_key("desk").as_deref(), Some("k1"));
+            assert_eq!(active_account("desk").map(|a| a.key).as_deref(), Some("k1"));
             rename_account("desk", &b, "Laptop").unwrap();
             assert!(accounts("desk").iter().any(|x| x.label == "Laptop"));
             remove_account("desk", &a).unwrap();
-            assert_eq!(active_key("desk").as_deref(), Some("k2"));
+            assert_eq!(active_account("desk").map(|a| a.key).as_deref(), Some("k2"));
             remove_account("desk", &b).unwrap();
             assert_eq!(account_count("desk"), 0);
         });
