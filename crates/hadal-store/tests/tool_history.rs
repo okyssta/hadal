@@ -109,6 +109,10 @@ struct Rig {
 
 impl Rig {
     fn new(replies: Vec<ChatOutcome>) -> Self {
+        Self::with(replies, AgentConfig::default())
+    }
+
+    fn with(replies: Vec<ChatOutcome>, config: AgentConfig) -> Self {
         let script = Arc::new(Script {
             replies: Mutex::new(replies.into()),
             ..Default::default()
@@ -133,7 +137,7 @@ impl Rig {
             Arc::new(ProviderRegistry::from_providers(providers)),
             store.clone(),
             Arc::new(tools),
-            AgentConfig::default(),
+            config,
             ctx,
             Arc::new(DenyApprover),
             ("fake".into(), "m".into()),
@@ -295,6 +299,68 @@ async fn compaction_keeps_pairs_together_and_earlier_summaries() {
     let history = rig.history(session).await;
     assert_paired(&history);
     assert_eq!(history[0].content, "prompt");
+}
+
+/// A turn of `steps` tool calls of about 35 tokens, each reported at `tokens`
+/// prompt tokens.
+fn long_turn(steps: usize, tokens: u64) -> Vec<ChatOutcome> {
+    let arguments = format!("{{\"text\":\"{}\"}}", "x".repeat(100));
+    (0..steps)
+        .map(|i| {
+            let mut r = reply("", &[(&format!("c{i}"), "echo", &arguments)]);
+            r.usage.input_tokens = tokens;
+            r
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_long_reply_is_compacted_between_its_steps() {
+    // 90% full by the provider's count; the messages themselves are tiny.
+    let mut replies = long_turn(8, 900);
+    replies.insert(7, reply("SUMMARY", &[]));
+    let config = AgentConfig {
+        context_window: 1000,
+        ..Default::default()
+    };
+    let rig = Rig::with(replies, config);
+    let session = rig.session().await;
+    rig.turn(session, "THE TASK").await.unwrap();
+
+    let requests = rig.script.requests.lock().unwrap();
+    let summaries: Vec<usize> = (0..requests.len())
+        .filter(|i| requests[*i].tools.is_empty())
+        .collect();
+    // Once two old steps are worth it (5% of the window), and not again for the
+    // one step that follows.
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    let after = &requests[summaries[0] + 1].messages;
+    assert_paired(after);
+    assert!(after[1].content.contains("SUMMARY"));
+    assert_eq!(after[2].content, "THE TASK");
+    assert_eq!(after[2].role, Role::User);
+    let tasks = after.iter().filter(|m| m.content == "THE TASK").count();
+    assert_eq!(tasks, 1);
+    drop(requests);
+
+    let history = rig.history(session).await;
+    assert_paired(&history);
+    assert_eq!(history.last().unwrap().content, "done");
+}
+
+#[tokio::test]
+async fn a_reply_that_fits_is_not_compacted() {
+    let rig = Rig::with(
+        long_turn(7, 700),
+        AgentConfig {
+            context_window: 1000,
+            ..Default::default()
+        },
+    );
+    let session = rig.session().await;
+    rig.turn(session, "task").await.unwrap();
+    let requests = rig.script.requests.lock().unwrap();
+    assert!(requests.iter().all(|r| !r.tools.is_empty()));
 }
 
 #[tokio::test]

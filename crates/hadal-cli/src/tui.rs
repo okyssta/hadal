@@ -635,6 +635,34 @@ impl WrapCache {
         self.total += height;
     }
 
+    /// Measure the last cached entry again if its text has changed.
+    fn remeasure_last(&mut self, lines: &VecDeque<TurnLine>, width: u16, show_thinking: bool) {
+        let Some(i) = self.len.checked_sub(1) else {
+            return;
+        };
+        let len = lines[i].text.len();
+        if len == self.last_len {
+            return;
+        }
+        // A streaming reply only grows, so most of its earlier lines keep
+        // their height and need no measuring again.
+        let grew = lines[i].kind.starts_with("assistant") && len > self.last_len;
+        let kept = if grew {
+            self.stable.min(self.rows[i].len())
+        } else {
+            0
+        };
+        let (fresh, stable) = lines[i].layout(show_thinking, width);
+        self.stable = stable;
+        let rows = fresh.into_iter().skip(kept);
+        self.rows[i].truncate(kept);
+        self.rows[i].extend(row_heights(rows, width));
+        let height = message_height(&self.rows[i]);
+        self.total = self.total - self.heights[i] + height;
+        self.heights[i] = height;
+        self.last_len = len;
+    }
+
     /// Bring the cache up to date and return the total wrapped row count.
     fn sync(&mut self, lines: &VecDeque<TurnLine>, width: u16, show_thinking: bool) -> u32 {
         let width = width.max(1);
@@ -648,29 +676,12 @@ impl WrapCache {
             && expanded.len() >= prefix
             && self.expanded[..prefix] == expanded[..prefix];
         if prefix_ok && self.len == lines.len() {
-            if last_len != self.last_len && self.len > 0 {
-                let i = self.len - 1;
-                // A streaming reply only grows, so most of its earlier lines
-                // keep their height and need no measuring again.
-                let grew = lines[i].kind == "assistant-stream" && last_len > self.last_len;
-                let kept = if grew {
-                    self.stable.min(self.rows[i].len())
-                } else {
-                    0
-                };
-                let (fresh, stable) = lines[i].layout(show_thinking, width);
-                self.stable = stable;
-                let rows = fresh.into_iter().skip(kept);
-                self.rows[i].truncate(kept);
-                self.rows[i].extend(row_heights(rows, width));
-                let h = message_height(&self.rows[i]);
-                self.total = self.total - self.heights[i] + h;
-                self.heights[i] = h;
-            }
-            self.last_len = last_len;
+            self.remeasure_last(lines, width, show_thinking);
             return self.total;
         }
         if prefix_ok && lines.len() > self.len {
+            // The entry that was last may have grown in the same frame.
+            self.remeasure_last(lines, width, show_thinking);
             for i in self.len..lines.len() {
                 self.measure(&lines[i], width, show_thinking);
             }
@@ -3147,6 +3158,15 @@ impl App {
         self.busy || self.turn_started.is_some() || self.pending_approval.is_some()
     }
 
+    /// Everything on screen that depends on where the mouse is.
+    fn hover_state(&self) -> impl PartialEq + use<> {
+        (
+            (self.hover_ctx, self.hover_model, self.hover_effort),
+            (self.hover_plus, self.hover_close, self.hover_session),
+            (self.approval_highlight, self.effort_highlight),
+        )
+    }
+
     fn mode(&self) -> ApprovalChoice {
         *self.mode_handle.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -3250,9 +3270,6 @@ impl App {
         Ok(())
     }
 
-    /// Cheap state that must be ready at first paint. The git branch is
-    /// refreshed by a background task so a 50 ms subprocess never sits on the
-    /// draw path.
     /// The model's own window, else the configured one, as the agent does.
     fn refresh_context_window(&mut self) {
         let window = self
@@ -5887,8 +5904,7 @@ async fn run_loop(
     > = std::collections::HashMap::new();
     let mut event_rx = app.bus.subscribe();
     let mut lagged = false;
-    // The branch is a subprocess (~50 ms). Resolve it off the draw path and
-    // refresh it every five seconds instead of after every turn.
+    // The branch needs the disk. Read it off the draw path, every five seconds.
     let (git_tx, mut git_rx) = mpsc::channel::<Option<String>>(4);
     let git_ws = app.agent.ctx.workspace.clone();
     tokio::spawn(async move {
@@ -6167,9 +6183,14 @@ async fn run_loop(
         }
 
         if event::poll(Duration::from_millis(if app.needs_tick() { 8 } else { 50 }))? {
-            needs_draw = true;
-            typed = true;
             let ev = event::read()?;
+            // Moving the mouse redraws only when it changes a highlight.
+            let moved = matches!(&ev, Event::Mouse(me) if me.kind == MouseEventKind::Moved);
+            let hovered = moved.then(|| app.hover_state());
+            if !moved {
+                needs_draw = true;
+                typed = true;
+            }
             match ev {
                 Event::Mouse(me) => {
                     let col = me.column;
@@ -6552,6 +6573,10 @@ async fn run_loop(
                             }
                         }
                         _ => {}
+                    }
+                    if hovered.is_some_and(|before| before != app.hover_state()) {
+                        needs_draw = true;
+                        typed = true;
                     }
                 }
                 Event::Key(key) => {
@@ -8254,31 +8279,68 @@ fn truncate_left(s: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
+/// The branch checked out at `ws`, or `None` outside a repository and on a
+/// detached HEAD. Read from `.git` because this is polled: starting `git` every
+/// few seconds costs far more.
 fn git_branch_of(ws: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            ws.to_string_lossy().as_ref(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if b.is_empty() || b == "HEAD" {
-        None
+    let dot_git = ws
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|p| p.exists())?;
+    let git_dir = if dot_git.is_file() {
+        // Worktrees and submodules have a file that points at the directory.
+        let link = std::fs::read_to_string(&dot_git).ok()?;
+        dot_git.parent()?.join(link.strip_prefix("gitdir:")?.trim())
     } else {
-        Some(b)
-    }
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    // What a repository with the reftable format has there instead.
+    (branch != ".invalid").then(|| branch.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_grows_as_the_next_entry_arrives_is_measured_again() {
+        let mut lines = VecDeque::from([TurnLine::new("assistant-stream", "one\n")]);
+        let mut cache = WrapCache::default();
+        cache.sync(&lines, 80, false);
+        lines[0].text.push_str("two\nthree\nfour");
+        lines[0].kind = "assistant";
+        lines.push_back(TurnLine::new("system", "done"));
+        let fresh = WrapCache::default().sync(&lines, 80, false);
+        assert_eq!(cache.sync(&lines, 80, false), fresh);
+        // And the cache is still right for what comes next.
+        lines[1].text.push_str("\nmore");
+        lines.push_back(TurnLine::new("user", "next"));
+        let fresh = WrapCache::default().sync(&lines, 80, false);
+        assert_eq!(cache.sync(&lines, 80, false), fresh);
+    }
+
+    #[test]
+    fn the_branch_is_read_from_the_repository() {
+        let dir = std::env::temp_dir().join(format!("hadal-branch-{}", Uuid::new_v4()));
+        let (repo, tree) = (dir.join("repo"), dir.join("tree"));
+        std::fs::create_dir_all(repo.join(".git/worktrees/tree")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let head = |at: &str, text: &str| std::fs::write(repo.join(at), text).unwrap();
+        head(".git/HEAD", "ref: refs/heads/feat/one\n");
+        head(".git/worktrees/tree/HEAD", "ref: refs/heads/two\n");
+        std::fs::write(tree.join(".git"), "gitdir: ../repo/.git/worktrees/tree\n").unwrap();
+        assert_eq!(
+            git_branch_of(&repo.join("src/deep")).as_deref(),
+            Some("feat/one")
+        );
+        assert_eq!(git_branch_of(&tree).as_deref(), Some("two"));
+        head(".git/HEAD", "0123456789abcdef0123456789abcdef01234567\n");
+        assert_eq!(git_branch_of(&repo), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     fn test_app() -> (App, Terminal<ratatui::backend::TestBackend>) {
         let dir = std::env::temp_dir().join(format!(
