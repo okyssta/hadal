@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- `search_files` reads files in parallel, stops with the turn, and gives up
+  after 30 seconds with what it has found.
+- Moving the mouse redraws the screen only when it changes a highlight.
+- The branch in the status bar is read from `.git` instead of starting `git`
+  every five seconds.
+- The context is also compacted between the steps of a long reply, not only when
+  a message is sent. The message being answered is always kept.
+
+### Fixed
+- The last lines of a reply could be hidden below the screen.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

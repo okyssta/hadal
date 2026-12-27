@@ -26,6 +26,15 @@ mod delegate;
 
 /// Upper bound for one tool result in the model-facing transcript.
 const MAX_TOOL_RESULT_BYTES: usize = 32_000;
+/// Messages that automatic compaction keeps word for word.
+const COMPACT_KEEP: usize = 10;
+
+enum Compaction {
+    /// Too little to summarise so far to be worth a model call.
+    NotYet,
+    Failed,
+    Done(Vec<ChatMessage>),
+}
 const INTERRUPTED: &str = "tool call was interrupted before it returned a result";
 const CANCELLED: &str = "cancelled by the user before it finished";
 
@@ -571,12 +580,14 @@ impl Agent {
 
         let mut user_msg = ChatMessage::user(&text);
         user_msg.attachments = attachments;
+        let request_id = user_msg.id;
         self.store.append_message(session_id, &user_msg).await?;
         history.push(user_msg);
 
-        history = self
-            .maybe_compress(&provider, &session.model, session_id, history)
-            .await?;
+        // Tokens of the first `n` messages, as the provider last counted them.
+        let mut counted: Option<(u64, usize)> = None;
+        // Shortest history to compact, raised after a failure.
+        let mut compact_from = 0;
 
         let mut total_usage = Usage::default();
         let mut steps = 0u32;
@@ -597,6 +608,39 @@ impl Agent {
                 break;
             }
             steps += 1;
+
+            // Before every step: tool results can fill the context within one
+            // reply.
+            let used = match counted {
+                Some((tokens, n)) => tokens + estimate_tokens(&history[n..]),
+                None => 0,
+            }
+            .max(estimate_tokens(&history));
+            if history.len() >= compact_from
+                && self.needs_compaction(&provider, &session.model, &history, used)
+            {
+                let compacted = tokio::select! {
+                    done = self.compress(
+                        &provider, &session.model, session_id, &history, request_id,
+                    ) => done?,
+                    _ = cancel.cancelled() => {
+                        let message = "turn cancelled".to_string();
+                        let _ = events.send(AgentEvent::Error {
+                            turn_id,
+                            message: message.clone(),
+                        });
+                        return Err(HadalError::Other(message));
+                    }
+                };
+                match compacted {
+                    Compaction::NotYet => {}
+                    Compaction::Failed => compact_from = history.len() + COMPACT_KEEP,
+                    Compaction::Done(shorter) => {
+                        history = shorter;
+                        counted = None;
+                    }
+                }
+            }
 
             let mut tool_specs = if session.allowed_tools.is_empty() {
                 self.tools.specs()
@@ -684,6 +728,10 @@ impl Agent {
             final_message_id = assistant.id;
             self.store.append_message(session_id, &assistant).await?;
             history.push(assistant);
+            if outcome.usage.input_tokens > 0 {
+                let tokens = outcome.usage.input_tokens + outcome.usage.output_tokens;
+                counted = Some((tokens, history.len()));
+            }
 
             if outcome.tool_calls.is_empty() {
                 finish_reason = Some(if outcome.finish_reason.is_empty() {
@@ -1197,19 +1245,24 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
         )
     }
 
-    /// Compress when the estimated prompt crosses the configured fraction of
-    /// the context window. This is the one place the prefix is allowed to change.
-    async fn maybe_compress(
+    fn window(&self, provider: &Arc<dyn crate::provider::Provider>, model: &str) -> u64 {
+        let meta = self.providers.model_meta(provider.id(), model);
+        meta.context_window.unwrap_or(self.config.context_window)
+    }
+
+    /// Whether a prompt of `used` tokens crosses the configured fraction of
+    /// the context window.
+    fn needs_compaction(
         &self,
         provider: &Arc<dyn crate::provider::Provider>,
         model: &str,
-        session_id: Uuid,
-        history: Vec<ChatMessage>,
-    ) -> Result<Vec<ChatMessage>> {
-        let estimate = estimate_tokens(&history);
-        let meta = self.providers.model_meta(provider.id(), model);
-        let window = meta.context_window.unwrap_or(self.config.context_window);
-        let threshold = (window as f32 * self.config.compress_at) as u64;
+        history: &[ChatMessage],
+        used: u64,
+    ) -> bool {
+        let threshold = (self.window(provider, model) as f32 * self.config.compress_at) as u64;
+        if used < threshold {
+            return false;
+        }
         let system_tokens = history
             .iter()
             .find(|m| m.role == Role::System)
@@ -1225,21 +1278,42 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
                 system_tokens,
                 "compression threshold is below the system prompt; skipping"
             );
-            return Ok(history);
+            return false;
         }
-        if estimate < threshold || history.len() < 8 {
-            return Ok(history);
-        }
-        tracing::info!(estimate, threshold, "compressing session history");
+        true
+    }
+
+    /// Replace all but the latest messages with a summary. This is the one
+    /// place the prefix is allowed to change. The message being answered,
+    /// `request_id`, is kept word for word however long ago it was sent.
+    async fn compress(
+        &self,
+        provider: &Arc<dyn crate::provider::Provider>,
+        model: &str,
+        session_id: Uuid,
+        history: &[ChatMessage],
+        request_id: Uuid,
+    ) -> Result<Compaction> {
         let CompactionSplit {
             prompt: system,
             transcript,
-            keep: non_system_keep,
-            ..
-        } = split_for_compaction(&history, 10);
-        if transcript.is_empty() {
-            return Ok(history);
+            summarised,
+            mut keep,
+        } = split_for_compaction(history, COMPACT_KEEP);
+        if !keep.iter().any(|m| m.id == request_id) {
+            keep.splice(0..0, history.iter().find(|m| m.id == request_id).cloned());
         }
+        // What goes away. An earlier summary only makes room for the next one.
+        let kept: HashSet<Uuid> = keep.iter().map(|m| m.id).collect();
+        let freed: u64 = history
+            .iter()
+            .filter(|m| m.role != Role::System && !kept.contains(&m.id))
+            .map(|m| estimate_tokens(std::slice::from_ref(m)))
+            .sum();
+        if freed < self.window(provider, model) / 20 {
+            return Ok(Compaction::NotYet);
+        }
+        tracing::info!(summarised, freed, "compressing session history");
         let prompt = ChatMessage::user(format!(
             "Summarize this conversation for another agent that will continue it. Keep decisions, facts, file paths, commands, unresolved tasks and user preferences. Be compact.\n\n{transcript}"
         ));
@@ -1260,19 +1334,19 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
             Err(e) => {
                 tracing::warn!("compression failed: {e}");
                 let _ = drain.await;
-                return Ok(history);
+                return Ok(Compaction::Failed);
             }
         };
         let _ = drain.await;
         if summary.trim().is_empty() {
-            return Ok(history);
+            return Ok(Compaction::Failed);
         }
         self.store.set_summary(session_id, &summary).await?;
         let mut kept = Vec::new();
         if let Some(s) = system.clone() {
             kept.push(s);
         }
-        kept.extend(non_system_keep.iter().cloned());
+        kept.extend(keep.iter().cloned());
         self.store.compact(session_id, &summary, &kept).await?;
         let mut rebuilt = Vec::new();
         if let Some(s) = system {
@@ -1281,8 +1355,8 @@ Prefer reading before writing. Ask before irreversible or destructive actions. K
         rebuilt.push(ChatMessage::system(format!(
             "Summary of the earlier conversation (compacted to keep the prompt cache efficient):\n{summary}"
         )));
-        rebuilt.extend(non_system_keep);
-        Ok(rebuilt)
+        rebuilt.extend(keep);
+        Ok(Compaction::Done(rebuilt))
     }
 }
 
