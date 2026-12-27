@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
 ### Changed
 - `search_files` reads files in parallel, stops with the turn, and gives up
   after 30 seconds with what it has found.
