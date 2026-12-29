@@ -62,6 +62,7 @@ Inside the TUI:
 - `/backup` writes a SQLite snapshot, `/doctor` checks config, keys and database
 - `/mcp` adds and manages MCP servers
 - `/update` installs the latest release
+- While the model works, a line under the chat shows what it is doing; click a `+` line to open the steps and `-` to close them
 - Ctrl+P opens the command palette; click the approval dropdown to switch Smart / Full Access / Always Ask
 
 ## Providers: any subscription, any model

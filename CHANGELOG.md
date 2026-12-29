@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- While a turn runs, a moving line under the chat says what the model is doing,
+  how long it has taken and how to stop it.
+
+### Changed
+- The steps of a turn (reasoning, tool calls and results) fold into one line,
+  such as `+ Read 3 files, ran cargo test`. Click it to open them, and again to
+  close.
+- Sending a message scrolls to the bottom of the chat.
+
 ## [0.3.1] - 2026-12-27
 
 ### Changed

@@ -295,6 +295,7 @@ const PUFFER_MASKS: &[&[&str]] = &[
 mod delegate;
 mod markdown;
 mod mcp;
+mod work;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
@@ -374,9 +375,11 @@ struct CallStat {
 struct TurnLine {
     kind: &'static str,
     text: String,
-    /// Collapsible blocks (thinking / tool results): body hidden unless
+    /// Collapsible blocks (work / thinking / tool results): body hidden unless
     /// expanded by click. Header renders as one line.
     expanded: bool,
+    /// A step whose "work" line is collapsed: takes no rows.
+    hidden: bool,
 }
 
 impl TurnLine {
@@ -385,16 +388,20 @@ impl TurnLine {
             kind,
             text: text.into(),
             expanded: false,
+            hidden: false,
         }
     }
     fn collapsible(&self) -> bool {
-        matches!(self.kind, "thinking" | "tool-result" | "tool-error")
+        matches!(
+            self.kind,
+            "work" | "thinking" | "tool-result" | "tool-error"
+        )
     }
 
-    /// Whether a blank line separates this entry from the one above. A tool's
-    /// result sits directly under its call.
+    /// Whether a blank line separates this entry from the one above. Steps sit
+    /// directly under their "work" line.
     fn spaced(&self) -> bool {
-        !matches!(self.kind, "tool-result" | "tool-error")
+        !work::is_step(self.kind)
     }
 
     /// The rows this entry takes on screen, spacing included.
@@ -404,8 +411,13 @@ impl TurnLine {
 
     /// The rows, and how many of them a streaming reply can no longer change.
     fn layout(&self, show_thinking: bool, width: u16) -> (Vec<Line<'static>>, usize) {
+        if self.hidden {
+            return (Vec::new(), 0);
+        }
         let (mut rows, mut stable) = match self.kind {
             "assistant" | "assistant-stream" => markdown::render(&self.text, width),
+            // Always one row: its text changes while later steps are added.
+            "work" => (vec![self.work_row(width)], 0),
             _ => (self.rows(show_thinking), 0),
         };
         if self.spaced() {
@@ -414,6 +426,27 @@ impl TurnLine {
         }
         (rows, stable)
     }
+    /// `+` opens this block and `-` closes it.
+    fn mark(&self) -> &'static str {
+        if self.expanded { "-" } else { "+" }
+    }
+
+    fn work_row(&self, width: u16) -> Line<'static> {
+        let room = (width as usize).saturating_sub(2);
+        let mut text: String = self.text.chars().take(room).collect();
+        if text.len() < self.text.len() {
+            text.pop();
+            text.push('…');
+        }
+        let mark = Style::default()
+            .fg(palette::ACCENT)
+            .add_modifier(Modifier::BOLD);
+        Line::from(vec![
+            Span::styled(format!("{} ", self.mark()), mark),
+            Span::styled(text, Style::default().fg(palette::MUTED)),
+        ])
+    }
+
     fn header(&self) -> String {
         match self.kind {
             "thinking" => {
@@ -423,8 +456,7 @@ impl TurnLine {
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
                     .trim();
-                let mark = if self.expanded { "▾" } else { "▸" };
-                format!("{mark} thinking · {}", truncate(first, 72))
+                format!("  {} thinking · {}", self.mark(), truncate(first, 72))
             }
             "tool-result" | "tool-error" => {
                 // The first line that says something; a successful command's
@@ -438,15 +470,15 @@ impl TurnLine {
                 let first = lines.next().unwrap_or("done");
                 let more = match lines.count() {
                     0 => String::new(),
-                    1 => "  +1 line".into(),
-                    n => format!("  +{n} lines"),
+                    1 => " · 1 more line".into(),
+                    n => format!(" · {n} more lines"),
                 };
-                let mark = match (self.expanded, self.kind) {
-                    (true, _) => "▾",
-                    (false, "tool-error") => "✗",
-                    _ => "▸",
+                let failed = if self.kind == "tool-error" {
+                    "✗ "
+                } else {
+                    ""
                 };
-                format!("  {mark} {}{more}", truncate(first, 90))
+                format!("    {} {failed}{}{more}", self.mark(), truncate(first, 90))
             }
             _ => self.text.clone(),
         }
@@ -467,7 +499,7 @@ impl TurnLine {
                 })
                 .collect(),
             "tool" => split_rows(
-                &format!("→ {}", self.text),
+                &format!("  → {}", self.text.replace('\n', "\n    ")),
                 Style::default().fg(palette::ACCENT),
             ),
             "image" => split_rows(
@@ -479,14 +511,14 @@ impl TurnLine {
             "thinking" => {
                 if self.expanded || show_thinking {
                     let mut out = vec![Line::from(Span::styled(
-                        "▾ thinking",
+                        "  - thinking",
                         Style::default()
                             .fg(palette::MUTED)
                             .add_modifier(Modifier::BOLD),
                     ))];
                     for tl in self.text.replace('\t', "    ").lines() {
                         out.push(Line::from(Span::styled(
-                            format!("  {tl}"),
+                            format!("    {tl}"),
                             Style::default().fg(palette::MUTED),
                         )));
                     }
@@ -513,7 +545,7 @@ impl TurnLine {
                     ))];
                     for tl in self.text.lines().take(40) {
                         out.push(Line::from(Span::styled(
-                            format!("    {}", truncate(&tl.replace('\t', "    "), 200)),
+                            format!("      {}", truncate(&tl.replace('\t', "    "), 200)),
                             Style::default().fg(color),
                         )));
                     }
@@ -554,9 +586,9 @@ fn row_heights(rows: impl Iterator<Item = Line<'static>>, width: u16) -> Vec<u16
     .collect()
 }
 
-/// Rows one transcript entry takes.
+/// Rows one transcript entry takes; none for a hidden step.
 fn message_height(rows: &[u16]) -> u32 {
-    rows.iter().map(|h| *h as u32).sum::<u32>().max(1)
+    rows.iter().map(|h| *h as u32).sum()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,7 +642,8 @@ struct WrapCache {
     width: u16,
     show_thinking: bool,
     len: usize,
-    expanded: Vec<bool>,
+    /// Whether each entry was expanded, and hidden, when it was measured.
+    folds: Vec<(bool, bool)>,
     heights: Vec<u32>,
     /// Wrapped height of each line of each entry.
     rows: Vec<Vec<u16>>,
@@ -666,15 +699,15 @@ impl WrapCache {
     /// Bring the cache up to date and return the total wrapped row count.
     fn sync(&mut self, lines: &VecDeque<TurnLine>, width: u16, show_thinking: bool) -> u32 {
         let width = width.max(1);
-        let expanded: Vec<bool> = lines.iter().map(|l| l.expanded).collect();
+        let folds: Vec<_> = lines.iter().map(|l| (l.expanded, l.hidden)).collect();
         let last_len = lines.back().map(|l| l.text.len()).unwrap_or(0);
         let shared = self.width == width && self.show_thinking == show_thinking;
         let prefix = self.len.min(lines.len());
         let prefix_ok = shared
-            && self.expanded.len() == self.heights.len()
-            && self.expanded.len() >= prefix
-            && expanded.len() >= prefix
-            && self.expanded[..prefix] == expanded[..prefix];
+            && self.folds.len() == self.heights.len()
+            && self.folds.len() >= prefix
+            && folds.len() >= prefix
+            && self.folds[..prefix] == folds[..prefix];
         if prefix_ok && self.len == lines.len() {
             self.remeasure_last(lines, width, show_thinking);
             return self.total;
@@ -686,14 +719,14 @@ impl WrapCache {
                 self.measure(&lines[i], width, show_thinking);
             }
             self.len = lines.len();
-            self.expanded = expanded;
+            self.folds = folds;
             self.last_len = last_len;
             return self.total;
         }
         self.width = width;
         self.show_thinking = show_thinking;
         self.len = lines.len();
-        self.expanded = expanded;
+        self.folds = folds;
         self.heights.clear();
         self.rows.clear();
         self.total = 0;
@@ -946,6 +979,7 @@ struct App {
     body_view_rows: std::cell::Cell<u16>,
     /// Screen row where the transcript pane starts at the last draw.
     body_top: std::cell::Cell<u16>,
+    body_width: std::cell::Cell<u16>,
     /// Wrapped heights, invalidated by width, block state or new text.
     wrap_cache: RefCell<WrapCache>,
     ctx_rect: RefCell<Option<Rect>>,
@@ -1090,6 +1124,7 @@ impl App {
             chat_scroll: std::cell::Cell::new(0),
             body_view_rows: std::cell::Cell::new(0),
             body_top: std::cell::Cell::new(1),
+            body_width: std::cell::Cell::new(80),
             wrap_cache: RefCell::new(WrapCache::default()),
             ctx_rect: RefCell::new(None),
             approval_rect: RefCell::new(None),
@@ -1418,7 +1453,10 @@ impl App {
                 }
             }
             self.busy = false;
-            if matches!(self.status.as_str(), "working" | "tool" | "streaming") {
+            if matches!(
+                self.status.as_str(),
+                "working" | "thinking" | "tool" | "streaming"
+            ) {
                 self.status = "ready".into();
             }
             self.turn_started = None;
@@ -1777,9 +1815,13 @@ impl App {
             }
             "/thinking" => {
                 self.show_thinking = !self.show_thinking;
-                for l in self.lines.iter_mut() {
-                    if l.kind == "thinking" {
-                        l.expanded = self.show_thinking;
+                for i in 0..self.lines.len() {
+                    if self.lines[i].kind == "thinking" {
+                        self.lines[i].expanded = self.show_thinking;
+                        // Showing it means opening the work it is folded into.
+                        if self.show_thinking && self.lines[i].hidden {
+                            self.open_work(i);
+                        }
                     }
                 }
                 self.push(
@@ -3207,13 +3249,113 @@ impl App {
             }
             _ => {}
         }
-        self.lines.push_back(TurnLine::new(kind, text));
-        while self.lines.len() > 4000 {
+        let mut line = TurnLine::new(kind, text);
+        let step = work::is_step(kind);
+        if step {
+            line.expanded = kind == "thinking" && self.show_thinking;
+            match self.work_of(self.lines.len()) {
+                Some(work) => line.hidden = !self.lines[work].expanded,
+                None => {
+                    self.lines.push_back(TurnLine::new("work", ""));
+                    line.hidden = true;
+                }
+            }
+        }
+        let open = line.expanded && line.hidden;
+        self.lines.push_back(line);
+        if step {
+            let last = self.lines.len() - 1;
+            if open {
+                self.open_work(last);
+            }
+            if let Some(work) = self.work_of(last) {
+                let steps = self.lines.range(work + 1..).map(|l| (l.kind, &*l.text));
+                self.lines[work].text = work::summary(steps);
+            }
+        }
+        while self.lines.len() > 4000 || self.lines.front().is_some_and(|l| l.hidden) {
             self.lines.pop_front();
             self.wrap_cache.borrow_mut().clear();
         }
         // Bottom anchoring is derived from wrapped heights at draw time, so a
         // growing tail stays on screen without touching the manual scroll.
+    }
+
+    /// The "work" line that a step at `i`, or one about to go there, is under.
+    fn work_of(&self, i: usize) -> Option<usize> {
+        let above = self.lines.range(..i).rev();
+        let steps = above.take_while(|l| work::is_step(l.kind)).count();
+        let work = i.checked_sub(steps + 1)?;
+        (self.lines[work].kind == "work").then_some(work)
+    }
+
+    /// Open the work that the step at `i` is folded into.
+    fn open_work(&mut self, i: usize) {
+        if let Some(work) = self.work_of(i) {
+            self.fold_work(work, true);
+        }
+    }
+
+    fn fold_work(&mut self, work: usize, open: bool) {
+        self.lines[work].expanded = open;
+        let steps = self.lines.range_mut(work + 1..);
+        for step in steps.take_while(|l| work::is_step(l.kind)) {
+            step.hidden = !open;
+        }
+    }
+
+    /// Open or close the block at `i`, keeping what was clicked where it is.
+    fn toggle_block(&mut self, i: usize) {
+        let Some(line) = self.lines.get(i).filter(|l| l.collapsible()) else {
+            return;
+        };
+        let open = !line.expanded;
+        if line.kind == "work" {
+            self.fold_work(i, open);
+            // With one thing inside, opening the work shows it at once.
+            let end = (i + 1..self.lines.len())
+                .find(|n| !work::is_step(self.lines[*n].kind))
+                .unwrap_or(self.lines.len());
+            let mut inside = (i + 1..end).filter(|n| self.lines[*n].collapsible());
+            if let (Some(only), None) = (inside.next(), inside.next()) {
+                self.lines[only].expanded = open;
+            }
+        } else {
+            self.lines[i].expanded = open;
+        }
+        let width = self.body_width.get();
+        self.wrap_cache
+            .borrow_mut()
+            .sync(&self.lines, width, self.show_thinking);
+        self.scroll_chat(0);
+    }
+
+    /// What the running turn is doing, for the line that moves under the chat.
+    fn working_line(&self) -> Option<Line<'static>> {
+        let elapsed = self.turn_started?.elapsed();
+        let muted = Style::default().fg(palette::MUTED);
+        let accent = Style::default().fg(palette::ACCENT);
+        if self.pending_approval.is_some() {
+            return Some(Line::from(vec![
+                Span::styled("● ", accent),
+                Span::styled("Waiting for your approval", accent),
+            ]));
+        }
+        let call = self.lines.iter().rev().find(|l| l.kind == "tool");
+        let doing = match (self.status.as_str(), call) {
+            ("tool", Some(call)) => work::doing(&call.text),
+            ("streaming", _) => "Writing".into(),
+            _ => {
+                let asked = self.lines.iter().filter(|l| l.kind == "user").count();
+                let seed = self.session.id.as_u128() as usize % 97 + asked * 5;
+                work::word(elapsed, seed).to_string()
+            }
+        };
+        Some(Line::from(vec![
+            Span::styled(format!("{} ", work::bubble(elapsed)), accent),
+            Span::styled(format!("{doing}…"), accent),
+            Span::styled(format!("  {} · esc to stop", work::clock(elapsed)), muted),
+        ]))
     }
 
     /// Show paths inside the workspace relative to it.
@@ -3624,12 +3766,8 @@ impl App {
     }
 
     fn draw_header(&self, frame: &mut Frame<'_>, area: Rect) {
-        // Idle is a stable label; only an active turn advances its clock.
-        let right = if let Some(t0) = self.turn_started {
-            format!("{} · {:.0}s", self.status, t0.elapsed().as_secs_f64())
-        } else {
-            self.status.clone()
-        };
+        // The clock of a running turn is in the chat, on its working line.
+        let right = self.status.clone();
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(20), Constraint::Length(28)])
@@ -3833,10 +3971,13 @@ impl App {
         // The transcript pane, never the whole terminal: the 32-column session
         // sidebar is reserved before any wrapping or scroll arithmetic.
         let mut pane = widths[0];
+        let working = self.working_line().filter(|_| !self.lines.is_empty());
         if !self.lines.is_empty() {
-            // Keep the last line off the input box.
-            pane.height = pane.height.saturating_sub(1);
+            // Keep the last line off the input box, and off the working line.
+            let below = if working.is_some() { 2 } else { 1 };
+            pane.height = pane.height.saturating_sub(below);
         }
+        self.body_width.set(pane.width);
         self.body_top.set(pane.y);
         self.body_view_rows.set(pane.height);
         if self.lines.is_empty() {
@@ -3892,7 +4033,7 @@ impl App {
                         margin -= 1;
                     }
                     if let Some(l) = self.lines.get(i) {
-                        if l.collapsible() {
+                        if l.collapsible() && !l.hidden {
                             let header = row + u32::from(l.spaced());
                             block_rows.push((header.min(u16::MAX as u32) as u16, i));
                         }
@@ -3909,6 +4050,15 @@ impl App {
                 .wrap(Wrap { trim: false })
                 .scroll((local, 0));
             frame.render_widget(p, pane);
+            if let Some(line) = working {
+                // Right under a short chat, else just above the input box.
+                let row = Rect {
+                    y: pane.y + total.min(pane.height as u32) as u16 + 1,
+                    height: 1,
+                    ..pane
+                };
+                frame.render_widget(Paragraph::new(line), row.intersection(widths[0]));
+            }
         }
         if widths.len() > 1 && inner.width > 110 {
             let mut stext = Text::default();
@@ -5932,10 +6082,16 @@ async fn run_loop(
         if app.quit {
             break;
         }
-        // Only an active turn needs the once-a-second duration tick. Idle
-        // screens stay byte-identical: events alone invalidate them.
+        // Only an active turn moves on its own: its working line, or just a
+        // clock while it waits for an approval. Idle screens stay
+        // byte-identical: events alone invalidate them.
         let ticking = app.needs_tick();
-        if ticking && last_tick.elapsed() >= Duration::from_secs(1) {
+        let every = if app.turn_started.is_some() && app.pending_approval.is_none() {
+            work::FRAME
+        } else {
+            Duration::from_secs(1)
+        };
+        if ticking && last_tick.elapsed() >= every {
             needs_draw = true;
             last_tick = Instant::now();
         }
@@ -6056,12 +6212,7 @@ async fn run_loop(
                     if matches!(app.lines.back().map(|l| l.kind), Some("thinking")) {
                         if let Some(last) = app.lines.back_mut() {
                             last.text.push_str(&text);
-                            last.expanded = app.show_thinking;
                         }
-                    } else if app.show_thinking {
-                        let mut tl = TurnLine::new("thinking", text.clone());
-                        tl.expanded = true;
-                        app.lines.push_back(tl);
                     } else {
                         app.push("thinking", text.clone());
                     }
@@ -6092,6 +6243,10 @@ async fn run_loop(
                         },
                         output,
                     );
+                    // The model has the result and is on to its next step.
+                    if app.status == "tool" {
+                        app.status = "working".into();
+                    }
                 }
                 AgentEvent::Usage {
                     usage, duration_ms, ..
@@ -6501,13 +6656,10 @@ async fn run_loop(
                                     let screen_row = body_top + trow.saturating_sub(scroll);
                                     if trow >= scroll
                                         && row == screen_row
-                                        && col < area_now.width.saturating_sub(34)
+                                        && row < body_top + app.body_view_rows.get()
+                                        && col <= app.body_width.get()
                                     {
-                                        if let Some(line) = app.lines.get_mut(li) {
-                                            if line.collapsible() {
-                                                line.expanded = !line.expanded;
-                                            }
-                                        }
+                                        app.toggle_block(li);
                                         break;
                                     }
                                 }
@@ -7563,6 +7715,7 @@ async fn run_loop(
                                     app.push("image", hadal_core::attachment::placeholder(a));
                                 }
                                 app.busy = true;
+                                app.follow_bottom = true;
                                 app.status = "working".into();
                                 app.turn_started = Some(Instant::now());
                                 let agent2 = agent.clone();
@@ -8574,13 +8727,121 @@ mod tests {
             "tool-result",
             "exit_code: 0\nduration_ms: 3\n--- stdout ---\nhi\n",
         );
+        app.fold_work(0, true);
         terminal.draw(|f| app.draw(f)).unwrap();
         let rows = screen(&terminal);
         let call = rows
             .iter()
             .position(|r| r.contains("shell  echo hi"))
             .unwrap();
-        assert!(rows[call + 1].contains("▸ hi"), "{}", rows[call + 1]);
+        assert!(rows[call + 1].contains("+ hi"), "{}", rows[call + 1]);
+    }
+
+    /// The screen row that shows `text`.
+    fn row_of(terminal: &Terminal<ratatui::backend::TestBackend>, text: &str) -> Option<usize> {
+        screen(terminal).iter().position(|r| r.contains(text))
+    }
+
+    #[test]
+    fn steps_fold_under_one_line_that_opens_and_closes() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("user", "go");
+        app.push("thinking", "let me look");
+        app.push("tool", "read_file  src/a.rs");
+        app.push("tool-result", "fn a() {}");
+        app.push("tool", "shell  cargo test");
+        app.push("tool-error", "exit_code: 1\nboom\nbang");
+        app.push("assistant", "It fails.");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let line = "Read a.rs, ran cargo test · 1 failed";
+        let at = row_of(&terminal, &format!("+ {line}")).expect("folded line");
+        assert!(row_of(&terminal, "→").is_none(), "steps start folded");
+        assert!(row_of(&terminal, "It fails.").unwrap() == at + 2);
+        // The header is what a click on its row finds.
+        assert!(
+            app.block_rows
+                .borrow()
+                .contains(&(at as u16 - app.body_top.get(), 1))
+        );
+        assert_eq!(app.block_rows.borrow().len(), 1);
+
+        app.toggle_block(1);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(row_of(&terminal, &format!("- {line}")), Some(at));
+        assert!(row_of(&terminal, "→ read_file  src/a.rs").unwrap() == at + 2);
+        assert!(row_of(&terminal, "+ ✗ exit_code: 1 · 2 more lines").is_some());
+        assert!(
+            row_of(&terminal, "bang").is_none(),
+            "each step folds by itself"
+        );
+        let error = app.lines.iter().position(|l| l.kind == "tool-error");
+        app.toggle_block(error.unwrap());
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "bang").is_some());
+
+        app.toggle_block(1);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "→").is_none());
+        assert_eq!(row_of(&terminal, "It fails."), Some(at + 2));
+        // A lone step opens with its line.
+        app.push("tool", "shell  echo hi");
+        app.push("tool-result", "one\ntwo");
+        app.toggle_block(app.lines.len() - 3);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "      two").is_some());
+    }
+
+    #[test]
+    fn opening_work_keeps_the_clicked_line_in_place() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("assistant", vec!["para"; 40].join("\n\n"));
+        for n in 0..30 {
+            app.push("tool", format!("read_file  {n}.rs"));
+            app.push("tool-result", "text");
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let at = row_of(&terminal, "+ Read 30 files").unwrap();
+        app.toggle_block(1);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(row_of(&terminal, "- Read 30 files"), Some(at));
+        assert!(!app.follow_bottom);
+        app.toggle_block(1);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(row_of(&terminal, "+ Read 30 files"), Some(at));
+        assert!(app.follow_bottom, "closing it returns to the bottom");
+    }
+
+    #[test]
+    fn a_running_turn_says_so_under_the_chat() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        app.push("user", "go");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "esc to stop").is_none());
+        app.busy = true;
+        app.status = "working".into();
+        app.turn_started = Some(Instant::now());
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let you = row_of(&terminal, "▌ go").unwrap();
+        assert_eq!(row_of(&terminal, "…  0s · esc to stop"), Some(you + 2));
+        app.push("tool", "shell  cargo test");
+        app.status = "tool".into();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "Running cargo test…").is_some());
+        // A long chat keeps it on screen, below the last line.
+        app.push("assistant", vec!["para"; 60].join("\n\n"));
+        for (w, h) in [(80, 24), (140, 40), (40, 10)] {
+            draw_at(&mut app, &mut terminal, w, h);
+            let live = row_of(&terminal, "Running cargo test…").expect("working line");
+            let last = screen(&terminal).iter().rposition(|r| r.contains("para"));
+            assert_eq!(last, Some(live - 2), "{w}x{h}");
+        }
+        app.turn_started = None;
+        app.busy = false;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(row_of(&terminal, "Running cargo test…").is_none());
     }
 
     #[test]
