@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -97,24 +97,43 @@ impl Tool for ShellTool {
         let mut tree = KillTree(child.id());
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let finished = tokio::time::timeout(Duration::from_secs(secs), async {
-            tokio::join!(
-                read_capped(stdout, ctx.output_cap),
-                read_capped(stderr, ctx.output_cap),
-                child.wait()
-            )
-        })
-        .await;
-        let Ok((stdout, stderr, status)) = finished else {
-            return Ok(ToolOutput::err(format!("command timed out after {secs}s")));
-        };
-        let status = status?;
-        tree.0 = None;
-        let mut text = format!(
-            "exit_code: {}\nduration_ms: {}\n",
-            status.code().unwrap_or(-1),
-            started.elapsed().as_millis()
-        );
+        let mut stdout = Reader::start(stdout, ctx.output_cap);
+        let mut stderr = Reader::start(stderr, ctx.output_cap);
+        let mut text;
+        let failed;
+        match tokio::time::timeout(Duration::from_secs(secs), child.wait()).await {
+            Ok(status) => {
+                let status = status?;
+                tree.0 = None;
+                // A program left in the background keeps the pipes open. Give
+                // output that is on its way a moment, then leave it running.
+                let ended = tokio::time::timeout(PIPE_GRACE, async {
+                    tokio::join!(stdout.ended(), stderr.ended())
+                });
+                let background = ended.await.is_err();
+                failed = !status.success();
+                text = format!(
+                    "exit_code: {}\nduration_ms: {}\n",
+                    status.code().unwrap_or(-1),
+                    started.elapsed().as_millis()
+                );
+                if background {
+                    text.push_str(
+                        "note: a program it started is still running in the background\n",
+                    );
+                }
+            }
+            Err(_) => {
+                // What it printed so far usually says why it was slow.
+                drop(tree);
+                failed = true;
+                text = format!(
+                    "command timed out after {secs}s and was stopped. For a server or watcher, \
+                     start it in the background with its output in a file.\n"
+                );
+            }
+        }
+        let (stdout, stderr) = (stdout.text(), stderr.text());
         if !stdout.trim().is_empty() {
             text.push_str("--- stdout ---\n");
             text.push_str(&stdout);
@@ -126,7 +145,7 @@ impl Tool for ShellTool {
         }
         Ok(ToolOutput {
             content: text,
-            is_error: !status.success(),
+            is_error: failed,
         })
     }
 }
@@ -175,27 +194,78 @@ impl Drop for KillTree {
     }
 }
 
-/// Read a stream to its end, keeping only the first and last `cap / 2` bytes so
-/// that a command like `yes` cannot exhaust memory.
-async fn read_capped(mut from: impl AsyncRead + Unpin, cap: usize) -> String {
-    let half = cap / 2;
-    let mut head = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut omitted = 0usize;
-    let mut chunk = [0u8; 8192];
-    while let Ok(n @ 1..) = from.read(&mut chunk).await {
-        let into_head = n.min(half.saturating_sub(head.len()));
-        head.extend_from_slice(&chunk[..into_head]);
-        tail.extend(&chunk[into_head..n]);
-        let excess = tail.len().saturating_sub(half);
-        tail.drain(..excess);
-        omitted += excess;
+/// How long output may still arrive after the shell itself has ended.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Reads a stream to its end in the background, so a program that outlives the
+/// command never finds its output closed.
+struct Reader {
+    seen: Arc<Mutex<Capped>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Reader {
+    fn start(mut from: impl AsyncRead + Unpin + Send + 'static, cap: usize) -> Self {
+        let seen = Arc::new(Mutex::new(Capped::new(cap)));
+        let sink = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = from.read(&mut chunk).await {
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add(&chunk[..n]);
+            }
+        });
+        Self { seen, task }
     }
-    if omitted > 0 {
-        head.extend_from_slice(format!("\n… [{omitted} bytes omitted] …\n").as_bytes());
+
+    async fn ended(&mut self) {
+        let _ = (&mut self.task).await;
     }
-    head.extend(tail);
-    String::from_utf8_lossy(&head).into_owned()
+
+    /// Everything read so far.
+    fn text(&self) -> String {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).text()
+    }
+}
+
+/// The first and last `cap / 2` bytes of a stream, so that a command like `yes`
+/// cannot exhaust memory.
+struct Capped {
+    half: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: usize,
+}
+
+impl Capped {
+    fn new(cap: usize) -> Self {
+        Self {
+            half: cap / 2,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        let into_head = bytes.len().min(self.half.saturating_sub(self.head.len()));
+        self.head.extend_from_slice(&bytes[..into_head]);
+        self.tail.extend(&bytes[into_head..]);
+        let excess = self.tail.len().saturating_sub(self.half);
+        self.tail.drain(..excess);
+        self.omitted += excess;
+    }
+
+    fn text(&self) -> String {
+        let mut out = self.head.clone();
+        if self.omitted > 0 {
+            let note = format!("\n… [{} bytes omitted] …\n", self.omitted);
+            out.extend_from_slice(note.as_bytes());
+        }
+        out.extend(&self.tail);
+        String::from_utf8_lossy(&out).into_owned()
+    }
 }
 
 fn working_dir(ctx: &ToolCtx, args: &Value) -> Result<PathBuf> {
@@ -669,15 +739,35 @@ mod tests {
     async fn a_timeout_also_kills_what_the_command_started() {
         let (root, ctx) = sandbox();
         let args = serde_json::json!({
-            "command": "(sleep 4; echo late > late.txt) & sleep 20",
+            "command": "echo so far; (sleep 4; echo late > late.txt) & sleep 20",
             "timeout_secs": 1,
         });
         let started = std::time::Instant::now();
         let out = ShellTool.execute(&ctx, args).await.unwrap();
         assert!(out.content.contains("timed out"), "{}", out.content);
+        assert!(out.content.contains("so far"), "{}", out.content);
         assert!(started.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!ctx.workspace.join("late.txt").exists(), "child survived");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_background_program_does_not_hold_up_the_command() {
+        let (root, ctx) = sandbox();
+        let args = serde_json::json!({
+            "command": "(sleep 3; echo noise; echo late > late.txt) & echo launched",
+            "timeout_secs": 20,
+        });
+        let started = std::time::Instant::now();
+        let out = ShellTool.execute(&ctx, args).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("launched"), "{}", out.content);
+        assert!(out.content.contains("still running"), "{}", out.content);
+        // It keeps running, and can still write to its output.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(ctx.workspace.join("late.txt").exists());
         std::fs::remove_dir_all(root).ok();
     }
 

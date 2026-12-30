@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -293,6 +293,7 @@ const PUFFER_MASKS: &[&[&str]] = &[
 /// Bare command names (no args) so `/` autocomplete and the palette work
 /// exactly like OpenCode: type `/mo`, pick `/models`, it just runs.
 mod delegate;
+mod input;
 mod markdown;
 mod mcp;
 mod work;
@@ -564,6 +565,19 @@ impl TurnLine {
     }
 }
 
+/// Waiting messages shown under the working line.
+const QUEUE_ROWS: usize = 3;
+
+fn queued_row(message: &Queued) -> Line<'static> {
+    let text = message.first().map_or("", |(_, text)| text.as_str());
+    let first = text.lines().next().unwrap_or("");
+    let muted = Style::default().fg(palette::MUTED);
+    Line::from(vec![
+        Span::styled("  next: ", muted),
+        Span::styled(truncate(first, 60), muted),
+    ])
+}
+
 /// One screen line per text line: a `Line` on its own drops newlines, and the
 /// terminal drops tabs.
 fn split_rows(text: &str, style: Style) -> Vec<Line<'static>> {
@@ -632,7 +646,12 @@ struct TabUi {
     error: bool,
     /// Images attached for the next message in this tab.
     queued_images: Vec<Attachment>,
+    /// Messages sent while another is being answered, oldest first.
+    queued: VecDeque<Queued>,
 }
+
+/// The transcript entries of a message sent while another is being answered.
+type Queued = Vec<(&'static str, String)>;
 
 /// Wrapped-row geometry for the transcript. Heights are cached per message so
 /// streaming only re-measures the growing last message, and the draw path can
@@ -774,6 +793,7 @@ impl TabUi {
             unread: false,
             error: false,
             queued_images: Vec::new(),
+            queued: VecDeque::new(),
         }
     }
 }
@@ -1051,6 +1071,8 @@ struct App {
     pending_action: Option<String>,
     /// Images attached for the next message in the active tab.
     queued_images: Vec<Attachment>,
+    queued: VecDeque<Queued>,
+    paste: input::Paste,
     // self-update checks and installs
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
@@ -1184,7 +1206,9 @@ impl App {
             login_task: None,
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
+            paste: input::Paste::default(),
             queued_images: Vec::new(),
+            queued: VecDeque::new(),
             update_tx,
             update_rx,
             update_available: None,
@@ -1296,6 +1320,7 @@ impl App {
         std::mem::swap(&mut self.unread, &mut t.unread);
         std::mem::swap(&mut self.error, &mut t.error);
         std::mem::swap(&mut self.queued_images, &mut t.queued_images);
+        std::mem::swap(&mut self.queued, &mut t.queued);
         // Layout belongs to the visible tab only; rebuild on switch.
         self.wrap_cache.borrow_mut().clear();
         self.chat_scroll.set(0);
@@ -1393,6 +1418,7 @@ impl App {
         self.thinking_buf.clear();
         self.ctx_chars = 0;
         self.queued_images.clear();
+        self.queued.clear();
         self.cwd = if self.session.directory.trim().is_empty() {
             self.agent.ctx.workspace.clone()
         } else {
@@ -1423,13 +1449,28 @@ impl App {
                         'x'
                     } else if t.busy {
                         '~'
-                    } else if t.unread {
+                    } else if t.unread && self.config.ui.overrides.show_unread != Some(false) {
                         '•'
                     } else {
                         ' '
                     }
                 })
                 .unwrap_or(' ')
+        }
+    }
+
+    /// The agent has begun a turn, which may be for a message that waited.
+    fn turn_began(&mut self) {
+        self.show_queued();
+        self.busy = true;
+        self.status = "working".into();
+        self.turn_started.get_or_insert_with(Instant::now);
+    }
+
+    /// Move the message that waited longest into the chat.
+    fn show_queued(&mut self) {
+        for (kind, text) in self.queued.pop_front().unwrap_or_default() {
+            self.push(kind, text);
         }
     }
 
@@ -1442,9 +1483,14 @@ impl App {
             self.enter_hidden_tab(sid);
         }
         if self.session.id == sid {
+            // This is the latest message's turn, so nothing waits any longer.
             if reload {
+                self.queued.clear();
                 let sess = self.session.clone();
                 let _ = self.load_transcript(&sess).await;
+            }
+            while !self.queued.is_empty() {
+                self.show_queued();
             }
             // Some failures, such as a refused image, send no event.
             if let Some(error) = error {
@@ -1769,6 +1815,8 @@ impl App {
     }
 
     async fn run_action(&mut self, action: &str) {
+        // What the command says should be on screen.
+        self.follow_bottom = true;
         let text = action.to_string();
         match text.as_str() {
             "/models" => {
@@ -1941,9 +1989,12 @@ impl App {
             "/help" => {
                 let mut out = vec!["commands (Ctrl+P opens this list anywhere):".into()];
                 out.extend(COMMANDS.iter().map(|(c, d)| format!("  {c:<12} {d}")));
-                out.push("keys: Ctrl+P palette · F2 models · ↑↓ scroll".into());
+                out.push(
+                    "keys: Ctrl+P palette · F2 models · ↑↓ scroll · Alt+Enter new line".into(),
+                );
                 out.push("tabs: Ctrl+Tab next · × or Ctrl+W close · Ctrl+Shift+T restore".into());
                 self.push("cmd", out.join("\n"));
+                self.show_last_from_top();
             }
             other => {
                 self.push("error", format!("unknown command '{other}' — /help"));
@@ -2313,18 +2364,22 @@ impl App {
     fn settings_rows(&self, section: usize) -> Vec<crate::picker::Row> {
         use crate::picker::Row;
         let keys: &[&str] = match section {
-            0 => &["theme", "contrast", "animations"],
+            0 => &["animations"],
             1 => &["default_provider", "default_model", "effort"],
             2 => &["open_connect", "custom_endpoint", "model_details"],
-            3 => &["tabs", "restore_tabs", "show_unread"],
-            4 => &["approval_mode", "shell", "http", "command_timeout"],
-            5 => &["enter_to_send", "multiline_paste_confirm", "key_hints"],
-            _ => &["workspace", "config_path", "data_dir", "log_level"],
+            3 => &["tabs", "show_unread"],
+            4 => &[
+                "approval_mode",
+                "shell",
+                "http",
+                "step_limit",
+                "command_timeout",
+            ],
+            5 => &["enter_to_send"],
+            _ => &["workspace", "config_path", "data_dir"],
         };
         let q = self.settings_query.to_lowercase();
         let labels: std::collections::HashMap<&str, &str> = [
-            ("theme", "Theme"),
-            ("contrast", "Contrast"),
             ("animations", "Animations"),
             ("default_provider", "Default provider"),
             ("default_model", "Default model"),
@@ -2333,19 +2388,16 @@ impl App {
             ("custom_endpoint", "Custom endpoint"),
             ("model_details", "Model details"),
             ("tabs", "Tabs"),
-            ("restore_tabs", "Restore tabs"),
             ("show_unread", "Show unread"),
             ("approval_mode", "Approval mode"),
             ("shell", "Shell"),
             ("http", "HTTP"),
+            ("step_limit", "Step limit"),
             ("command_timeout", "Command timeout"),
             ("enter_to_send", "Enter to send"),
-            ("multiline_paste_confirm", "Multiline paste confirmation"),
-            ("key_hints", "Key hints"),
             ("workspace", "Workspace"),
             ("config_path", "Config path"),
             ("data_dir", "Data directory"),
-            ("log_level", "Log level"),
         ]
         .into_iter()
         .collect();
@@ -2361,9 +2413,7 @@ impl App {
                 continue;
             }
             let (value, source) = self.settings_value(key);
-            let detail = if *key == "log_level" && value == "off" {
-                "Logging off".to_string()
-            } else if source.is_empty() || source == "resolved" {
+            let detail = if source.is_empty() || source == "resolved" {
                 value
             } else {
                 format!("{value} · {source}")
@@ -2389,14 +2439,6 @@ impl App {
     fn settings_value(&self, key: &str) -> (String, String) {
         let ui = &self.config.ui.overrides;
         match key {
-            "theme" => (
-                ui.theme.clone().unwrap_or_else(|| "System".into()),
-                source(ui.theme.is_some()),
-            ),
-            "contrast" => (
-                ui.contrast.clone().unwrap_or_else(|| "Standard".into()),
-                source(ui.contrast.is_some()),
-            ),
             "animations" => (
                 ui.animations.clone().unwrap_or_else(|| "On".into()),
                 source(ui.animations.is_some()),
@@ -2424,10 +2466,6 @@ impl App {
                 ui.tabs.clone().unwrap_or_else(|| "Auto".into()),
                 source(ui.tabs.is_some()),
             ),
-            "restore_tabs" => (
-                bool_label(ui.restore_tabs.unwrap_or(true)),
-                source(ui.restore_tabs.is_some()),
-            ),
             "show_unread" => (
                 bool_label(ui.show_unread.unwrap_or(true)),
                 source(ui.show_unread.is_some()),
@@ -2438,6 +2476,10 @@ impl App {
             ),
             "shell" => (bool_label(self.config.tools.shell_enabled), "Config".into()),
             "http" => (bool_label(self.config.tools.http_enabled), "Config".into()),
+            "step_limit" => (
+                format!("{} per message", self.config.agent.max_steps),
+                "Config".into(),
+            ),
             "command_timeout" => (
                 format!("{}s", self.config.tools.command_timeout_secs),
                 "Config".into(),
@@ -2446,24 +2488,12 @@ impl App {
                 bool_label(ui.enter_to_send.unwrap_or(true)),
                 source(ui.enter_to_send.is_some()),
             ),
-            "multiline_paste_confirm" => (
-                bool_label(ui.multiline_paste_confirm.unwrap_or(true)),
-                source(ui.multiline_paste_confirm.is_some()),
-            ),
-            "key_hints" => (
-                bool_label(ui.key_hints.unwrap_or(true)),
-                source(ui.key_hints.is_some()),
-            ),
             "workspace" => (self.cwd.display().to_string(), "resolved".into()),
             "config_path" => (
                 self.paths.config_file.display().to_string(),
                 "resolved".into(),
             ),
             "data_dir" => (self.paths.home.display().to_string(), "resolved".into()),
-            "log_level" => (
-                ui.log_level.clone().unwrap_or_else(|| "off".into()),
-                source(ui.log_level.is_some()),
-            ),
             _ => (String::new(), String::new()),
         }
     }
@@ -2472,12 +2502,6 @@ impl App {
         let effort_supported = self.model_meta().supports_effort == Some(true);
         let ui = &mut self.config.ui.overrides;
         match key {
-            "theme" => {
-                ui.theme = Some(cycle(&["System", "Light", "Dark"], ui.theme.as_deref()));
-            }
-            "contrast" => {
-                ui.contrast = Some(cycle(&["Standard", "High"], ui.contrast.as_deref()));
-            }
             "animations" => {
                 ui.animations = Some(cycle(&["On", "Off"], ui.animations.as_deref()));
             }
@@ -2509,9 +2533,6 @@ impl App {
                 ui.effort = Some(next.key().to_string());
             }
             "tabs" => ui.tabs = Some(cycle(&["Auto", "On", "Off"], ui.tabs.as_deref())),
-            "restore_tabs" => {
-                ui.restore_tabs = Some(!ui.restore_tabs.unwrap_or(true));
-            }
             "show_unread" => {
                 ui.show_unread = Some(!ui.show_unread.unwrap_or(true));
             }
@@ -2532,6 +2553,11 @@ impl App {
             }
             "shell" => self.config.tools.shell_enabled = !self.config.tools.shell_enabled,
             "http" => self.config.tools.http_enabled = !self.config.tools.http_enabled,
+            "step_limit" => {
+                self.settings_edit =
+                    Some((key.to_string(), self.config.agent.max_steps.to_string()));
+                return;
+            }
             "command_timeout" => {
                 self.settings_edit = Some((
                     key.to_string(),
@@ -2541,18 +2567,6 @@ impl App {
             }
             "enter_to_send" => {
                 ui.enter_to_send = Some(!ui.enter_to_send.unwrap_or(true));
-            }
-            "multiline_paste_confirm" => {
-                ui.multiline_paste_confirm = Some(!ui.multiline_paste_confirm.unwrap_or(true));
-            }
-            "key_hints" => {
-                ui.key_hints = Some(!ui.key_hints.unwrap_or(true));
-            }
-            "log_level" => {
-                ui.log_level = Some(cycle(
-                    &["off", "error", "warn", "info", "debug"],
-                    ui.log_level.as_deref(),
-                ));
             }
             _ => return,
         }
@@ -2568,54 +2582,61 @@ impl App {
         let Some((key, text)) = self.settings_edit.clone() else {
             return;
         };
-        match key.as_str() {
-            "command_timeout" => {
-                if let Ok(secs) = text.trim().parse::<u64>() {
-                    if secs > 0 {
-                        self.config.tools.command_timeout_secs = secs;
-                        if let Err(e) = self.config.save(&self.paths) {
-                            self.push("error", format!("Save failed · Retry: {e}"));
-                        } else {
-                            self.push("cmd", "Saved");
-                        }
-                    } else {
-                        self.push("error", "must be a positive number of seconds");
-                    }
-                } else {
-                    self.push("error", "must be a whole number of seconds");
-                }
+        match (key.as_str(), text.trim().parse::<u32>()) {
+            (_, Err(_) | Ok(0)) => self.push("error", "must be a whole number above zero"),
+            ("step_limit", Ok(steps)) => {
+                self.config.agent.max_steps = steps;
+                self.save_limits();
+            }
+            ("command_timeout", Ok(secs)) => {
+                self.config.tools.command_timeout_secs = secs.into();
+                self.save_limits();
             }
             _ => {}
         }
         self.settings_edit = None;
     }
 
+    /// Apply the step limit and command timeout from the next turn, and save.
+    fn save_limits(&mut self) {
+        self.agent.set_limits(
+            self.config.agent.max_steps,
+            self.config.tools.command_timeout_secs,
+        );
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push("error", format!("Save failed · Retry: {e}"));
+        } else {
+            self.push("cmd", "Saved");
+        }
+    }
+
     fn settings_reset(&mut self, key: &str) {
         let ui = &mut self.config.ui.overrides;
         match key {
-            "theme" => ui.theme = None,
-            "contrast" => ui.contrast = None,
             "animations" => ui.animations = None,
             "default_provider" => ui.default_provider = None,
             "default_model" => ui.default_model = None,
             "effort" => ui.effort = None,
             "tabs" => ui.tabs = None,
-            "restore_tabs" => ui.restore_tabs = None,
             "show_unread" => ui.show_unread = None,
             "approval_mode" => ui.approval_mode = None,
             "shell" => self.config.tools.shell_enabled = true,
             "http" => self.config.tools.http_enabled = true,
+            "step_limit" => {
+                self.config.agent.max_steps = hadal_core::config::AgentConfig::default().max_steps;
+            }
             "command_timeout" => {
                 self.config.tools.command_timeout_secs =
                     hadal_core::config::ToolsConfig::default().command_timeout_secs;
             }
             "enter_to_send" => ui.enter_to_send = None,
-            "multiline_paste_confirm" => ui.multiline_paste_confirm = None,
-            "key_hints" => ui.key_hints = None,
-            "log_level" => ui.log_level = None,
             _ => return,
         }
         self.agent.tools.apply_config(&self.config.tools);
+        self.agent.set_limits(
+            self.config.agent.max_steps,
+            self.config.tools.command_timeout_secs,
+        );
         if let Err(e) = self.config.save(&self.paths) {
             self.push("error", format!("Save failed · Retry: {e}"));
         } else {
@@ -3236,6 +3257,18 @@ impl App {
         self.follow_bottom = next >= max;
     }
 
+    /// Start reading the latest entry at its first line when it is taller than
+    /// the pane.
+    fn show_last_from_top(&mut self) {
+        let mut cache = self.wrap_cache.borrow_mut();
+        let total = cache.sync(&self.lines, self.body_width.get(), self.show_thinking);
+        let last = cache.heights.last().copied().unwrap_or(0);
+        if last > self.body_view_rows.get() as u32 {
+            self.follow_bottom = false;
+            self.scroll = (total - last).min(u16::MAX as u32) as u16;
+        }
+    }
+
     fn scroll_chat_page(&mut self, dir: isize) {
         let page = self.body_view_rows.get().saturating_sub(2).max(4) as isize;
         self.scroll_chat(dir * page);
@@ -3330,6 +3363,15 @@ impl App {
         self.scroll_chat(0);
     }
 
+    /// Whether Enter sends and Alt+Enter starts a new line, or the reverse.
+    fn enter_sends(&self) -> bool {
+        self.config.ui.overrides.enter_to_send != Some(false)
+    }
+
+    fn animated(&self) -> bool {
+        self.config.ui.overrides.animations.as_deref() != Some("Off")
+    }
+
     /// What the running turn is doing, for the line that moves under the chat.
     fn working_line(&self) -> Option<Line<'static>> {
         let elapsed = self.turn_started?.elapsed();
@@ -3341,10 +3383,17 @@ impl App {
                 Span::styled("Waiting for your approval", accent),
             ]));
         }
+        let animated = self.animated();
+        let bubble = if animated {
+            work::bubble(elapsed)
+        } else {
+            "●"
+        };
         let call = self.lines.iter().rev().find(|l| l.kind == "tool");
         let doing = match (self.status.as_str(), call) {
             ("tool", Some(call)) => work::doing(&call.text),
             ("streaming", _) => "Writing".into(),
+            _ if !animated => "Working".into(),
             _ => {
                 let asked = self.lines.iter().filter(|l| l.kind == "user").count();
                 let seed = self.session.id.as_u128() as usize % 97 + asked * 5;
@@ -3352,7 +3401,7 @@ impl App {
             }
         };
         Some(Line::from(vec![
-            Span::styled(format!("{} ", work::bubble(elapsed)), accent),
+            Span::styled(format!("{bubble} "), accent),
             Span::styled(format!("{doing}…"), accent),
             Span::styled(format!("  {} · esc to stop", work::clock(elapsed)), muted),
         ]))
@@ -3757,12 +3806,8 @@ impl App {
     }
 
     fn editor_height(&self, width: u16) -> u16 {
-        let w = (width as usize).saturating_sub(4).max(8);
-        let mut rows = 0usize;
-        for part in self.input.split('\n') {
-            rows += (part.chars().count() / w).max(1);
-        }
-        (rows as u16 + 2).clamp(3, 7)
+        let rows = input::wrap(&self.input, input::text_width(width)).len();
+        (rows.min(5) + 2).max(3) as u16
     }
 
     fn draw_header(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -3974,7 +4019,10 @@ impl App {
         let working = self.working_line().filter(|_| !self.lines.is_empty());
         if !self.lines.is_empty() {
             // Keep the last line off the input box, and off the working line.
-            let below = if working.is_some() { 2 } else { 1 };
+            let below = match &working {
+                Some(_) => 2 + self.queued.len().min(QUEUE_ROWS) as u16,
+                None => 1,
+            };
             pane.height = pane.height.saturating_sub(below);
         }
         self.body_width.set(pane.width);
@@ -4051,13 +4099,15 @@ impl App {
                 .scroll((local, 0));
             frame.render_widget(p, pane);
             if let Some(line) = working {
+                let mut rows = vec![line];
+                rows.extend(self.queued.iter().take(QUEUE_ROWS).map(queued_row));
                 // Right under a short chat, else just above the input box.
-                let row = Rect {
+                let area = Rect {
                     y: pane.y + total.min(pane.height as u32) as u16 + 1,
-                    height: 1,
+                    height: rows.len() as u16,
                     ..pane
                 };
-                frame.render_widget(Paragraph::new(line), row.intersection(widths[0]));
+                frame.render_widget(Paragraph::new(rows), area.intersection(widths[0]));
             }
         }
         if widths.len() > 1 && inner.width > 110 {
@@ -5414,76 +5464,36 @@ impl App {
     }
 
     fn draw_editor(&self, frame: &mut Frame<'_>, area: Rect) {
-        let border = if self.pending_approval.is_some() || self.busy {
-            palette::ACCENT
+        let accent = Style::default().fg(palette::ACCENT);
+        let prompt = Span::styled("› ", accent.add_modifier(Modifier::BOLD));
+        let rows = input::wrap(&self.input, input::text_width(area.width));
+        let (row, col) = input::cursor(&rows, self.cursor);
+        // Keep the cursor's row in view.
+        let view = area.height.saturating_sub(2).max(1) as usize;
+        let top = (row + 1).saturating_sub(view);
+        let lines: Vec<Line> = if self.input.is_empty() {
+            let hint = " Message Hadal…  (/help for commands)";
+            let hint = Span::styled(hint, Style::default().fg(palette::MUTED));
+            vec![Line::from(vec![prompt, hint])]
         } else {
-            palette::ACCENT
+            let shown = rows.iter().enumerate().skip(top).take(view);
+            shown
+                .map(|(i, r)| {
+                    let lead = if i == 0 {
+                        prompt.clone()
+                    } else {
+                        Span::raw("  ")
+                    };
+                    Line::from(vec![lead, Span::raw(r.text.clone())])
+                })
+                .collect()
         };
-        let prompt = "› ";
-        let mut spans: Vec<Span> = Vec::new();
-        let mut first = true;
-        for part in self.input.split('\n') {
-            if !first {
-                spans.push(Span::raw("\n"));
-            }
-            first = false;
-            if spans.len() <= 1 {
-                spans.push(Span::styled(
-                    prompt.to_string(),
-                    Style::default()
-                        .fg(palette::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    "  ".to_string(),
-                    Style::default().fg(palette::MUTED),
-                ));
-            }
-            spans.push(Span::raw(part.to_string()));
-        }
-        if self.input.is_empty() {
-            spans = vec![
-                Span::styled(
-                    prompt.to_string(),
-                    Style::default()
-                        .fg(palette::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " Message Hadal…  (/help for commands)",
-                    Style::default().fg(palette::MUTED),
-                ),
-            ];
-        }
-        let p = Paragraph::new(Line::from(spans))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(border)),
-            )
-            .wrap(Wrap { trim: false });
-        frame.render_widget(p, area);
+        let block = Block::default().borders(Borders::ALL).border_style(accent);
+        frame.render_widget(Paragraph::new(lines).block(block), area);
         if self.focus == Focus::Chat && self.pending_approval.is_none() && area.width > 4 {
-            let before: String = self.input.chars().take(self.cursor).collect();
-            let w = (area.width as usize).saturating_sub(4).max(8);
-            let mut row = 0u16;
-            let mut col = prompt.chars().count();
-            for ch in before.chars() {
-                if ch == '\n' {
-                    row += 1;
-                    col = 2;
-                } else {
-                    col += 1;
-                    if col >= w + 2 {
-                        row += 1;
-                        col = 2;
-                    }
-                }
-            }
-            let x = area.x + 1 + (col as u16).min(area.width.saturating_sub(3));
-            let y = (area.y + 1 + row).min(area.y + area.height.saturating_sub(2));
-            frame.set_cursor_position((x, y));
+            let x = area.x + 3 + (col as u16).min(area.width.saturating_sub(5));
+            let y = area.y + 1 + (row - top) as u16;
+            frame.set_cursor_position((x, y.min(area.y + area.height.saturating_sub(1))));
         }
     }
 
@@ -6021,9 +6031,15 @@ pub async fn run_tui_with_rx(
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
     execute!(stdout, EnterAlternateScreen, Hide, EnableMouseCapture)?;
+    if cfg!(unix) {
+        execute!(stdout, EnableBracketedPaste)?;
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let result = run_loop(&mut terminal, &mut app, agent.clone()).await;
+    if cfg!(unix) {
+        execute!(terminal.backend_mut(), DisableBracketedPaste).ok();
+    }
     terminal::disable_raw_mode().ok();
     execute!(
         terminal.backend_mut(),
@@ -6078,6 +6094,8 @@ async fn run_loop(
     // still redraw at once.
     let mut last_draw = Instant::now();
     let mut typed = false;
+    // Events read while looking for the rest of a paste.
+    let mut ahead: VecDeque<Event> = VecDeque::new();
     loop {
         if app.quit {
             break;
@@ -6086,7 +6104,8 @@ async fn run_loop(
         // clock while it waits for an approval. Idle screens stay
         // byte-identical: events alone invalidate them.
         let ticking = app.needs_tick();
-        let every = if app.turn_started.is_some() && app.pending_approval.is_none() {
+        let moving = app.turn_started.is_some() && app.pending_approval.is_none();
+        let every = if moving && app.animated() {
             work::FRAME
         } else {
             Duration::from_secs(1)
@@ -6180,6 +6199,10 @@ async fn run_loop(
                 app.enter_hidden_tab(sid);
             }
             match ev {
+                AgentEvent::TurnStarted { .. } => {
+                    needs_draw = true;
+                    app.turn_began();
+                }
                 AgentEvent::Delta { text, .. } => {
                     needs_draw = true;
                     if !app.thinking_buf.trim().is_empty() {
@@ -6261,6 +6284,7 @@ async fn run_loop(
                     duration_ms,
                     steps,
                     usage,
+                    finish_reason,
                     ..
                 } => {
                     needs_draw = true;
@@ -6282,12 +6306,20 @@ async fn run_loop(
                     let tps = tokens_per_second(app.calls.iter().rev().take(steps as usize));
                     app.turn_started = None;
                     let s = if steps == 1 { "" } else { "s" };
+                    let why = hadal_core::events::cut_short(&finish_reason, steps);
+                    let done = if why.is_some() { "stopped" } else { "done" };
+                    if let Some(mut why) = why {
+                        if finish_reason == "max_steps" {
+                            why.push_str(" The limit is in /settings, under Tools and approvals.");
+                        }
+                        app.push("error", why);
+                    }
                     app.push(
                         "system",
                         if let Some(tps) = tps {
-                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out · {tps:.0} tok/s", usage.input_tokens, usage.output_tokens)
+                            format!("{done} · {duration_ms}ms · {steps} step{s} · {} in / {} out · {tps:.0} tok/s", usage.input_tokens, usage.output_tokens)
                         } else {
-                            format!("done · {duration_ms}ms · {steps} step{s} · {} in / {} out", usage.input_tokens, usage.output_tokens)
+                            format!("{done} · {duration_ms}ms · {steps} step{s} · {} in / {} out", usage.input_tokens, usage.output_tokens)
                         },
                     );
                 }
@@ -6330,15 +6362,22 @@ async fn run_loop(
             lagged = false;
         }
 
-        if needs_draw && (typed || !app.busy || last_draw.elapsed() >= Duration::from_millis(33)) {
+        // Drawing after every key of a paste would make a long one crawl.
+        let more = !ahead.is_empty() || event::poll(Duration::ZERO)?;
+        let now = if more { false } else { typed || !app.busy };
+        if needs_draw && (now || last_draw.elapsed() >= Duration::from_millis(33)) {
             terminal.draw(|f| app.draw(f))?;
             needs_draw = false;
             typed = false;
             last_draw = Instant::now();
         }
 
-        if event::poll(Duration::from_millis(if app.needs_tick() { 8 } else { 50 }))? {
-            let ev = event::read()?;
+        let wait = Duration::from_millis(if app.needs_tick() { 8 } else { 50 });
+        if !ahead.is_empty() || event::poll(wait)? {
+            let ev = match ahead.pop_front() {
+                Some(ev) => ev,
+                None => event::read()?,
+            };
             // Moving the mouse redraws only when it changes a highlight.
             let moved = matches!(&ev, Event::Mouse(me) if me.kind == MouseEventKind::Moved);
             let hovered = moved.then(|| app.hover_state());
@@ -6731,10 +6770,17 @@ async fn run_loop(
                         typed = true;
                     }
                 }
+                // Terminals outside Windows can say that text was pasted. It
+                // must not answer an approval.
+                Event::Paste(text) if app.pending_approval.is_none() => {
+                    let message = app.dialog == Dialog::None && app.focus == Focus::Chat;
+                    ahead.extend(input::typed(&text, message));
+                }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    app.paste.key();
                     // Dialogs (models/connect/palette/goal) own the keyboard.
                     if app.dialog != Dialog::None && app.pending_approval.is_none() {
                         let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -7656,8 +7702,22 @@ async fn run_loop(
                             KeyCode::BackTab => {
                                 app.focus = Focus::Sessions;
                             }
-                            KeyCode::Enter => {
-                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            // Terminals differ in which of these they can send.
+                            KeyCode::Enter | KeyCode::Char('j')
+                                if key.code == KeyCode::Enter
+                                    || key.modifiers == KeyModifiers::CONTROL =>
+                            {
+                                let plain = key.modifiers.is_empty();
+                                let pasted = plain && app.paste.goes_on(&mut ahead)?;
+                                let sends = if app.enter_sends() {
+                                    plain
+                                } else {
+                                    let command =
+                                        app.input.starts_with('/') && !app.input.contains('\n');
+                                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                                    if plain { command } else { !shift }
+                                };
+                                if pasted || !sends {
                                     insert_char(app, '\n');
                                     continue;
                                 }
@@ -7708,16 +7768,23 @@ async fn run_loop(
                                         continue;
                                     }
                                 }
+                                let mut shown = Queued::new();
                                 if !text.is_empty() {
-                                    app.push("user", text.clone());
+                                    shown.push(("user", text.clone()));
                                 }
                                 for a in &attachments {
-                                    app.push("image", hadal_core::attachment::placeholder(a));
+                                    let image = hadal_core::attachment::placeholder(a);
+                                    shown.push(("image", image));
                                 }
-                                app.busy = true;
+                                app.queued.push_back(shown);
                                 app.follow_bottom = true;
-                                app.status = "working".into();
-                                app.turn_started = Some(Instant::now());
+                                // Otherwise it waits for the running turn to end.
+                                if !app.busy {
+                                    app.show_queued();
+                                    app.busy = true;
+                                    app.status = "working".into();
+                                    app.turn_started = Some(Instant::now());
+                                }
                                 let agent2 = agent.clone();
                                 let bus2 = app.bus.clone();
                                 let sid = app.session.id;
@@ -8811,6 +8878,91 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(row_of(&terminal, "+ Read 30 files"), Some(at));
         assert!(app.follow_bottom, "closing it returns to the bottom");
+    }
+
+    #[test]
+    fn a_message_sent_during_a_turn_waits_its_turn_on_screen() {
+        let (mut app, mut terminal) = test_app();
+        app.lines.clear();
+        let message = |text: &str| vec![("user", text.to_string())];
+        app.queued.push_back(message("first"));
+        app.show_queued();
+        app.turn_began();
+        app.queued.push_back(message("second"));
+        app.push("assistant", "answer one");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let live = row_of(&terminal, "esc to stop").expect("working line");
+        assert_eq!(row_of(&terminal, "next: second"), Some(live + 1));
+        assert!(row_of(&terminal, "▌ second").is_none());
+        // The first turn ends and the second begins.
+        app.busy = false;
+        app.turn_started = None;
+        app.status = "ready".into();
+        app.turn_began();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.busy, "Esc stops it");
+        assert!(row_of(&terminal, "esc to stop").is_some());
+        assert!(row_of(&terminal, "next:").is_none());
+        assert!(row_of(&terminal, "▌ second") > row_of(&terminal, "answer one"));
+        // A turn that fails before it begins still shows its message.
+        app.queued.push_back(message("third"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sid = app.session.id;
+        rt.block_on(app.finalize_tab(sid, false, Some("no such provider".into())));
+        let last: Vec<_> = app.lines.iter().rev().take(2).map(|l| &*l.text).collect();
+        assert_eq!(last, ["no such provider", "third"]);
+    }
+
+    #[test]
+    fn help_opens_at_its_first_line() {
+        let (mut app, mut terminal) = test_app();
+        app.push("assistant", vec!["para"; 40].join("\n\n"));
+        draw_at(&mut app, &mut terminal, 80, 24);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(app.run_action("/help"));
+        draw_at(&mut app, &mut terminal, 80, 24);
+        assert!(row_of(&terminal, "commands (Ctrl+P").unwrap() <= 3);
+        // The next command's answer is on screen again.
+        rt.block_on(app.run_action("/status"));
+        draw_at(&mut app, &mut terminal, 80, 24);
+        assert!(row_of(&terminal, "provider/model:").is_some());
+    }
+
+    #[test]
+    fn the_message_box_shows_its_lines_and_follows_the_cursor() {
+        let (mut app, mut terminal) = test_app();
+        app.input = (1..=9)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.cursor = app.input.chars().count();
+        draw_at(&mut app, &mut terminal, 80, 24);
+        let nine = row_of(&terminal, "line 9").unwrap();
+        assert_eq!(row_of(&terminal, "line 5"), Some(nine - 4));
+        assert!(row_of(&terminal, "line 4").is_none());
+        app.cursor = 0;
+        draw_at(&mut app, &mut terminal, 80, 24);
+        assert!(row_of(&terminal, "› line 1").is_some());
+    }
+
+    #[test]
+    fn every_setting_shows_a_value_and_limits_apply_at_once() {
+        let (mut app, _terminal) = test_app();
+        for section in 0..app.settings_sections().len() {
+            assert!(!app.settings_rows(section).is_empty());
+        }
+        app.settings_cycle("step_limit");
+        app.settings_edit = Some(("step_limit".into(), "7".into()));
+        app.settings_commit_edit();
+        assert_eq!(app.config.agent.max_steps, 7);
+        app.settings_edit = Some(("step_limit".into(), "0".into()));
+        app.settings_commit_edit();
+        assert_eq!(app.config.agent.max_steps, 7, "zero is refused");
+        app.settings_cycle("animations");
+        assert!(!app.animated());
+        assert!(app.enter_sends());
+        app.settings_cycle("enter_to_send");
+        assert!(!app.enter_sends());
     }
 
     #[test]

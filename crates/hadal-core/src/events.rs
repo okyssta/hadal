@@ -68,6 +68,21 @@ pub enum AgentEvent {
     },
 }
 
+/// Why a turn ended before the model was finished, if it did.
+pub fn cut_short(finish_reason: &str, steps: u32) -> Option<String> {
+    match finish_reason.to_ascii_lowercase().as_str() {
+        "max_steps" => Some(format!(
+            "Stopped at the limit of {steps} steps, so the work may be unfinished. \
+             Send \"continue\" to carry on."
+        )),
+        "length" | "max_tokens" | "max_output_tokens" => Some(
+            "The reply was cut off at the model's output limit. Send \"continue\" to get the rest."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 impl AgentEvent {
     pub fn type_name(&self) -> &'static str {
         match self {

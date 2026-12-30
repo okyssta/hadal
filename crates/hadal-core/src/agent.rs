@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -161,6 +161,10 @@ pub struct Agent {
     pub hooks: Vec<Arc<dyn ToolHook>>,
     locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     cancels: Mutex<HashMap<Uuid, Arc<CancelFlag>>>,
+    /// The step limit and the shell's default timeout in seconds. Both can be
+    /// changed while the agent runs; the next turn uses them.
+    max_steps: AtomicU32,
+    command_timeout: AtomicU64,
 }
 
 #[derive(Default)]
@@ -206,6 +210,8 @@ impl Agent {
             Duration::from_secs(config.cache_ttl_secs),
         ));
         Self {
+            max_steps: AtomicU32::new(config.max_steps),
+            command_timeout: AtomicU64::new(ctx.command_timeout.as_secs()),
             providers,
             store,
             tools,
@@ -218,6 +224,13 @@ impl Agent {
             locks: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Change the step limit and the shell's default timeout.
+    pub fn set_limits(&self, max_steps: u32, command_timeout_secs: u64) {
+        self.max_steps.store(max_steps, Ordering::Relaxed);
+        self.command_timeout
+            .store(command_timeout_secs, Ordering::Relaxed);
     }
 
     /// Ask the running turn for this session to stop. Cooperative: checked
@@ -243,6 +256,7 @@ impl Agent {
 
     fn turn_ctx(&self, session: &Session) -> ToolCtx {
         let mut ctx = self.ctx.clone();
+        ctx.command_timeout = Duration::from_secs(self.command_timeout.load(Ordering::Relaxed));
         if !session.directory.trim().is_empty() {
             let dir = crate::config::expand_tilde(session.directory.trim());
             if dir.is_dir() {
@@ -590,6 +604,7 @@ impl Agent {
         let mut compact_from = 0;
 
         let mut total_usage = Usage::default();
+        let max_steps = self.max_steps.load(Ordering::Relaxed);
         let mut steps = 0u32;
         let mut final_message_id = Uuid::new_v4();
         #[allow(unused_assignments)]
@@ -603,7 +618,7 @@ impl Agent {
                 });
                 return Err(HadalError::Other("turn cancelled".into()));
             }
-            if steps >= self.config.max_steps {
+            if steps >= max_steps {
                 finish_reason = Some("max_steps".into());
                 break;
             }

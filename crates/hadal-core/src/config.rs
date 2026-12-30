@@ -201,7 +201,7 @@ fn default_model() -> String {
     "openrouter/anthropic/claude-sonnet-4.5".into()
 }
 fn default_max_steps() -> u32 {
-    16
+    50
 }
 fn default_learn_every() -> u32 {
     6
@@ -439,10 +439,6 @@ pub struct UiConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UiOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contrast: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
@@ -453,8 +449,6 @@ pub struct UiOverrides {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tabs: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore_tabs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_unread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,33 +461,21 @@ pub struct UiOverrides {
     pub command_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter_to_send: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multiline_paste_confirm: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_hints: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_level: Option<String>,
 }
 
 impl UiOverrides {
     pub fn is_empty(&self) -> bool {
-        self.theme.is_none()
-            && self.contrast.is_none()
-            && self.animations.is_none()
+        self.animations.is_none()
             && self.default_provider.is_none()
             && self.default_model.is_none()
             && self.effort.is_none()
             && self.tabs.is_none()
-            && self.restore_tabs.is_none()
             && self.show_unread.is_none()
             && self.approval_mode.is_none()
             && self.shell.is_none()
             && self.http.is_none()
             && self.command_timeout_secs.is_none()
             && self.enter_to_send.is_none()
-            && self.multiline_paste_confirm.is_none()
-            && self.key_hints.is_none()
-            && self.log_level.is_none()
     }
 }
 
