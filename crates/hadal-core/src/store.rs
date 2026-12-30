@@ -106,6 +106,8 @@ pub trait ConversationStore: Send + Sync {
     async fn get_session(&self, id: Uuid) -> Result<Option<Session>>;
     async fn list_sessions(&self, limit: usize) -> Result<Vec<Session>>;
     async fn list_messages(&self, session: Uuid) -> Result<Vec<ChatMessage>>;
+    /// What the user last wrote in any session, newest first.
+    async fn recent_prompts(&self, limit: usize) -> Result<Vec<String>>;
     /// Remove the last user message and everything after it. Returns the text
     /// that should be regenerated, if the session had a user turn.
     async fn rewind_last_turn(&self, session: Uuid) -> Result<Option<String>>;

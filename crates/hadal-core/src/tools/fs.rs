@@ -471,34 +471,68 @@ impl Tool for SearchFiles {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_files".into(),
-            description: "Case-insensitive substring search over file names and contents under a directory. Returns path:line: text.".into(),
+            description: "Search file contents and names under a directory, ignoring case. Returns path:line: text. Give only glob to list files. Files git ignores are skipped.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
+                    "query": {"type": "string", "description": "Plain text, or a pattern when regex is true"},
+                    "regex": {"type": "boolean", "default": false},
+                    "glob": {"type": "string", "description": "Only these files, e.g. *.rs or src/**/*.{ts,tsx}"},
                     "path": {"type": "string", "default": "."},
-                    "max_results": {"type": "integer", "default": 60}
-                },
-                "required": ["query"]
+                    "max_results": {"type": "integer", "default": 60},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Also search files git ignores"}
+                }
             }),
         }
     }
     async fn execute(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput> {
-        let query = args["query"].as_str().unwrap_or_default().to_lowercase();
-        if query.len() < 2 {
+        let text = |key: &str| args[key].as_str().unwrap_or_default().to_string();
+        let flag = |key: &str| args[key].as_bool().unwrap_or(false);
+        let (query, glob) = (text("query"), text("glob"));
+        if query.is_empty() && glob.is_empty() {
+            return Ok(ToolOutput::err("give a query, a glob, or both"));
+        }
+        if !query.is_empty() && query.len() < 2 {
             return Ok(ToolOutput::err("query must be at least 2 characters"));
         }
+        let wanted = match Wanted::new(&query, flag("regex")) {
+            Ok(wanted) => wanted,
+            Err(e) => return Ok(ToolOutput::err(format!("invalid regex: {e}"))),
+        };
         let root = resolve_path(ctx, args["path"].as_str().unwrap_or("."))?;
+        let files = match files(&root, &glob, flag("include_ignored")) {
+            Ok(files) => files,
+            Err(e) => return Ok(ToolOutput::err(format!("invalid glob: {e}"))),
+        };
         let max = args["max_results"].as_u64().unwrap_or(60).clamp(1, 200) as usize;
-        let needle = query.clone();
+        let base = std::fs::canonicalize(&ctx.workspace).unwrap_or_else(|_| ctx.workspace.clone());
         // Stopping the turn drops this future, which ends the search.
         let stop = StopOnDrop::default();
         let stopped = stop.0.clone();
         let deadline = Instant::now() + SEARCH_TIME;
-        let (mut hits, finished) =
-            blocking(move || Ok(search(&root, &needle, max, deadline, &stopped))).await?;
+        let (mut hits, finished) = blocking(move || {
+            // One more than asked for, to know whether there are more.
+            Ok(search(files, &base, &wanted, max + 1, deadline, &stopped))
+        })
+        .await?;
         if hits.is_empty() && finished {
-            return Ok(ToolOutput::ok(format!("no matches for '{query}'")));
+            let mut none = match (query.as_str(), glob.as_str()) {
+                ("", glob) => format!("no files match '{glob}'"),
+                (query, "") => format!("no matches for '{query}'"),
+                (query, glob) => format!("no matches for '{query}' in files matching '{glob}'"),
+            };
+            if !flag("regex") && query.contains(['*', '\\', '|', '^', '$']) {
+                none.push_str(
+                    " (query was taken as plain text; set regex to true for a pattern, or use glob for file names)",
+                );
+            }
+            return Ok(ToolOutput::ok(none));
+        }
+        if hits.len() > max {
+            hits.truncate(max);
+            hits.push(format!(
+                "… more than {max} results; narrow the search or raise max_results"
+            ));
         }
         if !finished {
             hits.push(format!(
@@ -514,6 +548,8 @@ impl Tool for SearchFiles {
 const SEARCH_TIME: Duration = Duration::from_secs(30);
 /// Files searched at a time. Small enough to stop soon after enough matches.
 const SEARCH_BATCH: usize = 256;
+/// Bytes shown of a matching line: a minified file is one enormous line.
+const SEARCH_LINE: usize = 300;
 
 #[derive(Default)]
 struct StopOnDrop(Arc<AtomicBool>);
@@ -524,23 +560,134 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Up to `max` matches in directory order, and whether every file was looked
-/// at (or enough matches found) before `deadline`. `query` is lower case.
+/// What a search looks for.
+enum Wanted {
+    /// Every file, by name.
+    Files,
+    /// Lower-case text, in names and lines.
+    Text(String),
+    /// A pattern, in lines.
+    Regex(regex::Regex),
+}
+
+impl Wanted {
+    fn new(query: &str, regex: bool) -> std::result::Result<Self, regex::Error> {
+        Ok(match (query, regex) {
+            ("", _) => Self::Files,
+            (_, false) => Self::Text(query.to_lowercase()),
+            (_, true) => Self::Regex(
+                regex::RegexBuilder::new(query)
+                    .case_insensitive(true)
+                    // So that `^` and `$` hold for a line within a whole file.
+                    .multi_line(true)
+                    .build()?,
+            ),
+        })
+    }
+
+    /// Whether a file could have a matching line. Few files match, so this
+    /// rules the others out before they are split into lines.
+    fn may_be_in(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Text(text) if text.is_ascii() => contains_ignoring_case(bytes, text.as_bytes()),
+            _ => true,
+        }
+    }
+
+    /// About where a line matches.
+    fn find(&self, line: &str) -> Option<usize> {
+        match self {
+            Self::Files => None,
+            Self::Text(text) => line.to_lowercase().find(text),
+            Self::Regex(regex) => regex.find(line).map(|m| m.start()),
+        }
+    }
+}
+
+/// Nothing for an entry that is left out, so that a walk without a single
+/// match can still be stopped.
+type FileIter = Box<dyn Iterator<Item = Option<ignore::DirEntry>> + Send>;
+
+/// Every file and link below a directory in name order, without build output
+/// and, unless asked for, what git ignores.
+fn files(root: &Path, glob: &str, ignored: bool) -> std::result::Result<FileIter, ignore::Error> {
+    let only = if glob.is_empty() {
+        None
+    } else {
+        let mut only = ignore::overrides::OverrideBuilder::new(root);
+        only.case_insensitive(true)?.add(glob)?;
+        Some(only.build()?)
+    };
+    let walk = ignore::WalkBuilder::new(root)
+        .standard_filters(!ignored)
+        .hidden(false)
+        // Another tool's file; looking for it in every directory takes time.
+        .ignore(false)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(
+                    e.file_name().to_string_lossy().as_ref(),
+                    ".git" | "node_modules" | "target" | "dist" | ".next" | "__pycache__"
+                )
+        })
+        .build();
+    Ok(Box::new(walk.map(move |e| {
+        e.ok().filter(|e| {
+            e.file_type().is_some_and(|t| !t.is_dir())
+                && only
+                    .as_ref()
+                    .is_none_or(|only| only.matched(e.path(), false).is_whitelist())
+        })
+    })))
+}
+
+/// Up to `max` matches in file order, and whether every file was looked at (or
+/// enough matches found) before `deadline`.
 fn search(
-    root: &Path,
-    query: &str,
+    files: FileIter,
+    base: &Path,
+    wanted: &Wanted,
     max: usize,
     deadline: Instant,
     stop: &AtomicBool,
 ) -> (Vec<String>, bool) {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let expired = || stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
-    let mut files = Files::under(root);
+    let over = AtomicBool::new(false);
+    // Finding the files takes about as long as reading them: do both at once.
+    let (send, found) = std::sync::mpsc::sync_channel(4 * SEARCH_BATCH);
+    std::thread::scope(|scope| {
+        let (over, expired) = (&over, &expired);
+        scope.spawn(move || {
+            for file in files {
+                if over.load(Ordering::Relaxed) || expired() {
+                    break;
+                }
+                if file.is_some_and(|file| send.send(file).is_err()) {
+                    break;
+                }
+            }
+        });
+        let result = search_found(found, base, wanted, max, expired);
+        over.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+fn search_found(
+    files: std::sync::mpsc::Receiver<ignore::DirEntry>,
+    base: &Path,
+    wanted: &Wanted,
+    max: usize,
+    expired: &(impl Fn() -> bool + Sync),
+) -> (Vec<String>, bool) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let mut hits = Vec::new();
     loop {
-        let batch: Vec<_> = files.by_ref().take(SEARCH_BATCH).collect();
+        let batch: Vec<_> = files.iter().take(SEARCH_BATCH).collect();
         if batch.is_empty() {
-            return (hits, true);
+            return (hits, !expired());
         }
         // Most of the time goes into opening files, so share that out.
         let next = AtomicUsize::new(0);
@@ -549,7 +696,7 @@ fn search(
             while !expired() {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(entry) = batch.get(i) else { break };
-                let lines = search_file(entry, query, max);
+                let lines = search_file(entry, base, wanted, max);
                 if !lines.is_empty() {
                     found.push((i, lines));
                 }
@@ -578,75 +725,71 @@ fn search(
     }
 }
 
-/// Every file and link below a directory, depth first.
-struct Files(Vec<std::fs::ReadDir>);
-
-impl Files {
-    fn under(root: &Path) -> Self {
-        Self(std::fs::read_dir(root).into_iter().collect())
-    }
-}
-
-impl Iterator for Files {
-    type Item = std::fs::DirEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some(dir) = self.0.last_mut() {
-            let Some(entry) = dir.next() else {
-                self.0.pop();
-                continue;
-            };
-            let Ok(entry) = entry else { continue };
-            if matches!(
-                entry.file_name().to_string_lossy().as_ref(),
-                ".git" | "node_modules" | "target" | "dist" | ".next" | "__pycache__"
-            ) {
-                continue;
-            }
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                self.0.extend(std::fs::read_dir(entry.path()));
-                continue;
-            }
-            return Some(entry);
-        }
-        None
+/// A path as the model should write it: relative to the workspace when inside.
+fn brief(path: &Path, base: &Path) -> String {
+    match path.strip_prefix(base) {
+        Ok(inside) if cfg!(windows) => inside.display().to_string().replace('\\', "/"),
+        Ok(inside) => inside.display().to_string(),
+        Err(_) => shown(path),
     }
 }
 
 /// Matches in one file's name and lines.
-fn search_file(entry: &std::fs::DirEntry, query: &str, max: usize) -> Vec<String> {
-    let path = entry.path();
+fn search_file(entry: &ignore::DirEntry, base: &Path, wanted: &Wanted, max: usize) -> Vec<String> {
+    let path = brief(entry.path(), base);
     let mut out = Vec::new();
-    let name = entry.file_name().to_string_lossy().to_lowercase();
-    if name.contains(query) {
-        out.push(format!("{}  (name match)", shown(&path)));
+    match wanted {
+        Wanted::Files => return vec![path],
+        Wanted::Text(text) => {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.contains(text) {
+                out.push(format!("{path}  (name match)"));
+            }
+        }
+        Wanted::Regex(_) => {}
     }
     // A linked file may sit outside the workspace, so its content is not read.
-    if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+    if entry.path_is_symlink() {
         return out;
     }
     if !entry.metadata().is_ok_and(|m| m.len() <= 2 * 1024 * 1024) {
         return out;
     }
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = std::fs::read(entry.path()) else {
         return out;
     };
-    // Few files match, so rule the others out before splitting them into lines.
-    if query.is_ascii() && !contains_ignoring_case(&bytes, query.as_bytes()) {
+    if !wanted.may_be_in(&bytes) {
         return out;
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return out;
     };
+    if matches!(wanted, Wanted::Regex(regex) if !regex.is_match(text)) {
+        return out;
+    }
     for (i, line) in text.lines().enumerate() {
         if out.len() >= max {
             break;
         }
-        if line.to_lowercase().contains(query) {
-            out.push(format!("{}:{}: {}", shown(&path), i + 1, line.trim()));
+        if let Some(at) = wanted.find(line) {
+            out.push(format!("{path}:{}: {}", i + 1, excerpt(line, at)));
         }
     }
     out
+}
+
+/// A line, or the part of a very long one around byte `at`.
+fn excerpt(line: &str, at: usize) -> String {
+    if line.len() <= SEARCH_LINE {
+        return line.trim().to_string();
+    }
+    let start = line.floor_char_boundary(at.saturating_sub(SEARCH_LINE / 3));
+    let end = line.floor_char_boundary(start + SEARCH_LINE);
+    let (before, after) = (
+        if start > 0 { "…" } else { "" },
+        if end < line.len() { "…" } else { "" },
+    );
+    format!("{before}{}{after}", line[start..end].trim())
 }
 
 /// Whether `text` contains the lower-case ASCII `word` in any case.
@@ -718,28 +861,97 @@ mod tests {
         std::fs::write(tmp.join("d2/needle.bin"), [0xff, 0xfe]).unwrap();
         let go = AtomicBool::new(false);
         let later = Instant::now() + SEARCH_TIME;
+        let look = |query: &str, max, until, stop: &AtomicBool| {
+            let wanted = Wanted::new(query, false).unwrap();
+            search(
+                files(&tmp, "", false).unwrap(),
+                &tmp,
+                &wanted,
+                max,
+                until,
+                stop,
+            )
+        };
         let run = |query: &str, max| {
-            let (hits, finished) = search(&tmp, query, max, later, &go);
+            let (hits, finished) = look(query, max, later, &go);
             assert!(finished);
             hits
         };
-        // The order a plain walk gives.
-        let mut expected = Vec::new();
-        for entry in Files::under(&tmp) {
-            expected.extend(search_file(&entry, "needle", 200));
-        }
-        assert_eq!(expected.len(), 4, "{expected:?}");
+        let expected = [
+            "d0/f000.txt:2: a NEEDLE",
+            "d0/f000.txt:3: needle b",
+            "d2/f149.txt:2: needle c",
+            "d2/needle.bin  (name match)",
+        ];
         assert_eq!(run("needle", 200), expected);
         assert_eq!(run("needle", 2), expected[..2]);
-        assert!(run("größe", 200)[0].ends_with("f149.txt:1: Größe"));
+        assert_eq!(run("größe", 200), ["d2/f149.txt:1: Größe"]);
         assert!(run("absent", 200).is_empty());
 
-        let (hits, finished) = search(&tmp, "needle", 200, Instant::now(), &go);
+        let (hits, finished) = look("needle", 200, Instant::now(), &go);
         assert!(hits.is_empty() && !finished);
         let stop = StopOnDrop::default();
         let stopped = stop.0.clone();
         drop(stop);
-        assert!(!search(&tmp, "needle", 200, later, &stopped).1);
+        assert!(!look("needle", 200, later, &stopped).1);
+        std::fs::remove_dir_all(tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn search_takes_patterns_and_leaves_ignored_files_out() {
+        let tmp = std::env::temp_dir().join(format!("hadal-test-{}", uuid::Uuid::new_v4()));
+        let put = |path: &str, text: &str| {
+            let path = tmp.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put(".gitignore", "*.log\nout/\n");
+        put("run.log", "def ignored():");
+        put("out/x.py", "def ignored():");
+        put(".github/ci.yml", "run: def");
+        put("src/app.py", "def add(a, b):\n    return a\n");
+        put("src/app.js", "function add() {}");
+        put(
+            "src/min.js",
+            &format!("{}FIND_ME{}", "x".repeat(5000), "y".repeat(5000)),
+        );
+        let c = ctx(&tmp);
+        let run = async |args: Value| SearchFiles.execute(&c, args).await.unwrap().content;
+
+        let out = run(json!({"query": r"def \w+\(", "regex": true})).await;
+        assert_eq!(out, "src/app.py:1: def add(a, b):");
+        let out = run(json!({"query": "^    return a$", "regex": true})).await;
+        assert_eq!(out, "src/app.py:2: return a");
+        assert_eq!(run(json!({"glob": "*.py"})).await, "src/app.py");
+        assert_eq!(
+            run(json!({"glob": "src/*.{py,js}", "query": "add"}))
+                .await
+                .lines()
+                .count(),
+            2
+        );
+        let out = run(json!({"glob": "*.py", "include_ignored": true})).await;
+        assert_eq!(out, "out/x.py\nsrc/app.py");
+        assert!(
+            run(json!({"query": "def"}))
+                .await
+                .contains(".github/ci.yml")
+        );
+        assert!(!run(json!({"query": "def"})).await.contains("ignored"));
+
+        let long = run(json!({"query": "find_me"})).await;
+        assert!(long.contains("FIND_ME") && long.len() < 400, "{long}");
+        assert!(run(json!({"query": "*.rb"})).await.contains("use glob"));
+        let bad = SearchFiles
+            .execute(&c, json!({"query": "a(", "regex": true}))
+            .await;
+        assert!(bad.unwrap().is_error);
+        assert!(SearchFiles.execute(&c, json!({})).await.unwrap().is_error);
+        let capped = run(json!({"glob": "*", "max_results": 2})).await;
+        assert!(
+            capped.ends_with("narrow the search or raise max_results"),
+            "{capped}"
+        );
         std::fs::remove_dir_all(tmp).ok();
     }
 

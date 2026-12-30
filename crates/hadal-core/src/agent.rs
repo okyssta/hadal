@@ -1241,15 +1241,17 @@ impl Agent {
 You act through tools. Never claim a tool succeeded unless its result says so; never invent file contents, command output or API responses.\n\
 Work until the task is actually done, then report what changed, what you verified, and what is left.\n\
 Prefer reading before writing. Ask before irreversible or destructive actions. Keep responses direct; no filler.\n\
-\nWorkspace: {}\nDate: {}\n\nTool guidance:\n\
-- read_file / list_dir / search_files before editing.\n\
+\nWorkspace: {}\nSystem: {}\nDate: {}\n\nTool guidance:\n\
+- read_file / list_dir / search_files before editing. search_files is faster than grep or find in the shell, and needs no approval.\n\
 - shell runs sh -c in the workspace; long output is truncated.\n\
 - memory_write only for durable facts, preferences and lessons.\n\
 - skill_view loads a procedure; follow it when it matches.
-{}{}{}{}",
+{}{}{}{}{}",
             ctx.workspace.display(),
+            std::env::consts::OS,
             chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
             self.config.system_extra,
+            crate::instructions::prompt(&ctx.workspace),
             memory,
             skills,
             if extra.trim().is_empty() {

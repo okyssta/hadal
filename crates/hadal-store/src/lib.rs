@@ -688,6 +688,18 @@ impl ConversationStore for SqliteStore {
         .await
     }
 
+    async fn recent_prompts(&self, limit: usize) -> Result<Vec<String>> {
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT content FROM messages WHERE role='user' AND content<>''
+                 ORDER BY seq DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .await
+    }
+
     async fn list_messages(&self, session: Uuid) -> Result<Vec<ChatMessage>> {
         self.with_conn(move |c| {
             let mut stmt = c.prepare(
