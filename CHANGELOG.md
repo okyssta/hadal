@@ -8,6 +8,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - While a turn runs, a moving line under the chat says what the model is doing,
   how long it has taken and how to stop it.
+- `AGENTS.md` (or `CLAUDE.md`) is read with a chat's first message, from the working
+  directory up to the top of its repository. `/status` lists the files.
+- `search_files` takes regular expressions (`regex`) and file patterns (`glob`,
+  alone to list files), skips what git ignores, shortens very long lines, and
+  says when there are more results.
+- The up arrow brings back earlier messages from any chat, and moves between the
+  lines of a long one. PgUp, PgDn, the wheel and Ctrl+arrows scroll.
 
 ### Changed
 - The steps of a turn (reasoning, tool calls and results) fold into one line,

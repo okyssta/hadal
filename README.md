@@ -63,6 +63,8 @@ Inside the TUI:
 - `/mcp` adds and manages MCP servers
 - `/update` installs the latest release
 - While the model works, a line under the chat shows what it is doing; click a `+` line to open the steps and `-` to close them
+- The up arrow brings back earlier messages; Alt+Enter starts a new line
+- `/dir <path>` sets the folder a chat works in; an `AGENTS.md` there (or above it, up to the top of the repository) is read when the chat starts
 - Ctrl+P opens the command palette; click the approval dropdown to switch Smart / Full Access / Always Ask
 
 ## Providers: any subscription, any model

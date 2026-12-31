@@ -14,6 +14,7 @@ pub mod error;
 pub mod events;
 pub mod hermes;
 pub mod hooks;
+pub mod instructions;
 pub mod mcp;
 pub mod mcp_http;
 pub mod memory;

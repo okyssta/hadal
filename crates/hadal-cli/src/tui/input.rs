@@ -1,4 +1,5 @@
-//! The message box: telling a paste from typing, and wrapping its text.
+//! The message box: telling a paste from typing, wrapping its text, and
+//! bringing back earlier messages.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -78,6 +79,43 @@ pub(super) fn typed(text: &str, multiline: bool) -> Vec<Event> {
         .collect()
 }
 
+/// Earlier messages brought back with the arrow keys.
+#[derive(Default)]
+pub(super) struct Recall {
+    /// Newest first.
+    pub(super) prompts: Vec<String>,
+    /// The one in the box, until it is edited.
+    pub(super) at: Option<usize>,
+    /// What was in the box before.
+    draft: String,
+}
+
+impl Recall {
+    /// Start from the newest of `prompts`, keeping what is in the box.
+    pub(super) fn begin(&mut self, mut prompts: Vec<String>, draft: &str) {
+        prompts.dedup();
+        self.prompts = prompts;
+        self.draft = draft.to_string();
+    }
+
+    pub(super) fn older(&mut self) -> Option<String> {
+        let next = self.at.map_or(0, |at| at + 1);
+        let prompt = self.prompts.get(next)?.clone();
+        self.at = Some(next);
+        Some(prompt)
+    }
+
+    /// The next newer message, then what was in the box before.
+    pub(super) fn newer(&mut self) -> Option<String> {
+        let at = self.at?;
+        self.at = at.checked_sub(1);
+        Some(match self.at {
+            Some(at) => self.prompts[at].clone(),
+            None => std::mem::take(&mut self.draft),
+        })
+    }
+}
+
 /// Room for text in a box this wide, beside its border and prompt.
 pub(super) fn text_width(area: u16) -> usize {
     (area as usize).saturating_sub(4).max(8)
@@ -125,6 +163,18 @@ pub(super) fn cursor(rows: &[Row], at: usize) -> (usize, usize) {
     (row, before.map(cells).sum())
 }
 
+/// The cursor one row up or down in the same column, if there is such a row.
+pub(super) fn step(rows: &[Row], at: usize, up: bool) -> Option<usize> {
+    let (row, col) = cursor(rows, at);
+    let to = rows.get(if up { row.checked_sub(1)? } else { row + 1 })?;
+    let mut used = 0;
+    let before = to.text.chars().take_while(|c| {
+        used += cells(*c);
+        used <= col
+    });
+    Some(to.start + before.count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +191,29 @@ mod tests {
         assert_eq!(cursor(&rows, 12), (3, 0));
         assert_eq!(cursor(&rows, 16), (3, 6));
         assert_eq!(cursor(&wrap("", 8), 0), (0, 0));
+    }
+
+    #[test]
+    fn the_cursor_moves_between_rows() {
+        let rows = wrap("abcd\nx\nefgh", 8);
+        assert_eq!(step(&rows, 3, true), None);
+        assert_eq!(step(&rows, 3, false), Some(6), "a shorter row: its end");
+        assert_eq!(step(&rows, 6, false), Some(8));
+        assert_eq!(step(&rows, 10, false), None);
+    }
+
+    #[test]
+    fn earlier_messages_come_back_and_the_draft_returns() {
+        let mut recall = Recall::default();
+        let prompts = ["new", "new", "old"].map(String::from).to_vec();
+        recall.begin(prompts, "draft");
+        assert_eq!(recall.newer(), None);
+        assert_eq!(recall.older().as_deref(), Some("new"));
+        assert_eq!(recall.older().as_deref(), Some("old"));
+        assert_eq!(recall.older(), None);
+        assert_eq!(recall.newer().as_deref(), Some("new"));
+        assert_eq!(recall.newer().as_deref(), Some("draft"));
+        assert_eq!(recall.newer(), None);
     }
 
     #[test]

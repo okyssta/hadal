@@ -1073,6 +1073,8 @@ struct App {
     queued_images: Vec<Attachment>,
     queued: VecDeque<Queued>,
     paste: input::Paste,
+    recall: input::Recall,
+    editor_width: std::cell::Cell<u16>,
     // self-update checks and installs
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
@@ -1207,6 +1209,8 @@ impl App {
             block_rows: RefCell::new(Vec::new()),
             pending_action: None,
             paste: input::Paste::default(),
+            recall: input::Recall::default(),
+            editor_width: std::cell::Cell::new(80),
             queued_images: Vec::new(),
             queued: VecDeque::new(),
             update_tx,
@@ -1292,6 +1296,7 @@ impl App {
     /// Swap the active tab's UI state with `tab`. Only UI state moves; the
     /// agent, database and approval channel stay shared.
     fn swap_tab(&mut self, t: &mut TabUi) {
+        self.recall.at = None;
         std::mem::swap(&mut self.session, &mut t.session);
         std::mem::swap(&mut self.lines, &mut t.lines);
         std::mem::swap(&mut self.input, &mut t.input);
@@ -1935,6 +1940,20 @@ impl App {
                         if self.show_thinking { "shown" } else { "collapsed" }
                     ),
                 );
+                let files = hadal_core::instructions::find(&self.cwd);
+                if !files.is_empty() {
+                    let names: Vec<_> = files
+                        .into_iter()
+                        .map(|f| display_path(&strip_verbatim(f)))
+                        .collect();
+                    self.push(
+                        "cmd",
+                        format!(
+                            "instructions here, read with a chat's first message: {}",
+                            names.join(", ")
+                        ),
+                    );
+                }
             }
             "/backup" => {
                 let stamp = SystemTime::now()
@@ -1990,7 +2009,7 @@ impl App {
                 let mut out = vec!["commands (Ctrl+P opens this list anywhere):".into()];
                 out.extend(COMMANDS.iter().map(|(c, d)| format!("  {c:<12} {d}")));
                 out.push(
-                    "keys: Ctrl+P palette · F2 models · ↑↓ scroll · Alt+Enter new line".into(),
+                    "keys: Ctrl+P palette · F2 models · ↑↓ earlier messages · PgUp/PgDn scroll · Alt+Enter new line".into(),
                 );
                 out.push("tabs: Ctrl+Tab next · × or Ctrl+W close · Ctrl+Shift+T restore".into());
                 self.push("cmd", out.join("\n"));
@@ -3366,6 +3385,44 @@ impl App {
     /// Whether Enter sends and Alt+Enter starts a new line, or the reverse.
     fn enter_sends(&self) -> bool {
         self.config.ui.overrides.enter_to_send != Some(false)
+    }
+
+    /// The up or down arrow in the message box: move between its rows, then
+    /// through earlier messages. Without any, the chat scrolls.
+    async fn arrow(&mut self, up: bool) {
+        if self.recall.at.is_none() {
+            let rows = input::wrap(&self.input, input::text_width(self.editor_width.get()));
+            if let Some(cursor) = input::step(&rows, self.cursor, up) {
+                self.cursor = cursor;
+                return;
+            }
+            if up {
+                let waiting = self.queued.iter().rev().flatten();
+                let waiting = waiting.filter(|(kind, _)| *kind == "user");
+                let mut prompts: Vec<_> = waiting.map(|(_, text)| text.clone()).collect();
+                prompts.extend(
+                    self.agent
+                        .store
+                        .recent_prompts(200)
+                        .await
+                        .unwrap_or_default(),
+                );
+                self.recall.begin(prompts, &self.input);
+            }
+        }
+        let text = if up {
+            self.recall.older()
+        } else {
+            self.recall.newer()
+        };
+        match text {
+            Some(text) => {
+                self.cursor = text.chars().count();
+                self.input = text;
+            }
+            None if self.recall.at.is_none() => self.scroll_chat(if up { -1 } else { 1 }),
+            None => {}
+        }
     }
 
     fn animated(&self) -> bool {
@@ -5466,6 +5523,7 @@ impl App {
     fn draw_editor(&self, frame: &mut Frame<'_>, area: Rect) {
         let accent = Style::default().fg(palette::ACCENT);
         let prompt = Span::styled("› ", accent.add_modifier(Modifier::BOLD));
+        self.editor_width.set(area.width);
         let rows = input::wrap(&self.input, input::text_width(area.width));
         let (row, col) = input::cursor(&rows, self.cursor);
         // Keep the cursor's row in view.
@@ -6781,6 +6839,9 @@ async fn run_loop(
                         continue;
                     }
                     app.paste.key();
+                    if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                        app.recall.at = None;
+                    }
                     // Dialogs (models/connect/palette/goal) own the keyboard.
                     if app.dialog != Dialog::None && app.pending_approval.is_none() {
                         let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -7837,8 +7898,10 @@ async fn run_loop(
                                 let n = app.slash_matches().len();
                                 if n > 0 {
                                     app.slash_index = app.slash_index.saturating_sub(1);
-                                } else {
+                                } else if key.modifiers.contains(KeyModifiers::CONTROL) {
                                     app.scroll_chat(-1);
+                                } else {
+                                    app.arrow(true).await;
                                 }
                             }
                             KeyCode::Down => {
@@ -7846,8 +7909,10 @@ async fn run_loop(
                                 if n > 0 {
                                     app.slash_index =
                                         (app.slash_index + 1).min(n.saturating_sub(1));
-                                } else {
+                                } else if key.modifiers.contains(KeyModifiers::CONTROL) {
                                     app.scroll_chat(1);
+                                } else {
+                                    app.arrow(false).await;
                                 }
                             }
                             KeyCode::Char(ch) => {
@@ -8911,6 +8976,38 @@ mod tests {
         rt.block_on(app.finalize_tab(sid, false, Some("no such provider".into())));
         let last: Vec<_> = app.lines.iter().rev().take(2).map(|l| &*l.text).collect();
         assert_eq!(last, ["no such provider", "third"]);
+    }
+
+    #[test]
+    fn the_up_arrow_brings_back_messages_from_any_chat() {
+        let (mut app, _terminal) = test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let other = app.agent.create_session("other").await.unwrap().id;
+            for text in ["older", "newer\ntwo lines"] {
+                let message = hadal_core::model::ChatMessage::user(text);
+                app.agent
+                    .store
+                    .append_message(other, &message)
+                    .await
+                    .unwrap();
+            }
+            app.queued.push_back(vec![("user", "waiting".into())]);
+            app.input = "draft".into();
+            for expected in ["waiting", "newer\ntwo lines", "older", "older"] {
+                app.arrow(true).await;
+                assert_eq!(app.input, expected);
+            }
+            for expected in ["newer\ntwo lines", "waiting", "draft", "draft"] {
+                app.arrow(false).await;
+                assert_eq!(app.input, expected);
+            }
+            // Once it is being edited, the arrow moves within the message.
+            app.input = "one\ntwo".into();
+            app.cursor = 7;
+            app.arrow(true).await;
+            assert_eq!((app.input.as_str(), app.cursor), ("one\ntwo", 3));
+        });
     }
 
     #[test]
