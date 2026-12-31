@@ -941,7 +941,7 @@ name = "hadal-core"
 version = "0.3.1"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "ignore",
