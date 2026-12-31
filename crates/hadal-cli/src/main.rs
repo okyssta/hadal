@@ -817,8 +817,12 @@ fn render_event(ev: &AgentEvent) {
             duration_ms,
             steps,
             usage,
+            finish_reason,
             ..
         } => {
+            if let Some(why) = hadal_core::events::cut_short(finish_reason, *steps) {
+                println!("\n\x1b[33m{why}\x1b[0m");
+            }
             println!(
                 "\n\x1b[2m({duration_ms} ms, {steps} steps, {} in / {} out tokens)\x1b[0m",
                 usage.input_tokens, usage.output_tokens

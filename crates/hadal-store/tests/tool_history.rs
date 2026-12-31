@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hadal_core::agent::{Agent, DenyApprover};
 use hadal_core::config::{AgentConfig, ProviderKind};
+use hadal_core::events::{AgentEvent, cut_short};
 use hadal_core::model::{
     ChatMessage, ChatOutcome, ChatRequest, ProviderEvent, Role, ToolCall, ToolSpec,
 };
@@ -361,6 +362,34 @@ async fn a_reply_that_fits_is_not_compacted() {
     rig.turn(session, "task").await.unwrap();
     let requests = rig.script.requests.lock().unwrap();
     assert!(requests.iter().all(|r| !r.tools.is_empty()));
+}
+
+#[tokio::test]
+async fn a_turn_says_when_the_step_limit_ended_it() {
+    let rig = Rig::with(long_turn(7, 10), AgentConfig::default());
+    let session = rig.session().await;
+    rig.agent.set_limits(3, 60);
+    let (tx, mut rx) = broadcast::channel(256);
+    rig.agent
+        .run_turn(session, "task".into(), tx)
+        .await
+        .unwrap();
+    let mut end = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::TurnFinished {
+            finish_reason,
+            steps,
+            ..
+        } = ev
+        {
+            end = Some((finish_reason, steps));
+        }
+    }
+    let (reason, steps) = end.expect("the turn finished");
+    assert_eq!((reason.as_str(), steps), ("max_steps", 3));
+    assert!(cut_short(&reason, steps).unwrap().contains("3 steps"));
+    assert!(cut_short("LENGTH", 1).is_some());
+    assert_eq!(cut_short("stop", 1), None);
 }
 
 #[tokio::test]

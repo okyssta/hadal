@@ -14,6 +14,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   such as `+ Read 3 files, ran cargo test`. Click it to open them, and again to
   close.
 - Sending a message scrolls to the bottom of the chat.
+- A message may take 50 steps instead of 16. The limit is in `/settings`, and it
+  and the command timeout apply without a restart. A config file that already
+  says `max_steps` keeps its value.
+- Settings that did nothing are gone (Theme, Contrast, Restore tabs, Multiline
+  paste confirmation, Key hints, Log level). Animations, Show unread and Enter
+  to send now work.
+
+### Fixed
+- Pasting several lines sent each one as its own message. They now stay in the
+  message box, which shows them on separate lines and scrolls with the cursor.
+  Alt+Enter and Ctrl+J also start a new line.
+- A message sent while another was being answered could not be stopped and
+  looked idle. It now waits under the working line until its turn begins.
+- A turn that reaches the step limit or the model's output limit says so instead
+  of "done".
+- A command that times out keeps the output it had printed, and a program left
+  running in the background no longer holds up the command that started it.
+- `/help` opens at its first line.
 
 ## [0.3.1] - 2026-12-27
 
